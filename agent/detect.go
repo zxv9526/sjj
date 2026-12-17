@@ -1,11 +1,11 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"os/exec"
 	"runtime"
 	"time"
-	"context"
 )
 
 const windowsDetect = `

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -22,6 +23,8 @@ import (
 
 	"tailscale.com/tsnet"
 )
+
+const version = "0.2.0"
 
 var token string
 
@@ -42,19 +45,27 @@ func main() {
 	if *authKey == "" && *hc2 != "" {
 		*authKey = parseHC2(*hc2)
 	}
-	if *hostname == "" {
-		*hostname = "family-nas-" + randHex(3)
-	}
 	if *stateDir == "" {
 		home, _ := os.UserHomeDir()
 		*stateDir = filepath.Join(home, ".family-nas-agent")
 	}
+	if *authKey == "" {
+		*authKey = readActivationFile(*stateDir)
+	}
+	*hostname = loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname"))
+	setupLogFile(*stateDir)
 	token = loadOrCreateToken(*stateDir)
 	uiHostname, uiToken = *hostname, token
 	if runtime.GOOS == "windows" {
 		startUI()
 	}
 
+	if runtime.GOOS == "windows" && *authKey == "" && !hasTsnetState(*stateDir) {
+		uiNeedActivation = true
+		uiStatus = "等待输入激活码"
+		code := <-activationCh
+		*authKey = parseHC2(code)
+	}
 	srv := &tsnet.Server{
 		Hostname:   *hostname,
 		AuthKey:    *authKey,
@@ -87,7 +98,7 @@ func main() {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, map[string]any{"ok": true, "hostname": *hostname, "os": runtime.GOOS, "arch": runtime.GOARCH})
+		writeJSON(w, map[string]any{"ok": true, "hostname": *hostname, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": version})
 	})
 	mux.HandleFunc("/exec", handleExec)
 	mux.HandleFunc("/detect", handleDetect)
@@ -171,4 +182,110 @@ func loadOrCreateToken(dir string) string {
 	t := randHex(16)
 	os.WriteFile(p, []byte(t), 0o600)
 	return t
+}
+
+func flagPassed(name string) bool {
+	found := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+func hasTsnetState(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "tsnet", "tailscaled.state"))
+	return err == nil
+}
+
+func readActivationFile(stateDir string) string {
+	if code := readEmbeddedActivation(); code != "" {
+		return parseHC2(code)
+	}
+	candidates := []string{filepath.Join(stateDir, "activation.txt")}
+	if exe, err := os.Executable(); err == nil {
+		d := filepath.Dir(exe)
+		candidates = append(candidates, filepath.Join(d, "activation.txt"), filepath.Join(d, "hc2.txt"))
+	}
+	for _, p := range candidates {
+		if b, err := os.ReadFile(p); err == nil {
+			code := strings.TrimSpace(string(b))
+			if code != "" {
+				return parseHC2(code)
+			}
+		}
+	}
+	return ""
+}
+
+func loadOrCreateHostname(dir, given string, explicit bool) string {
+	os.MkdirAll(dir, 0o700)
+	p := filepath.Join(dir, "hostname")
+	if explicit && given != "" {
+		os.WriteFile(p, []byte(given), 0o600)
+		return given
+	}
+	if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
+		return strings.TrimSpace(string(b))
+	}
+	if given == "" {
+		given = "family-nas-" + randHex(3)
+	}
+	os.WriteFile(p, []byte(given), 0o600)
+	return given
+}
+
+func setupLogFile(dir string) {
+	os.MkdirAll(dir, 0o700)
+	if f, err := os.OpenFile(filepath.Join(dir, "agent.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		log.SetOutput(io.MultiWriter(os.Stderr, f))
+	}
+}
+
+// readEmbeddedActivation reads an HC2 code appended to the end of this
+// executable by tools/make_customer_exe.py, so each customer gets a
+// personalized exe that needs no copy-pasting: just double-click.
+func readEmbeddedActivation() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	const tail = 8192
+	start := st.Size() - tail
+	if start < 0 {
+		start = 0
+	}
+	buf := make([]byte, st.Size()-start)
+	if _, err := f.ReadAt(buf, start); err != nil {
+		return ""
+	}
+	marker := []byte("\nFAMILY_NAS_ACTIVATION:")
+	idx := -1
+	for i := len(buf) - len(marker); i >= 0; i-- {
+		match := true
+		for j := range marker {
+			if buf[i+j] != marker[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return ""
+	}
+	return strings.TrimSpace(string(buf[idx+len(marker):]))
 }
