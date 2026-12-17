@@ -54,8 +54,8 @@ func main() {
 	}
 	if *authKey == "" {
 		*authKey = readActivationFile(*stateDir)
-		if authKey == "" {
-			authKey = embeddedAuthKey
+		if *authKey == "" {
+			*authKey = embeddedAuthKey
 		}
 	}
 	*hostname = loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname"))
