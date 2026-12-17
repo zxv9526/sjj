@@ -1,0 +1,13 @@
+services:
+  samba:
+    image: dperson/samba
+    container_name: samba
+    restart: unless-stopped
+    ports: ["139:139", "445:445"]
+    volumes: ["/srv/nas:/share"]
+    command: -s "NAS;/share;yes;no;no"
+  # 家庭聊天服务端：替换为用户私聊软件的镜像/命令
+  # chat:
+  #   image: your-chat-server:latest
+  #   restart: unless-stopped
+  #   volumes: ["/srv/chat:/data"]
