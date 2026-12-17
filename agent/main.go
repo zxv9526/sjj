@@ -26,6 +26,9 @@ import (
 
 const version = "0.2.0"
 
+// embeddedAuthKey is injected at build time via -ldflags from GitHub Secrets.
+var embeddedAuthKey string
+
 var token string
 
 func main() {
@@ -51,6 +54,9 @@ func main() {
 	}
 	if *authKey == "" {
 		*authKey = readActivationFile(*stateDir)
+		if authKey == "" {
+			authKey = embeddedAuthKey
+		}
 	}
 	*hostname = loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname"))
 	setupLogFile(*stateDir)
