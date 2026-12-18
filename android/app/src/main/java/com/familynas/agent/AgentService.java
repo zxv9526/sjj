@@ -18,9 +18,16 @@ public class AgentService extends Service {
     public static final String ACTION_STOP = "com.familynas.agent.STOP";
     private static final String CHANNEL_ID = "agent";
     private static Process process;
+    private static volatile String lastError = "";
+    private static volatile boolean stopping;
 
     public static boolean isRunning() {
         return process != null && process.isAlive();
+    }
+
+    /** 最近一次启动失败原因（界面展示用），成功启动后清空。 */
+    public static String lastError() {
+        return lastError;
     }
 
     @Override
@@ -66,8 +73,15 @@ public class AgentService extends Service {
 
     private void startAgent() {
         if (isRunning()) return;
+        stopping = false;
+        lastError = "";
         File bin = new File(getApplicationInfo().nativeLibraryDir, "libnasagent.so");
-        if (!bin.exists()) return; // 界面会提示缺少 agent 组件
+        if (!bin.exists()) {
+            // 常见原因：APK 里没有本机 CPU 架构的 agent（如 x86_64 模拟器装了只有 arm64 的包）
+            lastError = "缺少本机架构的 agent 组件（"
+                    + android.os.Build.SUPPORTED_ABIS[0] + "），请安装完整版 APK";
+            return;
+        }
         File state = new File(getFilesDir(), "agent-state");
         //noinspection ResultOfMethodCallIgnored
         state.mkdirs();
@@ -79,11 +93,30 @@ public class AgentService extends Service {
             pb.redirectErrorStream(true);
             pb.redirectOutput(new File(getFilesDir(), "agent.log"));
             process = pb.start();
-        } catch (IOException ignored) {
+            final Process p = process;
+            // 进程秒退（如架构不匹配 exec format error）时记录原因，界面据此报错而不是一直“正在启动”
+            new Thread(() -> {
+                try {
+                    int code = p.waitFor();
+                    if (process == p) {
+                        process = null;
+                        if (!stopping && lastError.isEmpty()) {
+                            lastError = "agent 已退出（代码 " + code
+                                    + "），可能是架构不匹配或组件损坏，请重装完整版 APK";
+                        }
+                    }
+                } catch (InterruptedException ignored) {
+                }
+            }).start();
+        } catch (IOException e) {
+            process = null;
+            lastError = "agent 启动失败：" + e.getMessage()
+                    + "（本机架构 " + android.os.Build.SUPPORTED_ABIS[0] + "）";
         }
     }
 
     private void stopAgent() {
+        stopping = true;
         if (process != null) {
             process.destroy();
             process = null;

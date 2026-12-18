@@ -48,7 +48,15 @@ jobs:
       - name: Accept SDK licenses
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0"
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+      # android/amd64 必须 cgo 外部链接（CGO_ENABLED=0 会直接报错），用 NDK clang 构建 x86_64，
+      # 供 Revyl 等 x86_64 模拟器使用；真机走上面的 arm64-v8a。
+      - name: Build x86_64 android agent into jniLibs
+        working-directory: agent
+        run: |
+          mkdir -p ../android/app/src/main/jniLibs/x86_64
+          export CC=$ANDROID_HOME/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang
+          GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthKey=${{ secrets.TS_AUTHKEY }} -X main.buildVersion=${{ github.sha }} -X main.embeddedAuthServer=${{ secrets.TS_AUTH_SERVER }}" -o ../android/app/src/main/jniLibs/x86_64/libnasagent.so .
       - uses: gradle/actions/setup-gradle@v4
         with: {gradle-version: '8.7'}
       - name: Build APK

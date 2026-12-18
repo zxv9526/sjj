@@ -88,6 +88,10 @@ public class MainActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newCachedThreadPool();
     private boolean polling;
+    // 启动超时检测：点启动后若一直拿不到 /uistatus，报错而不是永远“正在启动…”
+    private long startRequestedAt;
+    private boolean statusReceived;
+    private static final long START_TIMEOUT_MS = 15000;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -718,6 +722,7 @@ public class MainActivity extends Activity {
         if (AgentService.isRunning()) {
             i.setAction(AgentService.ACTION_STOP);
             startService(i);
+            startRequestedAt = 0;
             statusView.setText("已停止");
             codeView.setText("启动后显示配对码");
             pairingCode = "";
@@ -735,6 +740,8 @@ public class MainActivity extends Activity {
             } else {
                 startService(i);
             }
+            startRequestedAt = System.currentTimeMillis();
+            statusReceived = false;
             statusView.setText("正在启动…");
         }
         handler.postDelayed(this::refreshButtons, 800);
@@ -746,8 +753,9 @@ public class MainActivity extends Activity {
         startStopBtn.setText(running ? "停止" : "启动");
         startStopBtn.setBackground(roundBg(
                 running ? Color.parseColor("#B00020") : GREEN, 10));
-        if (!running && !agentBinaryExists()) {
-            statusView.setText("缺少 agent 组件，请安装完整版 APK");
+        if (!running && !agentBinaryExists() && startRequestedAt == 0) {
+            statusView.setText("缺少本机架构（" + Build.SUPPORTED_ABIS[0]
+                    + "）的 agent 组件，请安装完整版 APK");
         }
     }
 
@@ -802,6 +810,7 @@ public class MainActivity extends Activity {
             boolean failed = o.optBoolean("failed", false);
             boolean needActivation = o.optBoolean("need_activation", false);
             handler.post(() -> {
+                statusReceived = true;
                 if (needActivation) {
                     statusView.setText("需要激活码，请打开本地界面粘贴");
                 } else if (failed) {
@@ -818,7 +827,28 @@ public class MainActivity extends Activity {
                 refreshFamily();
             });
         } catch (Exception ignored) {
-            // agent 未启动或端口未就绪，下一轮再试
+            // agent 未启动或端口未就绪；若已点启动则做超时/秒退检测
+            handler.post(this::checkStartTimeout);
+        }
+    }
+
+    /** 启动后 15 秒仍无 /uistatus，或进程已退出，显示明确错误。 */
+    private void checkStartTimeout() {
+        if (startRequestedAt == 0 || statusReceived) return;
+        String err = AgentService.lastError();
+        if (!err.isEmpty() && !AgentService.isRunning()) {
+            statusView.setText("启动失败：" + err);
+            startRequestedAt = 0;
+            refreshButtons();
+            return;
+        }
+        if (System.currentTimeMillis() - startRequestedAt > START_TIMEOUT_MS) {
+            statusView.setText(AgentService.isRunning()
+                    ? "启动超时：agent 在运行但本地界面无响应，请点停止后重试"
+                    : "启动超时：agent 未能启动（本机架构 "
+                            + Build.SUPPORTED_ABIS[0] + "），请安装完整版 APK 后重试");
+            startRequestedAt = 0;
+            refreshButtons();
         }
     }
 
