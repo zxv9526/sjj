@@ -1,0 +1,12 @@
+{
+  "name": "family-nas-preview",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Read-only preview server for the family-nas Go + tsnet project",
+  "scripts": {
+    "dev": "node preview/server.js",
+    "start": "node preview/server.js",
+    "build": "node --check preview/server.js",
+    "lint": "node --check preview/server.js"
+  }
+}

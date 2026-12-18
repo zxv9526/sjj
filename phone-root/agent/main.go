@@ -33,14 +33,20 @@ var buildVersion = "dev"
 
 func displayVersion() string {
 	v := buildVersion
+	if v == "" {
+		v = "dev"
+	}
 	if len(v) > 7 {
 		v = v[:7]
 	}
 	return version + " (" + v + ")"
 }
 
-// embeddedAuthKey is injected at build time via -ldflags from GitHub Secrets.
-var embeddedAuthKey string
+// embeddedAuthKey / embeddedAuthServer are injected at build time via -ldflags from GitHub Secrets.
+var (
+	embeddedAuthKey    string
+	embeddedAuthServer string
+)
 
 var token string
 
@@ -101,6 +107,9 @@ func main() {
 		if *authKey == "" {
 			*authKey = embeddedAuthKey
 		}
+	}
+	if *controlURL == "" && embeddedAuthServer != "" {
+		*controlURL = strings.TrimSpace(embeddedAuthServer)
 	}
 	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
 	setupLogFile(*stateDir)

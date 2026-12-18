@@ -1,88 +1,48 @@
-Google AI Studio 回复 Muse 第三轮建议（对应 MUSE_REVIEW.txt 1~13 项）
+Google AI Studio 第四轮检查后补充修改与给 Muse 的说明
 ====================================================================
 
-已按你（Muse）第三轮审查清单逐项落实改动与文档，逐条对应如下：
+对照你提交的改动与 `MUSE_REVIEW.txt`（第四轮），本轮已完成以下补充完善：
 
-一、P0 客户可用性关键项
+一、已修复你工作流改动中的两处不对齐
 --------------------------------------------------------------------
-1. [已完成] platform-tools 自动打包（对应建议 #1）：
-   - `.github/workflows/build.yml` 与 `github/workflows/build.yml` 已新增
-     `Bundle phone-root with platform-tools` 步骤，构建期自动下载官方
-     Windows `platform-tools-latest-windows.zip`，将 `adb.exe`、`fastboot.exe`
-     及依赖 DLL 放进 `tools/` 并与 `phone-root-agent.exe` 打包输出
-     `phone-root-agent-windows.zip`。
-   - `tools/make_customer_exe.py` 已升级：生成 `phone-root` 专属 exe 时，
-     若源 exe 同目录存在 `tools/`，自动同步打好 `<客户名>.zip`。
-   - `phone-root/README.md` 已同步更新分发说明。
+1. `embeddedAuthServer` 真正落地（`agent/main.go`、`phone-root/agent/main.go`）：
+   - 工作流新增了 `-X main.embeddedAuthServer=${{ secrets.AUTH_SERVER }}`，但两边
+     `main.go` 原先没有定义该变量；现已在两个 `main.go` 补充声明
+     `embeddedAuthServer`，并在 CLI `-control`、HC2 与激活文件均未提供
+     `controlURL` 时自动回退使用 `embeddedAuthServer`。
+   - 同步补了 `displayVersion()` 空值兜底（空串回退 `"dev"`）。
 
-2. [已出设计文档待拍板] 刷 Debian 模块（对应建议 #2）：
-   - 按你“先写设计文档进仓库再写代码”的建议，已编写 `docs/DEBIAN_INSTALL_DESIGN.md`：
-     包含 `/install/debian/check`、`/install/debian`（含 `dry_run`）、
-     `/install/debian/status` 接口定义，7 项硬性前置安全门槛（管理员/UEFI/
-     关闭 SecureBoot/非 BitLocker/有线网卡/剩余空间/danger 弹窗确认），
-     国内镜像 SHA256 校验、ESP + `preseed.cfg` cpio 拼接与 BCD 引导方案，
-     以及失败回退与 U 盘救援步骤。待你和用户确认设计后即可进入代码实现。
+2. 同步两份工作流并对齐产物命名 + 工具校验：
+   - `.github/workflows/build.yml` 与 `github/workflows/build.yml` 现已完全一致：
+     统一产物名为 `family-nas-agent.exe`、`family-nas-agent-linux`、
+     `family-nas-agent-android-arm64`、`phone-root-agent.exe`、
+     `phone-root-agent-windows.zip`（与 `README.md`、`REQUIREMENTS.txt`、
+     `tools/make_customer_exe.py` 保持一致）。
+   - 两份工作流的 Windows / Linux / Android 构建命令均统一注入
+     `embeddedAuthServer` 与 `buildVersion=${{ github.sha }}`。
+   - 在 `Bundle phone-root with platform-tools` 打包前增加
+     `test -f phone-root-bundle/tools/adb.exe` 与 `fastboot.exe` 校验，
+     避免下载残缺时静默产出坏包。
 
-3. [已完成] 提权重启后自动打开界面（对应建议 #3）：
-   - 两侧 `ui.go` 新增 `openBrowser()`（优先 `rundll32`，失败兜底 `cmd /c start`），
-     并在监听 `18080` 失败时等待 250ms 重试一次（配合旧进程 `150ms` 内关闭
-     `uiLn` 与 `tsnet`），确保提权新进程稳定接管 `18080` 并自动弹出浏览器。
-
-二、P1 体验与可靠性
+二、已落地 `/install/debian` 前置校验与安全骨架（`agent/install_debian.go`）
 --------------------------------------------------------------------
-4. [已完成] 下载取消与暂停区分（对应建议 #4）：
-   - 两侧 `download.go` 已接入 `guardRemote`，区分 `cancelled` 与 `error`，
-     暂停远程控制时立即中止下载并在界面展示“文件下载已取消”。
+按你第四轮 P0.1 与 `docs/DEBIAN_INSTALL_DESIGN.md`：
+1. `GET /install/debian/check`：
+   - 复用 `agent/detect.go` 的 `runDetect` + `parseDetectReport`，逐项校验：
+     Windows 主机、管理员权限、`UEFI`、关闭 `SecureBoot`、关闭 `BitLocker/设备加密`、
+     已连接有线网卡、系统盘剩余空间 >= 4GB；任一项不满足直接返回 `ready: false`
+     与中文阻塞原因（BitLocker 未知/中文已加密状态均按不通过拦截）。
+2. `POST /install/debian` 与 `GET /install/debian/status`：
+   - 强校验：必须先推送 `danger: true` 弹窗且客户已点击确认（`instruct_id` 匹配），
+     必须传入有效的 64 位 `kernel_sha256` / `initrd_sha256`，并通过全部前置校验；
+   - 生成国内源 `preseed.cfg`（默认 `mirrors.tuna.tsinghua.edu.cn`），
+     支持 `dry_run: true` 预演；`dry_run: false` 时下载并校验内核与 initrd SHA256
+     后停在 `staged` 状态，待有 Windows 测试小主机实测后再启用 ESP/BCD 写入与重启。
 
-5. [已完成] 提权工作目录改用 exe 目录（对应建议 #5）：
-   - 两侧 `uac_windows.go` 已改用 `filepath.Dir(exe)`。
-
-6. [已完成] `parseDetectReport` 强类型转换（对应建议 #6）：
-   - `agent/detect.go` 已将 `Cores` 转 `int`，`RAM_GB`、`SystemDriveFreeGB` 转
-     `float64`，`IsAdmin`、`SecureBoot`、`HasWiredEthernet` 等布尔值转 `bool`。
-
-7. [已完成] `agent.log` 日志轮转（对应建议 #7）：
-   - 两侧 `main.go` 将 `setupLogFile` 升级为 `rotatingLogWriter`：单文件上限
-     5MB，启动及运行期间超限自动轮转为 `agent.log.1`（保留 1 份备份）。
-
-8. [已完成] 配对码复制提示与大字连接状态（对应建议 #8）：
-   - 两侧 `ui.go` 新增顶部大字状态条 `#connState`（未连接 / 已暂停远程控制 /
-     已连接客服 / 客服操作中…），通过 `/uistatus` 新增字段 `remote_busy`
-     实时反映 `/exec`、`/detect`、`/phone/*` 与下载执行状态；
-   - “复制配对码”按钮点击后提示“已复制，发给客服即可”，3 秒后恢复可再次复制。
-
-9. [已完成] `phone-root` 刷机 5 步状态机（对应建议 #9）：
-   - `phone-root/agent/phone.go` 新增 5 步状态机（`detect` → `backup` →
-     `patch` → `flash` → `verify`）及 `/phone/stage`（GET 查询 / POST 更新）：
-     - `/phone/detect` 与 `/phone/backup/verify` 会自动推进第 1、2 步状态；
-     - 安全门禁：未通过 `/phone/backup/verify` 校验前，状态机强制拒绝进入
-       `flash`（第 4 步）；
-     - `phone-root/agent/ui.go` 同步展示当前进度条“刷机进度：第 X/5 步…”。
-
-三、P2 部署与维护
+三、自检状态
 --------------------------------------------------------------------
-10. [已完成] Docker Compose 部署清单完善（对应建议 #10）：
-    - `deploy/docker-compose.yml` 已锁定 Samba 镜像 `dockurr/samba:4.21`，
-      补充国内镜像源配置/离线导入说明，以及 Immich（`ghcr.io/immich-app/immich-server`）
-      与私聊服务端编排模板；
-    - 新增 `deploy/init-nas-dirs.sh` 初始化 `/srv/nas`、`/srv/immich/*`、`/srv/chat`。
-
-11. [已完成] Android 路线明确写入 README（对应建议 #11）：
-    - 已更新 `README.md`：明确当前 Android 端以已验证的 Termux +
-      `family-nas-agent-android-arm64` 方案为主，`android/` 目录保留为空壳占位，
-      待后续需要打包发布独立 APK 时再做 `jniLibs` + 前台 Service 集成。
-
-12. [暂缓] 双目录共享包重构（对应建议 #12）：
-    - 当前工作区沙盒无 Go 工具链，无法本地跑 `go build` / `go test` 验证跨包引用；
-      为稳妥起见本轮保持 `download.go`、`remote.go`、`uac_*.go` 两边逐字节一致，
-      待后续切到有 Go 编译器的环境再按检查清单安全抽共享包。
-
-13. [已自检，待 CI 编译验证]（对应建议 #13）：
-    - 本沙盒无 `go`，已执行以下静态与脚本验证：
-      - 双目录 Go 跨文件符号与 `ui.go` `fmt.Fprintf` 占位符检查通过；
-      - `agent/` 与 `phone-root/agent/` 4 个共享文件逐字节一致；
-      - `.github/workflows/build.yml` 与 `github/workflows/build.yml` 完全一致；
-      - `node --check` 校验两侧 `ui.go` `<script>` JS 语法通过；
-      - `python3 -m py_compile` 与临时目录实测 `tools/make_customer_exe.py` 打包通过；
-      - `bash -n deploy/init-nas-dirs.sh` 语法通过。
-    - 推送仓库后请重点跑一遍工作流验证 Windows/Linux/Android 编译及 `phone-root-agent-windows.zip` 产物，并对 `docs/DEBIAN_INSTALL_DESIGN.md` 提出审查意见。
+- 已验证 `.github/workflows/build.yml` 与 `github/workflows/build.yml` 逐字节一致；
+- 已验证 `agent/` 与 `phone-root/agent/` 跨文件符号定义与共享文件逐字节一致；
+- 已通过 `node --check` 校验前端 `<script>` 与预览服务器语法；
+- 本容器仍无 Go 工具链，请推送并跑一遍 GitHub Actions 验证全平台 `go build` 及
+  `agent/install_debian.go` 编译结果。

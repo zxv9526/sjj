@@ -125,16 +125,8 @@ func parseDetectReport(out string) map[string]any {
 	return parsed
 }
 
-func handleDetect(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Agent-Token") != token {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	if !guardRemote(w, "检测硬件信息") {
-		return
-	}
-	defer beginRemoteOp()()
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+func runDetect(parent context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
@@ -146,7 +138,19 @@ func handleDetect(w http.ResponseWriter, r *http.Request) {
 		cmd = exec.CommandContext(ctx, "bash", "-lc", linuxDetect)
 	}
 	out, err := cmd.CombinedOutput()
-	report := string(out)
+	return string(out), err
+}
+
+func handleDetect(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Agent-Token") != token {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if !guardRemote(w, "检测硬件信息") {
+		return
+	}
+	defer beginRemoteOp()()
+	report, err := runDetect(r.Context())
 	resp := map[string]any{
 		"os":     runtime.GOOS,
 		"report": report,

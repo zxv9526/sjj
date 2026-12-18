@@ -33,14 +33,20 @@ var buildVersion = "dev"
 
 func displayVersion() string {
 	v := buildVersion
+	if v == "" {
+		v = "dev"
+	}
 	if len(v) > 7 {
 		v = v[:7]
 	}
 	return version + " (" + v + ")"
 }
 
-// embeddedAuthKey is injected at build time via -ldflags from GitHub Secrets.
-var embeddedAuthKey string
+// embeddedAuthKey / embeddedAuthServer are injected at build time via -ldflags from GitHub Secrets.
+var (
+	embeddedAuthKey    string
+	embeddedAuthServer string
+)
 
 var token string
 
@@ -101,6 +107,9 @@ func main() {
 		if *authKey == "" {
 			*authKey = embeddedAuthKey
 		}
+	}
+	if *controlURL == "" && embeddedAuthServer != "" {
+		*controlURL = strings.TrimSpace(embeddedAuthServer)
 	}
 	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
 	setupLogFile(*stateDir)
@@ -190,6 +199,9 @@ func main() {
 		mux.HandleFunc("/download/status", handleDownloadStatus)
 		mux.HandleFunc("/download/cancel", handleDownloadCancel)
 		mux.HandleFunc("/detect", handleDetect)
+		mux.HandleFunc("/install/debian/check", handleDebianCheck)
+		mux.HandleFunc("/install/debian/status", handleDebianStatus)
+		mux.HandleFunc("/install/debian", handleDebianInstall)
 		mux.HandleFunc("/phone/instruct", handleInstruct)
 		mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
 		err = http.Serve(ln, mux)

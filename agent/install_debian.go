@@ -1,0 +1,404 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+type debianPrecheckResult struct {
+	Ready           bool            `json:"ready"`
+	Checks          map[string]bool `json:"checks"`
+	BlockingReasons []string        `json:"blocking_reasons"`
+	Detected        map[string]any  `json:"detected"`
+	RawReport       string          `json:"raw_report,omitempty"`
+}
+
+type debianInstallState struct {
+	State           string          `json:"state"` // idle / checking / dry_run_ok / downloading / staged / blocked / error
+	Message         string          `json:"message,omitempty"`
+	MirrorHost      string          `json:"mirror_host,omitempty"`
+	WorkDir         string          `json:"work_dir,omitempty"`
+	KernelPath      string          `json:"kernel_path,omitempty"`
+	InitrdPath      string          `json:"initrd_path,omitempty"`
+	PreseedPath     string          `json:"preseed_path,omitempty"`
+	Checks          map[string]bool `json:"checks,omitempty"`
+	BlockingReasons []string        `json:"blocking_reasons,omitempty"`
+	UpdatedAt       string          `json:"updated_at,omitempty"`
+}
+
+var (
+	debianMu sync.Mutex
+	debianSt = debianInstallState{State: "idle"}
+)
+
+func setDebianState(st debianInstallState) {
+	st.UpdatedAt = time.Now().Format("15:04:05")
+	debianMu.Lock()
+	debianSt = st
+	debianMu.Unlock()
+}
+
+func getDebianState() debianInstallState {
+	debianMu.Lock()
+	defer debianMu.Unlock()
+	return debianSt
+}
+
+func isBitLockerSafe(vals []string) bool {
+	if len(vals) == 0 {
+		return false
+	}
+	for _, v := range vals {
+		low := strings.ToLower(v)
+		if strings.Contains(low, "unknown") ||
+			strings.Contains(low, "protection on") ||
+			strings.Contains(low, "保护已启用") ||
+			strings.Contains(low, "已加密") ||
+			strings.Contains(low, "正在加密") ||
+			strings.Contains(low, "完全加密") ||
+			strings.Contains(low, "fullyencrypted") ||
+			strings.Contains(low, "encryptioninprogress") ||
+			strings.Contains(low, "usedspaceonlyencrypted") {
+			return false
+		}
+		if strings.Contains(low, " On ") || strings.HasPrefix(low, "on ") || strings.Contains(low, " off") ||
+			strings.Contains(low, "fullydecrypted") || strings.Contains(low, "protection off") || strings.Contains(low, "保护已关闭") {
+			if strings.Contains(low, " on ") || strings.Contains(low, ": on") {
+				return false
+			}
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func evaluateDebianPrecheck(ctx context.Context) debianPrecheckResult {
+	checks := map[string]bool{
+		"windows_host":    runtime.GOOS == "windows",
+		"is_admin":        false,
+		"uefi":            false,
+		"secure_boot_off": false,
+		"bitlocker_off":   false,
+		"wired_ethernet":  false,
+		"free_space_ok":   false,
+	}
+	var reasons []string
+	if runtime.GOOS != "windows" {
+		reasons = append(reasons, "当前系统不是 Windows，不支持 Windows -> Debian 引导安装")
+		return debianPrecheckResult{Ready: false, Checks: checks, BlockingReasons: reasons, Detected: map[string]any{}}
+	}
+	report, err := runDetect(ctx)
+	parsed := parseDetectReport(report)
+	if err != nil && len(parsed) == 0 {
+		reasons = append(reasons, "硬件检测执行失败: "+err.Error())
+		return debianPrecheckResult{Ready: false, Checks: checks, BlockingReasons: reasons, Detected: parsed, RawReport: report}
+	}
+
+	if v, ok := parsed["IsAdmin"].(bool); ok && v {
+		checks["is_admin"] = true
+	} else {
+		reasons = append(reasons, "当前不是管理员权限，请先在客户界面一键以管理员身份重启")
+	}
+
+	if strings.EqualFold(fmt.Sprint(parsed["UEFI"]), "UEFI") {
+		checks["uefi"] = true
+	} else {
+		reasons = append(reasons, "未确认 UEFI 启动模式，暂不执行自动刷机（可改用 U 盘安装）")
+	}
+
+	if sb, ok := parsed["SecureBoot"].(bool); ok && !sb {
+		checks["secure_boot_off"] = true
+	} else {
+		reasons = append(reasons, "SecureBoot 未关闭或状态未知，请先引导客户在 BIOS 中关闭 Secure Boot")
+	}
+
+	bl, _ := parsed["BitLocker"].([]string)
+	if isBitLockerSafe(bl) {
+		checks["bitlocker_off"] = true
+	} else {
+		reasons = append(reasons, "系统盘 BitLocker/设备加密未关闭或状态未知，请先关闭设备加密")
+	}
+
+	if wired, ok := parsed["HasWiredEthernet"].(bool); ok && wired {
+		checks["wired_ethernet"] = true
+	} else {
+		reasons = append(reasons, "未检测到已连接的有线网卡（纯 Wi-Fi 暂不支持无人值守网络安装）")
+	}
+
+	if freeGB, ok := parsed["SystemDriveFreeGB"].(float64); ok && freeGB >= 4.0 {
+		checks["free_space_ok"] = true
+	} else {
+		reasons = append(reasons, "系统盘可用空间不足 4GB")
+	}
+
+	return debianPrecheckResult{
+		Ready:           len(reasons) == 0,
+		Checks:          checks,
+		BlockingReasons: reasons,
+		Detected:        parsed,
+		RawReport:       report,
+	}
+}
+
+func handleDebianCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Agent-Token") != token {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if !guardRemote(w, "检查 Debian 安装前置条件") {
+		return
+	}
+	defer beginRemoteOp()()
+	res := evaluateDebianPrecheck(r.Context())
+	writeJSON(w, res)
+}
+
+func handleDebianStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Agent-Token") != token {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	writeJSON(w, getDebianState())
+}
+
+func isSafeMirrorHost(h string) bool {
+	if h == "" || len(h) > 120 {
+		return false
+	}
+	for _, c := range h {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidSHA256Hex(s string) bool {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func buildDebianPreseed(mirrorHost string) string {
+	return fmt.Sprintf(`#_preseed_V1
+d-i debian-installer/locale string en_US.UTF-8
+d-i keyboard-configuration/xkb-keymap select us
+d-i netcfg/choose_interface select auto
+d-i netcfg/get_hostname string family-nas
+d-i netcfg/get_domain string local
+d-i mirror/country string manual
+d-i mirror/http/hostname string %s
+d-i mirror/http/directory string /debian
+d-i mirror/http/proxy string
+d-i clock-setup/utc boolean true
+d-i time/zone string Asia/Shanghai
+d-i partman-auto/method string regular
+d-i partman-auto/choose_recipe select atomic
+d-i partman-partitioning/confirm_write_new_label boolean true
+d-i partman/choose_partition select finish
+d-i partman/confirm boolean true
+d-i partman/confirm_nooverwrite boolean true
+tasksel tasksel/first multiselect standard, ssh-server
+d-i pkgsel/include string openssh-server curl ca-certificates
+d-i grub-installer/only_debian boolean true
+d-i finish-install/reboot_in_progress note
+`, mirrorHost)
+}
+
+func downloadVerifiedFile(ctx context.Context, rawURL, expectSHA, dest string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("http status %d", resp.StatusCode)
+	}
+	part := dest + ".part"
+	f, err := os.Create(part)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(f, h), resp.Body)
+	closeErr := f.Close()
+	if copyErr != nil {
+		os.Remove(part)
+		return copyErr
+	}
+	if closeErr != nil {
+		os.Remove(part)
+		return closeErr
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	if sum != strings.ToLower(strings.TrimSpace(expectSHA)) {
+		os.Remove(part)
+		return fmt.Errorf("sha256 mismatch: got %s want %s", sum, expectSHA)
+	}
+	return os.Rename(part, dest)
+}
+
+// POST /install/debian
+// 前置硬校验 + danger 确认校验 + 国内源 preseed 生成与镜像 SHA256 下载校验骨架。
+// 在测试小主机完成实机验证前，不直接写 ESP/BCD 或执行 shutdown 重启。
+func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Agent-Token") != token {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		KernelURL    string `json:"kernel_url"`
+		KernelSHA256 string `json:"kernel_sha256"`
+		InitrdURL    string `json:"initrd_url"`
+		InitrdSHA256 string `json:"initrd_sha256"`
+		MirrorHost   string `json:"mirror_host"`
+		InstructID   int    `json:"instruct_id"`
+		DryRun       bool   `json:"dry_run"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad request: invalid json", http.StatusBadRequest)
+		return
+	}
+	if req.MirrorHost == "" {
+		req.MirrorHost = "mirrors.tuna.tsinghua.edu.cn"
+	}
+	if !isSafeMirrorHost(req.MirrorHost) {
+		http.Error(w, "bad request: invalid mirror_host", http.StatusBadRequest)
+		return
+	}
+	if !strings.HasPrefix(req.KernelURL, "https://") && !strings.HasPrefix(req.KernelURL, "http://") {
+		http.Error(w, "bad request: valid kernel_url required", http.StatusBadRequest)
+		return
+	}
+	if !strings.HasPrefix(req.InitrdURL, "https://") && !strings.HasPrefix(req.InitrdURL, "http://") {
+		http.Error(w, "bad request: valid initrd_url required", http.StatusBadRequest)
+		return
+	}
+	if !isValidSHA256Hex(req.KernelSHA256) || !isValidSHA256Hex(req.InitrdSHA256) {
+		http.Error(w, "bad request: valid 64-hex kernel_sha256 and initrd_sha256 required", http.StatusBadRequest)
+		return
+	}
+	if !guardRemote(w, "准备安装 Debian 系统") {
+		return
+	}
+	defer beginRemoteOp()()
+
+	instructMu.Lock()
+	curID, curAck, curDanger := instructID, instructAcked, instructDanger
+	instructMu.Unlock()
+	if req.InstructID <= 0 || req.InstructID != curID || !curDanger || !curAck {
+		writeJSON(w, map[string]any{
+			"ok":    false,
+			"error": "必须先推送 danger=true 清盘确认弹窗并等待客户点击确认后才能继续",
+		})
+		return
+	}
+
+	setDebianState(debianInstallState{State: "checking", MirrorHost: req.MirrorHost, Message: "正在执行安装前置安全校验"})
+	pre := evaluateDebianPrecheck(r.Context())
+	if !pre.Ready {
+		setDebianState(debianInstallState{
+			State:           "blocked",
+			MirrorHost:      req.MirrorHost,
+			Message:         "前置校验未通过，拒绝安装",
+			Checks:          pre.Checks,
+			BlockingReasons: pre.BlockingReasons,
+		})
+		writeJSON(w, map[string]any{"ok": false, "state": "blocked", "precheck": pre})
+		return
+	}
+
+	preseed := buildDebianPreseed(req.MirrorHost)
+	if req.DryRun {
+		setDebianState(debianInstallState{
+			State:      "dry_run_ok",
+			MirrorHost: req.MirrorHost,
+			Message:    "Dry-run 校验通过，未修改磁盘或引导项",
+			Checks:     pre.Checks,
+		})
+		writeJSON(w, map[string]any{
+			"ok":              true,
+			"state":           "dry_run_ok",
+			"precheck":        pre,
+			"preseed_preview": preseed,
+		})
+		return
+	}
+
+	workDir := "debian-install"
+	if exe, err := os.Executable(); err == nil {
+		workDir = filepath.Join(filepath.Dir(exe), "debian-install")
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		setDebianState(debianInstallState{State: "error", Message: err.Error()})
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	preseedPath := filepath.Join(workDir, "preseed.cfg")
+	if err := os.WriteFile(preseedPath, []byte(preseed), 0o600); err != nil {
+		setDebianState(debianInstallState{State: "error", Message: err.Error()})
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
+	kernelPath := filepath.Join(workDir, "linux")
+	initrdPath := filepath.Join(workDir, "initrd.gz")
+	setDebianState(debianInstallState{State: "downloading", MirrorHost: req.MirrorHost, WorkDir: workDir, PreseedPath: preseedPath, Checks: pre.Checks, Message: "正在下载并校验 Debian 安装内核"})
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+	defer cancel()
+	if err := downloadVerifiedFile(ctx, req.KernelURL, req.KernelSHA256, kernelPath); err != nil {
+		setDebianState(debianInstallState{State: "error", WorkDir: workDir, Message: "kernel 下载校验失败: " + err.Error()})
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	setDebianState(debianInstallState{State: "downloading", MirrorHost: req.MirrorHost, WorkDir: workDir, KernelPath: kernelPath, PreseedPath: preseedPath, Checks: pre.Checks, Message: "正在下载并校验 Debian initrd"})
+	if err := downloadVerifiedFile(ctx, req.InitrdURL, req.InitrdSHA256, initrdPath); err != nil {
+		setDebianState(debianInstallState{State: "error", WorkDir: workDir, Message: "initrd 下载校验失败: " + err.Error()})
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
+	msg := "前置校验、危险确认与内核/initrd SHA256 校验已完成；ESP/BCD 引导写入与重启需在 Windows 测试机实测后启用"
+	setDebianState(debianInstallState{
+		State:       "staged",
+		MirrorHost:  req.MirrorHost,
+		WorkDir:     workDir,
+		KernelPath:  kernelPath,
+		InitrdPath:  initrdPath,
+		PreseedPath: preseedPath,
+		Checks:      pre.Checks,
+		Message:     msg,
+	})
+	addOp("已完成 Debian 安装文件校验（待实机启用引导写入）")
+	writeJSON(w, map[string]any{
+		"ok":       true,
+		"state":    "staged",
+		"message":  msg,
+		"work_dir": workDir,
+		"precheck": pre,
+	})
+}
