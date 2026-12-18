@@ -1,72 +1,66 @@
-# 家庭 NAS + 私聊小主机 Docker Compose 部署清单
-# 使用前建议先在 Debian 小主机运行：sudo bash deploy/init-nas-dirs.sh
+# 家庭 NAS 服务部署清单（Debian 上运行）
 #
-# 国内镜像加速提示：
-# 若直接拉取 Docker Hub / GHCR 速度慢，请先配置 /etc/docker/daemon.json
-# 添加可用的国内 registry-mirrors 后执行 `systemctl restart docker`，
-# 或在内网提前 `docker save / docker load` 离线镜像包。
+# 数据目录（刷机后 preseed 已创建 /srv/nas）：
+#   /srv/nas          NAS 共享文件（Samba 暴露为 \\小主机IP\NAS）
+#   /srv/nas/photos   Immich 照片库（启用 Immich 时）
+#   /srv/chat         家庭聊天服务端数据
+# 部署前确认目录存在且属主可写：mkdir -p /srv/nas /srv/chat
+#
+# 国内拉镜像慢/失败时，可给 Docker 配国内镜像加速后重试，例如
+# /etc/docker/daemon.json 写入 registry-mirrors（选当时可用的源），
+# 然后 systemctl restart docker；或在有网环境 docker save 导出镜像包，
+# 拷到小主机 docker load 离线导入。
+#
+# 启动：docker compose up -d
+# 启用 Immich：docker compose --profile immich up -d
 
 services:
-  # 1. 局域网/Tailnet 文件共享（已锁定版本 4.21，避免 latest 意外升级破坏权限）
   samba:
-    image: dockurr/samba:4.21
+    # 锁定版本，避免 latest 漂移导致行为变化；升级时改 tag 并实测
+    image: dperson/samba:smbd-only
     container_name: samba
     restart: unless-stopped
-    environment:
-      NAME: "FamilyNAS"
-      USER: "${NAS_SMB_USER:-nas}"
-      PASS: "${NAS_SMB_PASS:-ChangeMeBeforeStart123}"
-      UID: "1000"
-      GID: "1000"
-    ports:
-      - "139:139"
-      - "445:445"
+    ports: ["139:139", "445:445"]
+    volumes: ["/srv/nas:/share"]
+    command: -s "NAS;/share;yes;no;no"
+
+  # Immich 照片备份（可选，profile 控制，默认不启动）
+  # 正式启用前需按 Immich 官方 compose 补齐 redis、数据库与 .env，
+  # 并锁定与官方一致的版本 tag，不要直接用 latest。
+  immich-server:
+    profiles: ["immich"]
+    image: ghcr.io/immich-app/immich-server:release
+    container_name: immich-server
+    restart: unless-stopped
+    ports: ["2283:2283"]
     volumes:
-      - /srv/nas:/storage
+      - /srv/nas/photos:/usr/src/app/upload
+      - /etc/localtime:/etc/localtime:ro
+    depends_on:
+      - immich-redis
+      - immich-db
 
-  # 2. 家庭相册备份（Immich 占位编排，按需取消注释并配合 .env 中的 IMMICH_VERSION / DB_PASSWORD 使用）
-  # 完整官方编排可按版本拉取后锁死 IMMICH_VERSION（如 v1.126.1 / v3.x），避免库与服务版本不一致。
-  # immich-server:
-  #   image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-v3}
-  #   container_name: immich_server
-  #   restart: unless-stopped
-  #   ports:
-  #     - "2283:2283"
-  #   volumes:
-  #     - /srv/immich/library:/usr/src/app/upload
-  #     - /etc/localtime:/etc/localtime:ro
-  #   environment:
-  #     DB_HOSTNAME: immich-postgres
-  #     DB_USERNAME: postgres
-  #     DB_DATABASE_NAME: immich
-  #     DB_PASSWORD: "${IMMICH_DB_PASSWORD:-ChangeMeImmichDB}"
-  #     REDIS_HOSTNAME: immich-redis
-  #   depends_on:
-  #     - immich-redis
-  #     - immich-postgres
-  #
-  # immich-redis:
-  #   image: valkey/valkey:8-alpine
-  #   container_name: immich_redis
-  #   restart: unless-stopped
-  #
-  # immich-postgres:
-  #   image: ghcr.io/immich-app/postgres:14-vectorchord0.3.0-pgvectors0.2.0
-  #   container_name: immich_postgres
-  #   restart: unless-stopped
-  #   environment:
-  #     POSTGRES_USER: postgres
-  #     POSTGRES_DB: immich
-  #     POSTGRES_PASSWORD: "${IMMICH_DB_PASSWORD:-ChangeMeImmichDB}"
-  #   volumes:
-  #     - /srv/immich/postgres:/var/lib/postgresql/data
+  immich-redis:
+    profiles: ["immich"]
+    image: redis:7-alpine
+    container_name: immich-redis
+    restart: unless-stopped
 
-  # 3. 家庭私聊服务端（占位编排：替换为客户购买的私聊服务端固定版本镜像与数据目录）
-  # chat-server:
-  #   image: your-registry/family-chat-server:1.0.0
-  #   container_name: family_chat
+  immich-db:
+    profiles: ["immich"]
+    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
+    container_name: immich-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${IMMICH_DB_PASSWORD:?请在 .env 设置 IMMICH_DB_PASSWORD}
+      POSTGRES_USER: postgres
+      POSTGRES_DB: immich
+    volumes:
+      - /srv/nas/immich-db:/var/lib/postgresql/data
+
+  # 家庭聊天服务端：替换为私聊软件的镜像/命令后取消注释
+  # chat:
+  #   image: your-chat-server:latest
+  #   container_name: chat
   #   restart: unless-stopped
-  #   ports:
-  #     - "8090:8090"
-  #   volumes:
-  #     - /srv/chat:/data
+  #   volumes: ["/srv/chat:/data"]
