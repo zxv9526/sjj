@@ -43,6 +43,14 @@ func guardRemote(w http.ResponseWriter, action string) bool {
 	return true
 }
 
+func setRemoteEnabled(on bool) {
+	if on {
+		atomic.StoreInt32(&remoteEnabled, 1)
+	} else {
+		atomic.StoreInt32(&remoteEnabled, 0)
+	}
+}
+
 func toggleRemote() bool {
 	for {
 		cur := atomic.LoadInt32(&remoteEnabled)

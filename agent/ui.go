@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"html"
 	"log"
@@ -23,7 +24,7 @@ var uiNeedActivation bool
 var uiToolsWarning string
 var uiAdminWarning string
 var uiFailed bool
-var activationCh = make(chan string, 1)
+var activationCh = make(chan tailscaleConfig, 1)
 
 // retryCh：连接失败时客户点“重新连接”触发 main 重试（无缓冲，未在等待时点击直接丢弃）。
 var retryCh = make(chan struct{})
@@ -170,10 +171,8 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 		fmt.Fprintf(w, `<div class="warn" id="adminWarn" style="display:%s"><span id="adminWarnText">%s</span><p style="margin:10px 0 0"><button onclick="relaunchAdmin(this)" style="background:#b00020;color:#fff;border:0;font-size:16px;padding:10px 22px">一键以管理员身份重启</button></p></div>`,
 			map[bool]string{true: "block", false: "none"}[snap.AdminWarning != ""], html.EscapeString(snap.AdminWarning))
 		if snap.NeedActivation {
-			fmt.Fprint(w, `<p>把客服给你的激活码粘贴到下面，然后点连接：</p>
-<form method="post" action="/activate"><textarea name="code" placeholder="HC2:..."></textarea>
-<p><button type="submit">连接</button></p></form>
-<p class="tip">激活码只能用一次。连接成功后页面会显示配对码，把配对码发给客服即可，全程不用敲命令。</p>`)
+			fmt.Fprint(w, `<p>还没配置组网。请先自己注册 Tailscale，在下面管理员选项里填你自己的机密（auth key）。</p>
+<p class="tip">我们不提供组网账号：网络是你自己的，客服只能在你开启远程协助时连接。</p>`)
 		} else if snap.Token != "" {
 			fmt.Fprintf(w, `<p>把下面的配对码发给客服：</p><div class="code" id="code">%s<br>%s</div>
 <p><button onclick="copyCode(this)">复制配对码</button></p>
@@ -187,6 +186,17 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 <p class="tip">暂停后客服无法远程操作这台电脑，恢复后才能继续。</p>
 <p class="tip" id="download"></p>
 <p class="tip" id="debian"></p>
+<div style="text-align:left">
+<p style="font-weight:bold">管理员选项</p>
+<p class="tip">组网由你自己注册配置：到 tailscale.com 注册账号，在后台 Settings → Keys 生成 auth key（机密），粘贴到下面保存。控制面地址留空用 Tailscale 官方；自建 Headscale 才填 https 地址。机密只保存在本机，不会显示明文。</p>
+<p><input id="authKey" type="password" placeholder="Tailscale 机密 tskey-auth-..." style="width:100%;padding:12px;border-radius:10px;box-sizing:border-box;font-size:15px"></p>
+<p><input id="controlUrl" placeholder="控制面地址（可留空）https://..." style="width:100%;padding:12px;border-radius:10px;box-sizing:border-box;font-size:15px"></p>
+<p><button onclick="saveAdmin(this)">保存组网配置</button></p>
+<p class="tip" id="adminState"></p>
+<p style="font-weight:bold">客服远程协助</p>
+<p class="tip">开启后，客服凭配对码经你的 Tailscale 网络远程检测硬件、弹窗让你确认、协助安装；关闭后客服无法远程操作（聊天和文件不受影响）。危险操作仍需你在弹窗里勾选确认。随时可关。</p>
+<p><button id="assistBtn" onclick="toggleAssist()">关闭远程协助</button></p>
+</div>
 <div style="text-align:left"><p style="font-weight:bold">最近操作记录</p><ul id="ops" style="color:#555;font-size:14px;line-height:1.7;padding-left:20px"></ul></div>`)
 		fmt.Fprintf(w, `<p class="tip">版本 %s</p>
 <div id="mask" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99">
@@ -209,7 +219,20 @@ async function copyCode(btn){
 }
 function applyRemote(enabled){
  const rb=document.getElementById('remoteBtn');
- if(rb){ rb.innerText=enabled?'暂停远程控制':'恢复远程控制'; rb.style.background=enabled?'':'#b00020'; rb.style.color=enabled?'':'#fff'; }
+ if(rb){ rb.innerText=enabled?'暂停远程控制':'恢复远程控制'; const ab=document.getElementById('assistBtn'); if(ab) ab.innerText=enabled?'关闭远程协助':'开启远程协助'; rb.style.background=enabled?'':'#b00020'; rb.style.color=enabled?'':'#fff'; }
+}
+async function saveAdmin(btn){
+ btn.disabled=true;
+ try{
+  const r=await (await fetch('/admin/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auth_key:document.getElementById('authKey').value,control_url:document.getElementById('controlUrl').value})})).json();
+  document.getElementById('adminState').innerText=r.ok?('已保存'+(r.restart_required?'，重启程序后生效':'，正在连接…')):('保存失败：'+(r.error||''));
+  if(r.ok) document.getElementById('authKey').value='';
+ }catch(e){ document.getElementById('adminState').innerText='保存失败，请先启动程序'; }
+ btn.disabled=false;
+}
+async function toggleAssist(){
+ const s=await (await fetch('/uistatus')).json();
+ await fetch('/admin/remote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:!s.remote_enabled})});
 }
 async function toggleRemote(){
  const rb=document.getElementById('remoteBtn');
@@ -343,7 +366,7 @@ poll();
 	})
 	mux.HandleFunc("/uistatus", func(w http.ResponseWriter, r *http.Request) {
 		snap := snapshotUI()
-		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "token": snap.Token, "remote_enabled": remoteIsEnabled(), "remote_busy": isRemoteBusy(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning, "download": downloadStatus(), "debian": getDebianState(), "version": displayVersion()})
+		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "token": snap.Token, "remote_enabled": remoteIsEnabled(), "remote_busy": isRemoteBusy(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning, "download": downloadStatus(), "debian": getDebianState(), "version": displayVersion(), "admin": adminStatus()})
 	})
 	mux.HandleFunc("/reconnect", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -435,22 +458,65 @@ poll();
 		writeJSON(w, map[string]any{"ok": true})
 	})
 	mux.HandleFunc("/activate", func(w http.ResponseWriter, r *http.Request) {
+		// 兼容旧激活码表单：转到管理员配置保存逻辑
 		if r.Method != http.MethodPost {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
-		code := strings.TrimSpace(r.FormValue("code"))
-		if code == "" || parseHC2(code) == "" {
-			setUINeedActivation(true, "激活码不正确，请检查后重新粘贴")
-			http.Redirect(w, r, "/", http.StatusSeeOther)
-			return
-		}
-		setUINeedActivation(false, "正在连接，请稍候…")
-		select {
-		case activationCh <- code:
-		default:
+		if err := saveAdminConfig(r.FormValue("code"), ""); err != "" {
+			setUINeedActivation(true, err)
 		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)
+	})
+	mux.HandleFunc("/admin/config", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeJSON(w, adminStatus())
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			AuthKey    string `json:"auth_key"`
+			ControlURL string `json:"control_url"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "参数不正确"})
+			return
+		}
+		needRestart := !snapshotUI().NeedActivation
+		if errMsg := saveAdminConfig(req.AuthKey, req.ControlURL); errMsg != "" {
+			writeJSON(w, map[string]any{"ok": false, "error": errMsg})
+			return
+		}
+		addOp("管理员更新了组网配置")
+		writeJSON(w, map[string]any{"ok": true, "restart_required": needRestart, "admin": adminStatus()})
+	})
+	mux.HandleFunc("/admin/remote", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "参数不正确"})
+			return
+		}
+		setRemoteEnabled(req.Enabled)
+		cfg := currentConfig()
+		cfg.RemoteAssist = &req.Enabled
+		saveTailscaleConfig(cfg)
+		if req.Enabled {
+			addOp("您已开启客服远程协助")
+		} else {
+			addOp("您已关闭客服远程协助")
+			cancelDownloadByPause()
+			cancelDebianByPause()
+		}
+		writeJSON(w, map[string]any{"ok": true, "remote_enabled": req.Enabled})
 	})
 	// Port may be taken briefly during UAC relaunch; retry 18080 once before trying fallbacks.
 	var ln net.Listener
@@ -477,4 +543,43 @@ func openBrowser(url string) {
 	if err := exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start(); err != nil {
 		_ = exec.Command("cmd", "/c", "start", "", url).Start()
 	}
+}
+
+func adminStatus() map[string]any {
+	cfg := currentConfig()
+	return map[string]any{
+		"configured":    cfg.AuthKey != "",
+		"auth_key_mask": maskKey(cfg.AuthKey),
+		"control_url":   cfg.ControlURL,
+		"remote_assist": remoteIsEnabled(),
+	}
+}
+
+// saveAdminConfig 校验并保存客户自己的组网机密；等待配置时唤醒 main 连接。
+func saveAdminConfig(input, control string) string {
+	if !validateControlURL(control) {
+		return "控制面地址不正确，应为 https:// 开头或留空"
+	}
+	key, cu := normalizeAuthInput(input, control)
+	if key == "" {
+		// 只改控制面时保留已保存机密
+		if cur := currentConfig(); cur.AuthKey != "" && strings.TrimSpace(input) == "" {
+			key, cu = cur.AuthKey, control
+		} else {
+			return "机密不正确，请粘贴你自己 Tailscale 后台生成的 auth key（tskey-auth- 开头）"
+		}
+	}
+	cfg := currentConfig()
+	cfg.AuthKey, cfg.ControlURL = key, cu
+	if err := saveTailscaleConfig(cfg); err != nil {
+		return "保存失败：" + err.Error()
+	}
+	if snapshotUI().NeedActivation {
+		setUINeedActivation(false, "正在连接，请稍候…")
+		select {
+		case activationCh <- cfg:
+		default:
+		}
+	}
+	return ""
 }

@@ -31,6 +31,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -77,6 +78,10 @@ public class MainActivity extends Activity {
     private EditText serverInput;
     private EditText nameInput;
     private EditText tokenInput;
+    private EditText authKeyInput;
+    private EditText controlInput;
+    private Switch assistSwitch;
+    private boolean assistSyncing;
     private LinearLayout membersList;
     private long lastMsgId;
     private String pairingCode = "";
@@ -1667,10 +1672,52 @@ public class MainActivity extends Activity {
         addrTip.setPadding(0, dp(12), 0, 0);
         root.addView(addrTip);
 
+
+        root.addView(sectionTitle("管理员选项（组网自配）"));
+        TextView adminTip = text("组网由你自己注册配置，我们不提供 Tailscale 账号："
+                + "到 tailscale.com 注册，在后台 Settings → Keys 生成机密（auth key），填到下面保存。"
+                + "机密只保存在本机，不会明文显示。控制面留空用官方，自建 Headscale 才填。",
+                14, GRAY, false);
+        adminTip.setPadding(0, dp(8), 0, dp(8));
+        root.addView(adminTip);
+        authKeyInput = new EditText(this);
+        authKeyInput.setHint("Tailscale 机密 tskey-auth-...");
+        authKeyInput.setInputType(0x00000081); // textPassword
+        authKeyInput.setTextSize(16); authKeyInput.setSingleLine(true);
+        authKeyInput.setBackground(roundBg(Color.WHITE, 8));
+        authKeyInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        root.addView(authKeyInput);
+        controlInput = new EditText(this);
+        controlInput.setHint("控制面地址（可留空）https://...");
+        controlInput.setTextSize(16); controlInput.setSingleLine(true);
+        controlInput.setBackground(roundBg(Color.WHITE, 8));
+        controlInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        controlInput.setText(pref("ts_control_url"));
+        root.addView(controlInput);
+        Button adminSaveBtn = button("保存组网配置", GREEN, Color.WHITE);
+        adminSaveBtn.setOnClickListener(v -> saveAdminConfig());
+        root.addView(adminSaveBtn);
+
+        root.addView(sectionTitle("客服远程协助"));
+        TextView assistTip = text("开启后客服凭配对码经你的 Tailscale 网络远程检测、弹窗确认、协助安装；"
+                + "关闭后客服无法远程操作（聊天/文件不受影响）。危险操作仍需你弹窗勾选确认，随时可关。",
+                14, GRAY, false);
+        assistTip.setPadding(0, dp(8), 0, dp(8));
+        root.addView(assistTip);
+        assistSwitch = new Switch(this);
+        assistSwitch.setText("允许客服远程协助");
+        assistSwitch.setTextSize(16);
+        assistSwitch.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean("remote_assist", true));
+        assistSwitch.setOnCheckedChangeListener((v, on) -> {
+            if (!assistSyncing) setRemoteAssist(on);
+        });
+        root.addView(assistSwitch);
+
         root.addView(sectionTitle("使用说明"));
         TextView tip = text(
                 "\n使用说明：\n"
-                        + "1. 点“启动”，等待显示配对码\n"
+                        + "1. 先在管理员选项填自己 Tailscale 机密，再点“启动”\n"
                         + "2. 复制配对码发给客服，等待远程检测\n"
                         + "3. 客服操作时会弹窗通知你确认\n"
                         + "4. 填好家庭服务器地址后，到“聊天”页和家人聊天\n"
@@ -1682,6 +1729,68 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(root);
         return scroll;
+    }
+
+
+    /** 管理员保存组网配置：存本机并下发给本地 agent（127.0.0.1:18080）。 */
+    private void saveAdminConfig() {
+        String key = authKeyInput.getText().toString().trim();
+        String control = controlInput.getText().toString().trim();
+        if (!control.isEmpty() && !control.startsWith("https://")) {
+            Toast.makeText(this, "控制面地址应为 https:// 开头或留空", Toast.LENGTH_LONG).show();
+            return;
+        }
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString("ts_control_url", control).apply();
+        io.execute(() -> {
+            String msg;
+            try {
+                JSONObject body = new JSONObject()
+                        .put("auth_key", key).put("control_url", control);
+                JSONObject r = postLocal("/admin/config", body);
+                msg = r.optBoolean("ok")
+                        ? (r.optBoolean("restart_required")
+                            ? "已保存，停止再启动后生效" : "已保存，正在连接…")
+                        : "保存失败：" + r.optString("error", "");
+                if (r.optBoolean("ok")) handler.post(() -> authKeyInput.setText(""));
+            } catch (Exception e) {
+                msg = "agent 未启动：先点启动，再保存组网配置";
+            }
+            String m = msg;
+            handler.post(() -> Toast.makeText(this, m, Toast.LENGTH_LONG).show());
+        });
+    }
+
+    private void setRemoteAssist(boolean on) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putBoolean("remote_assist", on).apply();
+        io.execute(() -> {
+            try {
+                postLocal("/admin/remote", new JSONObject().put("enabled", on));
+            } catch (Exception ignored) {
+                handler.post(() -> Toast.makeText(this,
+                        "已保存，agent 启动后生效", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    private JSONObject postLocal(String path, JSONObject body) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(
+                "http://127.0.0.1:18080" + path).openConnection();
+        c.setRequestMethod("POST");
+        c.setConnectTimeout(3000); c.setReadTimeout(3000);
+        c.setRequestProperty("Content-Type", "application/json");
+        c.setDoOutput(true);
+        try (OutputStream out = c.getOutputStream()) {
+            out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(
+                new InputStreamReader(c.getInputStream()))) {
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line);
+        }
+        return new JSONObject(sb.toString());
     }
 
     private void saveServer() {
@@ -1794,10 +1903,11 @@ public class MainActivity extends Activity {
             String token = o.optString("token", "");
             boolean failed = o.optBoolean("failed", false);
             boolean needActivation = o.optBoolean("need_activation", false);
+            boolean remoteEnabled = o.optBoolean("remote_enabled", true);
             handler.post(() -> {
                 statusReceived = true;
                 if (needActivation) {
-                    statusView.setText("需要激活码，请打开本地界面粘贴");
+                    statusView.setText("未配置组网：请在管理员选项填自己 Tailscale 机密");
                 } else if (failed) {
                     statusView.setText("连接失败，请检查网络后重试");
                 } else if (!hostname.isEmpty()) {
@@ -1807,6 +1917,11 @@ public class MainActivity extends Activity {
                 if (!hostname.isEmpty() && !token.isEmpty()) {
                     pairingCode = hostname + "\n" + token;
                     codeView.setText(pairingCode);
+                }
+                if (assistSwitch != null && assistSwitch.isChecked() != remoteEnabled) {
+                    assistSyncing = true;
+                    assistSwitch.setChecked(remoteEnabled);
+                    assistSyncing = false;
                 }
                 refreshButtons();
                     });

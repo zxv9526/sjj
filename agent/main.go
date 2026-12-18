@@ -44,11 +44,8 @@ func displayVersion() string {
 	return version + " (" + v + ")"
 }
 
-// embeddedAuthKey / embeddedAuthServer are injected at build time via -ldflags from GitHub Secrets.
-var (
-	embeddedAuthKey    string
-	embeddedAuthServer string
-)
+// 组网由客户自己注册 Tailscale 后在管理员选项配置，不再内置任何
+// auth key / 控制面（我们不提供组网服务）。
 
 var token string
 
@@ -114,18 +111,19 @@ func main() {
 		home, _ := os.UserHomeDir()
 		*stateDir = filepath.Join(home, ".family-nas-agent")
 	}
+	savedCfg := loadTailscaleConfig(*stateDir)
+	if *authKey == "" {
+		*authKey = savedCfg.AuthKey
+	}
+	if *controlURL == "" {
+		*controlURL = savedCfg.ControlURL
+	}
 	if *authKey == "" {
 		k, cu := readActivationFileFull(*stateDir)
 		*authKey = k
 		if *controlURL == "" && cu != "" {
 			*controlURL = cu
 		}
-		if *authKey == "" {
-			*authKey = embeddedAuthKey
-		}
-	}
-	if *controlURL == "" && embeddedAuthServer != "" {
-		*controlURL = strings.TrimSpace(embeddedAuthServer)
 	}
 	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
 	setupLogFile(*stateDir)
@@ -137,20 +135,16 @@ func main() {
 	setUIIdentity(*hostname, token)
 	needActivation := *authKey == "" && !hasTsnetState(*stateDir)
 	if needActivation {
-		setUINeedActivation(true, "等待输入激活码")
+		setUINeedActivation(true, "等待管理员配置 Tailscale 机密（设置→管理员选项）")
 	}
 	startUI() // 本地 UI 全平台启动（APK 轮询 127.0.0.1:18080/uistatus）；自动开浏览器只限 Windows，见 ui.go
 	for needActivation {
-		code := <-activationCh
-		k, cu := parseHC2Full(code)
-		*authKey = k
-		if *controlURL == "" && cu != "" {
-			*controlURL = cu
-		}
+		cfg := <-activationCh
+		*authKey, *controlURL = cfg.AuthKey, cfg.ControlURL
 		if *authKey != "" {
 			break
 		}
-		setUINeedActivation(true, "激活码不正确，请检查后重新粘贴")
+		setUINeedActivation(true, "机密不正确，请检查后重新填写")
 	}
 	// 连接/监听失败不死等：界面提供“重新连接”和“退出程序”，客户点重新连接后重试。
 	for {
@@ -364,7 +358,7 @@ func readActivationFileFull(stateDir string) (string, string) {
 		if b, err := os.ReadFile(p); err == nil {
 			code := strings.TrimSpace(string(b))
 			if code != "" {
-				return parseHC2Full(code)
+				return normalizeAuthInput(code, "")
 			}
 		}
 	}

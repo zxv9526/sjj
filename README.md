@@ -12,8 +12,9 @@
 > **整盘清空警告**：安装 Debian 会清空小主机整块硬盘，原 Windows 和里面的文件都会没了。没备份不要点确认。
 
 ### NAS 版（`family-nas-agent.exe`）
-1. 双击 exe，浏览器会自动打开界面（SmartScreen 拦截时点“更多信息 → 仍要运行”）
-2. 界面显示配对码，点复制后发给客服
+1. 组网自配：先自己到 tailscale.com 注册账号，在后台 Settings → Keys 生成机密（auth key）。我们不提供组网账号，网络是你自己的
+2. 双击 exe，浏览器会自动打开界面（SmartScreen 拦截时点“更多信息 → 仍要运行”），在“管理员选项”填你的机密保存（控制面留空；自建 Headscale 才填）
+3. 界面显示配对码，点复制后发给客服。客服远程协助可在界面/APK 设置里随时开关，关后客服无法远程操作
 3. 如果界面提示需要管理员权限，点“一键以管理员身份重启”，在系统弹窗点“是”
 4. 保持程序不要关，等客服远程检测硬件
 5. 客服推送确认弹窗时看清内容再点；红色弹窗是清盘等高危操作，确认已备份再勾选确认
@@ -46,7 +47,7 @@
 - `phone-root/` 手机刷机版代理，独立 exe（说明见 `phone-root/README.md`）
 - `docs/DEBIAN_INSTALL_DESIGN.md` Windows → Debian 无人值守安装方案与 U 盘救援说明
 - `deploy/` Debian 上 NAS/聊天服务部署清单（`docker-compose.yml`、`init-nas-dirs.sh`、`family-nas-agent.service`）
-- `tools/make_customer_exe.py` 生成嵌入客户一次性激活码的专属 exe（刷机版同目录含 `tools/` 时自动打包成 `<客户名>.zip`）
+- 组网机密由客户自己注册 Tailscale 后在管理员选项配置（本机 `tailscale.json`，0600），构建不再注入任何 auth key
 - `PLAN.md` 完善清单
 - `REQUIREMENTS.txt` 项目既定决定
 - `MUSE_REVIEW.txt` 审查建议

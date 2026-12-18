@@ -44,11 +44,7 @@ func displayVersion() string {
 	return version + " (" + v + ")"
 }
 
-// embeddedAuthKey / embeddedAuthServer are injected at build time via -ldflags from GitHub Secrets.
-var (
-	embeddedAuthKey    string
-	embeddedAuthServer string
-)
+// 组网由客户自己配置，不内置 auth key。
 
 var token string
 
@@ -121,11 +117,7 @@ func main() {
 			*controlURL = cu
 		}
 		if *authKey == "" {
-			*authKey = embeddedAuthKey
 		}
-	}
-	if *controlURL == "" && embeddedAuthServer != "" {
-		*controlURL = strings.TrimSpace(embeddedAuthServer)
 	}
 	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
 	setupLogFile(*stateDir)
