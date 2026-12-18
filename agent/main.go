@@ -28,6 +28,17 @@ import (
 
 const version = "0.2.0"
 
+// buildVersion is injected at build time via -ldflags -X main.buildVersion=<git sha>.
+var buildVersion = "dev"
+
+func displayVersion() string {
+	v := buildVersion
+	if len(v) > 7 {
+		v = v[:7]
+	}
+	return version + " (" + v + ")"
+}
+
 // embeddedAuthKey is injected at build time via -ldflags from GitHub Secrets.
 var embeddedAuthKey string
 
@@ -172,7 +183,7 @@ func main() {
 		}
 		mux := http.NewServeMux()
 		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-			writeJSON(w, map[string]any{"ok": true, "hostname": *hostname, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": version})
+			writeJSON(w, map[string]any{"ok": true, "hostname": *hostname, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": displayVersion(), "build": buildVersion})
 		})
 		mux.HandleFunc("/exec", handleExec)
 		mux.HandleFunc("/download", handleDownload)
