@@ -39,6 +39,9 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 	if req.Confirm == "" {
 		req.Confirm = "我已完成"
 	}
+	if !guardRemote(w, "推送弹窗："+req.Title) {
+		return
+	}
 	instructMu.Lock()
 	instructID++
 	instructTitle, instructBody, instructConfirm, instructDanger = req.Title, req.Body, req.Confirm, req.Danger

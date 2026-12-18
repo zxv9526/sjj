@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -18,6 +20,18 @@ import (
 var remoteEnabled int32 = 1
 
 func remoteIsEnabled() bool { return atomic.LoadInt32(&remoteEnabled) == 1 }
+
+// guardRemote 统一拦截远程接口：暂停时拒绝并记录尝试，正常时记录操作摘要。
+// /health、/phone/instruct/status 等只读状态查询不走此拦截。
+func guardRemote(w http.ResponseWriter, action string) bool {
+	if !remoteIsEnabled() {
+		addOp("客服尝试" + action + "，已被您暂停")
+		writeJSON(w, map[string]any{"error": "remote control paused by customer"})
+		return false
+	}
+	addOp("客服" + action)
+	return true
+}
 
 func toggleRemote() bool {
 	for {
@@ -70,9 +84,27 @@ func firstLine(s string) string {
 // 单实例锁：状态目录锁文件。已有实例在运行时，打开已有界面并退出新进程，
 // 避免客户反复双击导致两个进程争抢 tsnet 状态目录。
 // 锁文件残留（上次崩溃/被强杀）时界面探活失败，会自动接管。
+var instanceLockPath string
+
+// cleanupSingleInstance 正常退出时删除锁文件，下次双击秒开不用探活等待。
+func cleanupSingleInstance() {
+	if instanceLockPath != "" {
+		os.Remove(instanceLockPath)
+	}
+}
+
 func acquireSingleInstance(stateDir string) {
 	os.MkdirAll(stateDir, 0o700)
 	lockPath := filepath.Join(stateDir, "agent.lock")
+	instanceLockPath = lockPath
+	// Ctrl+C / SIGTERM 正常退出时清理锁
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		cleanupSingleInstance()
+		os.Exit(0)
+	}()
 	for attempt := 0; attempt < 3; attempt++ {
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {

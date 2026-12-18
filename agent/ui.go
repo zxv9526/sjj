@@ -6,20 +6,83 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 )
 
+// UI 状态被 main 写入、HTTP handler 并发读取，统一用 uiMu 保护。
+var uiMu sync.RWMutex
 var uiStatus = "正在连接，请稍候…"
 var uiHostname, uiToken, uiIPs string
 var uiNeedActivation bool
 var uiToolsWarning string
+var uiAdminWarning string
+var uiFailed bool
 var activationCh = make(chan string, 1)
 
+// retryCh：连接失败时客户点“重新连接”触发 main 重试（无缓冲，未在等待时点击直接丢弃）。
+var retryCh = make(chan struct{})
+
+func setUIStatus(s string) { uiMu.Lock(); uiStatus = s; uiMu.Unlock() }
+func setUIFailed(status string) {
+	uiMu.Lock()
+	uiStatus, uiFailed = status, true
+	uiMu.Unlock()
+}
+func setUIConnected(ips string) {
+	uiMu.Lock()
+	uiIPs, uiStatus, uiFailed = ips, "已连接成功！", false
+	uiMu.Unlock()
+}
+func setUINeedActivation(need bool, status string) {
+	uiMu.Lock()
+	uiNeedActivation = need
+	if status != "" {
+		uiStatus = status
+	}
+	uiMu.Unlock()
+}
+func setUIIdentity(hostname, tok string) {
+	uiMu.Lock()
+	uiHostname, uiToken = hostname, tok
+	uiMu.Unlock()
+}
+func setUIToolsWarning(s string) { uiMu.Lock(); uiToolsWarning = s; uiMu.Unlock() }
+
+type uiSnapshot struct {
+	Status, Hostname, Token, IPs, ToolsWarning, AdminWarning string
+	NeedActivation, Failed                                   bool
+}
+
+func snapshotUI() uiSnapshot {
+	uiMu.RLock()
+	defer uiMu.RUnlock()
+	return uiSnapshot{uiStatus, uiHostname, uiToken, uiIPs, uiToolsWarning, uiAdminWarning, uiNeedActivation, uiFailed}
+}
+
+// checkAdminWarning 启动时检测 Windows 管理员权限，非管理员在界面红框提示。
+func checkAdminWarning() {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
+		"([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)").Output()
+	if err == nil && strings.TrimSpace(string(out)) == "False" {
+		uiMu.Lock()
+		uiAdminWarning = "当前不是管理员权限，硬件检测可能不准确、后续安装也需要管理员权限。请关闭程序，右键本程序 → 以管理员身份运行。"
+		uiMu.Unlock()
+	}
+}
+
 func startUI() {
+	go checkAdminWarning()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		snap := snapshotUI()
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		fmt.Fprintf(w, `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>家庭 NAS 安装助手</title>
 <style>body{font-family:sans-serif;max-width:560px;margin:60px auto;padding:0 20px;text-align:center;color:#222}
@@ -28,29 +91,34 @@ button{font-size:18px;padding:12px 32px;border-radius:10px;cursor:pointer}
 textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px;box-sizing:border-box}
 .tip{color:#666;font-size:14px;line-height:1.6}
 .warn{color:#b00020;background:#fdecea;padding:14px;border-radius:12px;font-size:16px;line-height:1.6}</style></head><body>
-<h1>家庭 NAS 安装助手</h1><p id="status">%s</p>`, html.EscapeString(uiStatus))
-		if uiToolsWarning != "" {
-			fmt.Fprintf(w, `<p class="warn">%s</p>`, html.EscapeString(uiToolsWarning))
+<h1>家庭 NAS 安装助手</h1><p id="status">%s</p>`, html.EscapeString(snap.Status))
+		if snap.ToolsWarning != "" {
+			fmt.Fprintf(w, `<p class="warn">%s</p>`, html.EscapeString(snap.ToolsWarning))
 		}
-		if uiNeedActivation {
+		fmt.Fprintf(w, `<p class="warn" id="adminWarn" style="display:%s">%s</p>`,
+			map[bool]string{true: "block", false: "none"}[snap.AdminWarning != ""], html.EscapeString(snap.AdminWarning))
+		if snap.NeedActivation {
 			fmt.Fprint(w, `<p>把客服给你的激活码粘贴到下面，然后点连接：</p>
 <form method="post" action="/activate"><textarea name="code" placeholder="HC2:..."></textarea>
 <p><button type="submit">连接</button></p></form>
 <p class="tip">激活码只能用一次。连接成功后页面会显示配对码，把配对码发给客服即可，全程不用敲命令。</p>`)
-		} else if uiToken != "" {
+		} else if snap.Token != "" {
 			fmt.Fprintf(w, `<p>把下面的配对码发给客服：</p><div class="code" id="code">%s<br>%s</div>
 <p><button onclick="copyCode(this)">复制配对码</button></p>
 <p class="tip">客服检测完成后，会通过弹窗通知你确认安装。安装会清空硬盘，请提前备份重要文件。<br>请保持这个窗口和程序开着，不要关闭。</p>
-<button disabled>确认安装（等待客服检测）</button>`, html.EscapeString(uiHostname), html.EscapeString(uiToken))
+<p class="tip" id="flow">流程：① 已连接客服 → ② 客服检测中 → ③ 等待您的确认弹窗</p>`, html.EscapeString(snap.Hostname), html.EscapeString(snap.Token))
 		}
 		fmt.Fprint(w, `<hr style="margin:28px 0;border:0;border-top:1px solid #ddd">
 <p><button id="remoteBtn" onclick="toggleRemote()">暂停远程控制</button></p>
+<p><button id="reconnectBtn" onclick="reconnect()" style="display:none;background:#07c160;color:#fff;border:0">重新连接</button>
+<button id="exitBtn" onclick="exitProgram()">退出程序</button></p>
 <p class="tip">暂停后客服无法远程操作这台电脑，恢复后才能继续。</p>
 <div style="text-align:left"><p style="font-weight:bold">最近操作记录</p><ul id="ops" style="color:#555;font-size:14px;line-height:1.7;padding-left:20px"></ul></div>`)
 		fmt.Fprintf(w, `<p class="tip">版本 %s</p>
 <div id="mask" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99">
 <div id="mbox" style="background:#fff;max-width:480px;margin:18vh auto;padding:28px;border-radius:16px;text-align:center">
 <h2 id="mt"></h2><p id="mb" style="font-size:19px;line-height:1.7;white-space:pre-line"></p>
+<p id="mcheckWrap" style="display:none;font-size:17px"><label><input type="checkbox" id="mcheck" onchange="updateDangerBtn()"> 我已知晓风险并已做好备份</label></p>
 <button id="mok" style="font-size:19px;padding:14px 44px;border-radius:10px;background:#07c160;color:#fff;border:0;cursor:pointer"></button>
 </div></div>
 <script>
@@ -64,15 +132,46 @@ async function copyCode(btn){
  document.body.removeChild(ta);
  btn.innerText=ok?'已复制':'复制失败，请长按选中配对码手动复制';
 }
+function applyRemote(enabled){
+ const rb=document.getElementById('remoteBtn');
+ if(rb){ rb.innerText=enabled?'暂停远程控制':'恢复远程控制'; rb.style.background=enabled?'':'#b00020'; rb.style.color=enabled?'':'#fff'; }
+}
 async function toggleRemote(){
- try{ await fetch('/remote/toggle',{method:'POST'}); }catch(e){}
+ const rb=document.getElementById('remoteBtn');
+ if(rb) rb.disabled=true;
+ try{
+  const s=await (await fetch('/remote/toggle',{method:'POST'})).json();
+  applyRemote(s.remote_enabled);
+ }catch(e){}
+ if(rb) rb.disabled=false;
+}
+async function reconnect(){
+ const b=document.getElementById('reconnectBtn'); b.disabled=true; b.innerText='正在重新连接…';
+ try{ await fetch('/reconnect',{method:'POST'}); }catch(e){}
+ setTimeout(()=>{ b.disabled=false; b.innerText='重新连接'; },3000);
+}
+async function exitProgram(){
+ if(!confirm('确定要退出程序吗？退出后客服将无法远程操作。')) return;
+ try{ await fetch('/exit',{method:'POST'}); }catch(e){}
+ document.body.innerHTML='<h1>程序已退出</h1><p>可以关闭这个页面了。需要时重新双击程序即可。</p>';
+}
+let dangerConfirm='', dangerLeft=0, dangerTimer=null;
+function updateDangerBtn(){
+ const ok=document.getElementById('mok');
+ const checked=document.getElementById('mcheck').checked;
+ ok.disabled=!(dangerLeft<=0 && checked);
+ ok.innerText=dangerLeft>0 ? dangerConfirm+'（'+dangerLeft+'）' : dangerConfirm;
+ ok.style.opacity=ok.disabled?'0.5':'1';
 }
 async function poll(){
  try{
   const s=await (await fetch('/uistatus')).json();
   document.getElementById('status').innerText=s.status;
-  const rb=document.getElementById('remoteBtn');
-  if(rb){ rb.innerText=s.remote_enabled?'暂停远程控制':'恢复远程控制'; rb.style.background=s.remote_enabled?'':'#b00020'; rb.style.color=s.remote_enabled?'':'#fff'; }
+  applyRemote(s.remote_enabled);
+  const aw=document.getElementById('adminWarn');
+  if(aw && s.admin_warning){ aw.innerText=s.admin_warning; aw.style.display='block'; }
+  const rc=document.getElementById('reconnectBtn');
+  if(rc) rc.style.display=s.failed?'':'none';
   const ul=document.getElementById('ops');
   if(ul && s.ops){ ul.innerHTML=''; s.ops.forEach(function(o){ const li=document.createElement('li'); li.innerText=o; ul.appendChild(li); }); }
   if(wasActivation && !s.need_activation){ location.reload(); return; }
@@ -86,8 +185,15 @@ async function poll(){
     if(d.danger){
       box.style.border='5px solid #b00020'; mt.style.color='#b00020';
       mt.innerText='【重要】'+d.title; ok.style.background='#b00020';
+      document.getElementById('mcheckWrap').style.display='block';
+      document.getElementById('mcheck').checked=false;
+      dangerConfirm=d.confirm; dangerLeft=5; updateDangerBtn();
+      clearInterval(dangerTimer);
+      dangerTimer=setInterval(()=>{ dangerLeft--; if(dangerLeft<=0) clearInterval(dangerTimer); updateDangerBtn(); },1000);
     }else{
       box.style.border=''; mt.style.color=''; ok.style.background='#07c160';
+      document.getElementById('mcheckWrap').style.display='none';
+      ok.disabled=false; ok.style.opacity='1';
     }
     document.getElementById('mask').style.display='block';
   }
@@ -99,10 +205,35 @@ document.getElementById('mok').onclick=async()=>{
  document.getElementById('mask').style.display='none';
 };
 poll();
-</script></body></html>`, version, uiNeedActivation)
+</script></body></html>`, version, snap.NeedActivation)
 	})
 	mux.HandleFunc("/uistatus", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, map[string]any{"status": uiStatus, "need_activation": uiNeedActivation, "hostname": uiHostname, "remote_enabled": remoteIsEnabled(), "ops": recentOps()})
+		snap := snapshotUI()
+		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "remote_enabled": remoteIsEnabled(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning})
+	})
+	mux.HandleFunc("/reconnect", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		addOp("您点击了重新连接")
+		select {
+		case retryCh <- struct{}{}:
+		default:
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/exit", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			cleanupSingleInstance()
+			os.Exit(0)
+		}()
 	})
 	mux.HandleFunc("/remote/toggle", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -123,9 +254,15 @@ poll();
 		writeJSON(w, map[string]any{"id": instructID, "title": instructTitle, "body": instructBody, "confirm": instructConfirm, "acked": instructAcked, "danger": instructDanger})
 	})
 	mux.HandleFunc("/instruct/ack", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		instructMu.Lock()
 		instructAcked = true
+		title := instructTitle
 		instructMu.Unlock()
+		addOp("您已确认：" + title)
 		writeJSON(w, map[string]any{"ok": true})
 	})
 	mux.HandleFunc("/activate", func(w http.ResponseWriter, r *http.Request) {
@@ -135,13 +272,11 @@ poll();
 		}
 		code := strings.TrimSpace(r.FormValue("code"))
 		if code == "" || parseHC2(code) == "" {
-			uiNeedActivation = true
-			uiStatus = "激活码不正确，请检查后重新粘贴"
+			setUINeedActivation(true, "激活码不正确，请检查后重新粘贴")
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
-		uiNeedActivation = false
-		uiStatus = "正在连接，请稍候…"
+		setUINeedActivation(false, "正在连接，请稍候…")
 		select {
 		case activationCh <- code:
 		default:

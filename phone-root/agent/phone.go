@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -71,6 +74,9 @@ func handlePhoneStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	if !guardRemote(w, "查看手机连接状态") {
+		return
+	}
 	adb, fb := findTool("adb"), findTool("fastboot")
 	adbOut, fbOut := runTool(adb, "devices"), runTool(fb, "devices")
 	fbList := parseDeviceList(fbOut)
@@ -81,10 +87,15 @@ func handlePhoneStatus(w http.ResponseWriter, r *http.Request) {
 		"version": version,
 	}
 	// 手机在 fastboot 模式时补关键信息，刷机前核对型号/解锁/槽位
-	if fb != "" && len(fbList) > 0 {
+	if len(fbList) > 1 {
+		// 多台 fastboot 设备：拒绝盲操作，让客服确认只留一台
+		resp["fastboot_state"] = "multiple"
+	} else if fb != "" && len(fbList) == 1 {
+		resp["fastboot_state"] = "single"
+		resp["fastboot_serial"] = fbList[0]["serial"]
 		info := map[string]string{}
-		for _, k := range []string{"product", "unlocked", "current-slot"} {
-			out := runTool(fb, "getvar", k)
+		for _, k := range []string{"product", "unlocked", "current-slot", "is-userspace"} {
+			out := runTool(fb, "-s", fbList[0]["serial"], "getvar", k)
 			info[k] = out
 			for _, line := range strings.Split(out, "\n") {
 				if strings.HasPrefix(line, k+":") {
@@ -101,6 +112,9 @@ func handlePhoneStatus(w http.ResponseWriter, r *http.Request) {
 func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("X-Agent-Token") != token {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if !guardRemote(w, "检测手机型号和版本") {
 		return
 	}
 	adb := findTool("adb")
@@ -139,6 +153,7 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		"ro.build.slot_suffix",
 		"ro.build.ab_update", "ro.build.version.incremental",
 		"sys.oem_unlock_allowed", "ro.boot.vbmeta.device_state",
+		"ro.boot.dynamic_partitions", "ro.product.vendor.device",
 	} {
 		props[k] = runTool(adb, "-s", serial, "shell", "getprop", k)
 	}
@@ -177,6 +192,9 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 	if req.Confirm == "" {
 		req.Confirm = "我已完成"
 	}
+	if !guardRemote(w, "推送弹窗："+req.Title) {
+		return
+	}
 	instructMu.Lock()
 	instructID++
 	instructTitle, instructBody, instructConfirm, instructDanger = req.Title, req.Body, req.Confirm, req.Danger
@@ -207,7 +225,77 @@ func checkTools() {
 		missing = append(missing, "fastboot")
 	}
 	if len(missing) > 0 {
-		uiToolsWarning = "缺少刷机工具：" + strings.Join(missing, "、") +
-			"。请确认 tools 文件夹和本程序放在同一个目录里，然后关闭程序重新打开。也可以先把配对码发给客服。"
+		setUIToolsWarning("缺少刷机工具：" + strings.Join(missing, "、") +
+			"。请确认 tools 文件夹和本程序放在同一个目录里，然后关闭程序重新打开。也可以先把配对码发给客服。")
 	}
+}
+
+// handleBackupVerify 校验原厂分区备份完整性：backup 目录下 boot/init_boot/vbmeta
+// 必须存在且大小>0，返回 SHA256 清单，刷机前客服核对后才允许刷入。
+// 可选参数 dir（JSON body 或 ?dir=）指定备份目录，默认 exe 同目录 backup/ 或当前目录 backup/。
+func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Agent-Token") != token {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if !guardRemote(w, "校验原厂分区备份") {
+		return
+	}
+	dir := r.URL.Query().Get("dir")
+	if dir == "" && r.Body != nil {
+		var req struct {
+			Dir string `json:"dir"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		dir = req.Dir
+	}
+	if dir == "" {
+		if exe, err := os.Executable(); err == nil {
+			dir = filepath.Join(filepath.Dir(exe), "backup")
+		}
+		if _, err := os.Stat(dir); err != nil {
+			if cwd, err := os.Getwd(); err == nil {
+				dir = filepath.Join(cwd, "backup")
+			}
+		}
+	} else if !filepath.IsAbs(dir) {
+		if exe, err := os.Executable(); err == nil {
+			dir = filepath.Join(filepath.Dir(exe), dir)
+		}
+	}
+	want := map[string]bool{"boot": true, "init_boot": true, "vbmeta": true}
+	files := map[string]any{}
+	filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		name := strings.ToLower(info.Name())
+		name = strings.TrimSuffix(name, ".img")
+		if !want[name] {
+			return nil
+		}
+		// 同名多个候选时保留最大的那个
+		if prev, ok := files[name].(map[string]any); ok && prev["size"].(int64) >= info.Size() {
+			return nil
+		}
+		sum := ""
+		if f, err := os.Open(path); err == nil {
+			h := sha256.New()
+			io.Copy(h, f)
+			f.Close()
+			sum = hex.EncodeToString(h.Sum(nil))
+		}
+		files[name] = map[string]any{"path": path, "size": info.Size(), "sha256": sum}
+		return nil
+	})
+	missing := []string{}
+	for name := range want {
+		f, ok := files[name].(map[string]any)
+		if !ok || f["size"].(int64) <= 0 || f["sha256"] == "" {
+			missing = append(missing, name)
+		}
+	}
+	writeJSON(w, map[string]any{
+		"ok": len(missing) == 0, "dir": dir, "files": files, "missing": missing,
+	})
 }

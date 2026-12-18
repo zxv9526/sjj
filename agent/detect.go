@@ -16,9 +16,21 @@ J Cores (Get-CimInstance Win32_Processor).NumberOfLogicalProcessors
 J RAM_GB ([math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB,1))
 Get-CimInstance Win32_DiskDrive | ForEach-Object { J Disk "$($_.Model) $([math]::Round($_.Size/1GB))GB $($_.InterfaceType)" }
 Get-NetAdapter -Physical | ForEach-Object { J NIC "$($_.Name) $($_.InterfaceDescription) $($_.Status)" }
-J UEFI $(if($env:firmware_type){$env:firmware_type}else{'unknown'})
+try {
+  $pe = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name PEFirmwareType).PEFirmwareType
+  J UEFI $(if($pe -eq 2){'UEFI'}elseif($pe -eq 1){'LegacyBIOS'}elseif($env:firmware_type){$env:firmware_type}else{'unknown'})
+} catch { J UEFI $(if($env:firmware_type){$env:firmware_type}else{'unknown'}) }
 try { J SecureBoot (Confirm-SecureBootUEFI) } catch { J SecureBoot 'unknown' }
-try { Get-BitLockerVolume | ForEach-Object { J BitLocker "$($_.MountPoint) $($_.ProtectionStatus)" } } catch { J BitLocker 'unknown' }
+$bl = $null
+try { $bl = Get-BitLockerVolume } catch {}
+if ($bl) { $bl | ForEach-Object { J BitLocker "$($_.MountPoint) $($_.ProtectionStatus) $($_.VolumeStatus)" } }
+else {
+  # 家庭版/设备加密兜底：manage-bde
+  try {
+    $mb = manage-bde -status $env:SystemDrive 2>$null | Select-String 'Protection Status|Conversion Status|保护状态|转换状态'
+    if ($mb) { J BitLocker (($mb | ForEach-Object { $_.Line.Trim() }) -join '; ') } else { J BitLocker 'unknown' }
+  } catch { J BitLocker 'unknown' }
+}
 J Model "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
 try { Get-Disk | ForEach-Object { J DiskStyle "$($_.Number) $($_.PartitionStyle) Boot=$($_.IsBoot) $([math]::Round($_.Size/1GB))GB" } } catch { J DiskStyle 'unknown' }
 J OS (Get-CimInstance Win32_OperatingSystem).Caption
@@ -58,6 +70,9 @@ echo FastStartup=n/a
 func handleDetect(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("X-Agent-Token") != token {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if !guardRemote(w, "检测硬件信息") {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)

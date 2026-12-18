@@ -61,12 +61,12 @@ func main() {
 	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
 	setupLogFile(*stateDir)
 	acquireSingleInstance(*stateDir)
+	defer cleanupSingleInstance()
 	token = loadOrCreateToken(*stateDir)
-	uiHostname, uiToken = *hostname, token
+	setUIIdentity(*hostname, token)
 	needActivation := runtime.GOOS == "windows" && *authKey == "" && !hasTsnetState(*stateDir)
 	if needActivation {
-		uiNeedActivation = true
-		uiStatus = "等待输入激活码"
+		setUINeedActivation(true, "等待输入激活码")
 	}
 	checkTools()
 	if runtime.GOOS == "windows" {
@@ -78,59 +78,73 @@ func main() {
 		if *authKey != "" {
 			break
 		}
-		uiNeedActivation = true
-		uiStatus = "激活码不正确，请检查后重新粘贴"
+		setUINeedActivation(true, "激活码不正确，请检查后重新粘贴")
 	}
-	srv := &tsnet.Server{
-		Hostname:   *hostname,
-		AuthKey:    *authKey,
-		ControlURL: *controlURL,
-		Dir:        filepath.Join(*stateDir, "tsnet"),
-	}
-	defer srv.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	st, err := srv.Up(ctx)
-	if err != nil {
-		log.Printf("tsnet up failed: %v", err)
-		uiStatus = "连接失败，请检查网络后关闭程序重新打开。错误：" + err.Error()
-		if runtime.GOOS == "windows" {
-			select {}
+	// 连接/监听失败不死等：界面提供“重新连接”和“退出程序”，客户点重新连接后重试。
+	for {
+		srv := &tsnet.Server{
+			Hostname:   *hostname,
+			AuthKey:    *authKey,
+			ControlURL: *controlURL,
+			Dir:        filepath.Join(*stateDir, "tsnet"),
 		}
-		log.Fatalf("tsnet up failed: %v", err)
-	}
-	ips := []string{}
-	for _, ip := range st.TailscaleIPs {
-		ips = append(ips, ip.String())
-	}
-	fmt.Println("=== phone-root agent online ===")
-	fmt.Println("hostname:", *hostname)
-	fmt.Println("tailnet IPs:", strings.Join(ips, ", "))
-	fmt.Println("pairing token:", token)
-	fmt.Println("Give the hostname and token to your operator. Keep this window open.")
-	uiIPs = strings.Join(ips, ", ")
-	uiStatus = "已连接成功！"
-
-	ln, err := srv.Listen("tcp", ":8765")
-	if err != nil {
-		log.Printf("listen: %v", err)
-		uiStatus = "启动失败，请关闭程序重新打开。错误：" + err.Error()
-		if runtime.GOOS == "windows" {
-			select {}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		st, err := srv.Up(ctx)
+		cancel()
+		if err != nil {
+			log.Printf("tsnet up failed: %v", err)
+			srv.Close()
+			if runtime.GOOS != "windows" {
+				log.Fatalf("tsnet up failed: %v", err)
+			}
+			setUIFailed("连接失败，请检查网线或 Wi-Fi 是否联网，然后点下面的“重新连接”。错误：" + err.Error())
+			<-retryCh
+			setUIStatus("正在重新连接，请稍候…")
+			continue
 		}
-		log.Fatalf("listen: %v", err)
+		ips := []string{}
+		for _, ip := range st.TailscaleIPs {
+			ips = append(ips, ip.String())
+		}
+		fmt.Println("=== phone-root agent online ===")
+		fmt.Println("hostname:", *hostname)
+		fmt.Println("tailnet IPs:", strings.Join(ips, ", "))
+		fmt.Println("pairing token:", token)
+		fmt.Println("Give the hostname and token to your operator. Keep this window open.")
+		setUIConnected(strings.Join(ips, ", "))
+
+		ln, err := srv.Listen("tcp", ":8765")
+		if err != nil {
+			log.Printf("listen: %v", err)
+			srv.Close()
+			if runtime.GOOS != "windows" {
+				log.Fatalf("listen: %v", err)
+			}
+			setUIFailed("启动失败，请点下面的“重新连接”，或退出程序后重新打开。错误：" + err.Error())
+			<-retryCh
+			setUIStatus("正在重新连接，请稍候…")
+			continue
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, map[string]any{"ok": true, "hostname": *hostname, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": version})
+		})
+		mux.HandleFunc("/exec", handleExec)
+		mux.HandleFunc("/phone/detect", handlePhoneDetect)
+		mux.HandleFunc("/phone/status", handlePhoneStatus)
+		mux.HandleFunc("/phone/backup/verify", handleBackupVerify)
+		mux.HandleFunc("/phone/instruct", handleInstruct)
+		mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
+		err = http.Serve(ln, mux)
+		srv.Close()
+		if runtime.GOOS != "windows" {
+			log.Fatal(err)
+		}
+		log.Printf("serve failed: %v", err)
+		setUIFailed("连接中断，请点下面的“重新连接”。错误：" + err.Error())
+		<-retryCh
+		setUIStatus("正在重新连接，请稍候…")
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, map[string]any{"ok": true, "hostname": *hostname, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": version})
-	})
-	mux.HandleFunc("/exec", handleExec)
-	mux.HandleFunc("/phone/detect", handlePhoneDetect)
-	mux.HandleFunc("/phone/status", handlePhoneStatus)
-	mux.HandleFunc("/phone/instruct", handleInstruct)
-	mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
-	log.Fatal(http.Serve(ln, mux))
 }
 
 type execReq struct {
