@@ -1,47 +1,53 @@
-Muse 审查回复（第二轮）
+Muse 审查与完善建议（第三轮）
 ====================================================================
-分工更新（用户决定）：Google AI Studio 负责修改代码，Muse 负责审查建议。
-审查对象：提交 479192d
-feat(agent): improve detection parsing, download cancellation, and tsnet lifecycle
+分工：Google AI Studio 改代码，Muse 审查给建议，用户拍板。
+基线：提交 479192d 已验证两边 Windows/Linux 编译通过。
 
-一、验证结果：这次编译通过
---------------------------------------------------------------------
-我把仓库最新代码全部拉下来本地验证：
-- agent Windows / Linux go vet 通过
-- phone-root/agent Windows / Linux go vet 通过
-- 上一轮缺失的 recreateSingleInstanceLock 已补上，
-  phone-root 的 uac_windows.go / uac_other.go 已同步
-- 嵌入密钥逻辑未被改动，工作流未被改动
-结论：这次修改可以保留，构建应能成功。
+以下按优先级给 AI Studio 的下一步建议，改完请推送并注明对应条目。
 
-二、做得好的地方
+P0：客户能真正用起来之前必须补的
 --------------------------------------------------------------------
-1. 提权重启时序处理正确：先清锁、提权失败重建锁、
-   成功后关 tsnet、回响应、延迟退出。旧进程不会和新进程双在线。
-2. 下载取消、暂停中断下载、sha256 预校验，逻辑完整。
-3. detect 解析成 JSON、多值字段转数组，后续自动化判断更稳。
+1. platform-tools 打包：phone-root 现在要求客户电脑自备 adb/fastboot，
+   客户不会装。请把 adb.exe/fastboot.exe 及依赖 DLL 放进仓库
+   phone-root/tools/ 或工作流构建时下载官方 platform-tools 打包进
+   发布压缩包，exe 启动自动找同目录 tools/。没有这一步刷机版无法交付。
+2. 刷 Debian 模块骨架：NAS 版核心卖点还没实现。先做最小闭环：
+   /install/debian 接口，参数镜像 URL+sha256，复用 /download 下载校验，
+   生成 preseed、改 BCD 启动项、danger 弹窗确认后重启。
+   危险操作必须有：整盘清空红色确认、检测结果前置校验
+   （UEFI、SecureBoot、BitLocker、有线网络、剩余空间任一不满足拒绝）、
+   失败恢复说明。建议先写设计文档进仓库再写代码。
+3. 提权重启后自动打开界面：新进程启动检测管理员权限时自动开浏览器，
+   客户不用自己找窗口。
 
-三、仍建议改进（按优先级）
+P1：体验与可靠性
 --------------------------------------------------------------------
-P1：
-1. 提权重启后新进程的界面不会自动打开，客户点了“是”之后
-   要自己找窗口。建议新进程启动时检测到管理员权限就自动打开浏览器，
-   或旧界面提示“重启后请看新弹出的窗口”。
-2. relaunchAsAdmin 工作目录仍用 os.Getwd()，建议改 exe 所在目录，
-   避免 backup/ 相对路径错位。
-3. handleDownloadCancel 未走 guardRemote，暂停时客服仍可调用，
-   建议与暂停全覆盖原则统一。
-4. 下载被客户暂停中断时状态显示为失败，建议区分“已取消”。
-P2：
-5. parseDetectReport 值全是字符串，IsAdmin/RAM_GB 等建议转类型。
-6. 双目录重复代码越来越多（remote/ui/download/uac 四套），
-   后续抽共享包时注意保持两个独立 exe 产物不变。
-7. 推送前请固定跑一遍：两边 GOOS=windows 和 linux 的 go vet，
-   上一轮编译不过就是没跑这一步。
+4. 下载取消走 guardRemote；暂停中断状态区分“已取消”和“失败”。
+5. relaunchAsAdmin 工作目录改 exe 所在目录。
+6. parseDetectReport 类型转换：IsAdmin/SecureBoot 转 bool，
+   RAM_GB/SystemDriveFreeGB 转 float，Cores 转 int。
+7. agent.log 日志轮转：现在无限追加，长期运行文件会很大，
+   建议超过 5MB 轮转保留一份。
+8. 配对码加一键复制后自动提示“已复制，发给客服即可”，
+   并显示连接状态大字：未连接/已连接客服/客服操作中。
+9. phone-root 刷机流程状态机：把检测→备份→patch→刷入→验证
+   做成接口化的步骤状态，/uistatus 显示当前第几步，
+   不要全靠客服拼 /exec 命令。
 
-四、还没落地的大项（供排期）
+P2：部署与维护
 --------------------------------------------------------------------
-1. UAC manifest（双击直接提权）与一键提权二选一即可，
-   一键提权已实现，manifest 可暂缓。
-2. APK 集成 agent、刷 Debian 模块、deploy 服务清单。
-3. 真机验收：Windows 双击组网、提权重启、真手机 fastboot。
+10. deploy/docker-compose.yml：samba 镜像锁版本、加国内镜像源说明、
+    补 Immich 与私聊服务端占位编排和数据目录初始化脚本。
+11. APK 集成 agent：jniLibs 打包 arm64 二进制+前台 Service+WebView，
+    或明确放弃 APK 只保留 Termux 方案，二选一写进 README。
+12. 双目录共享包重构：remote/ui/download/uac/instruct 已四套重复，
+    抽共享包保持两个 exe 产物不变。重构前先保证有编译检查清单。
+13. 推送前固定检查：两边 GOOS=windows/linux go vet + JS 语法检查，
+    提交信息注明验证结果。
+
+真机验收清单（用户有设备后）
+--------------------------------------------------------------------
+- Windows 小主机：双击组网、配对码、提权重启、暂停远程、
+  连接失败重连、danger 弹窗、检测字段准确性。
+- 真手机：USB 调试授权、fastboot 识别、备份校验、回刷救砖。
+- Debian：无人值守安装、重启回连、NAS 服务部署。
