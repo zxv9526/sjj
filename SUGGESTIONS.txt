@@ -1,86 +1,215 @@
-家庭 NAS / 私聊小主机（含 phone-root）项目代码审查与完善建议
+家庭 NAS / 私聊小主机 & phone-root 审查与完善建议
+====================================================================
+审查基线说明：
+- 本次基于工作区最新代码（无 .git 目录，按 2026-12-17 最新文件快照，
+  含已更新的 .github/workflows/build.yml 与 REQUIREMENTS.txt）。
+- 已确认 .github/workflows/build.yml 已独立编译 phone-root-agent.exe，
+  Go 版本（go 1.27.4）、构建期注入 TS_AUTHKEY、Tailscale ACL、
+  保留 github/workflows/build.yml 以及双 exe 独立架构均按既定方案保留，
+  本文不再提出相悖建议，仅聚焦影响客户使用、刷机安全与功能落地的问题。
+
+
+====================================================================
+P0：刷机安全与客户直接安装使用的阻断问题（最优先）
 ====================================================================
 
-说明：本建议基于全仓源码梳理生成，重点关注构建发布、安全风险、跨平台运行及对照 PLAN.md / phone-root/README.md 的落地差距。
+1. 【刷机安全】phone-root 缺少强校验机制与 Boot/Init_boot 区分，存在变砖风险
+   - 问题在哪：phone-root/agent/phone.go 的 handlePhoneDetect（第 93-103 行）
+     仅读取 10 个基础属性，缺少 `ro.build.ab_update`、`ro.boot.dynamic_partitions`、
+     `ro.build.version.incremental`、`sys.oem_unlock_allowed`、`ro.boot.vbmeta.device_state`；
+     且没有 fastboot 状态下的 `fastboot getvar all` 检测；
+     同时缺少专用的固件下载、SHA256 校验、原厂分区备份校验接口。
+   - 影响什么：
+     (1) Android 13+ 新机型多数需要修补 `init_boot` 而非 `boot`，若仅凭人工目测
+         容易刷错分区导致无法开机；
+     (2) 型号/系统版本（fingerprint / incremental）不匹配若未做程序级强拦截，
+         一旦误刷就会变砖；
+     (3) 依赖通用 `/exec` 拼命令下载大固件包和备份分区，容易误触 10 分钟限制或
+         因路径/空格/输出截断出错，且无法核验 `backup/` 原厂镜像是否完整可恢复。
+   - 建议怎么改：
+     (1) **型号/版本不匹配必须停**：在 `/phone/detect` 补齐 `ro.build.ab_update`、
+         `ro.build.version.incremental`、`ro.product.vendor.device`、
+         `sys.oem_unlock_allowed`，并在 `/phone/status` 或新增 `/phone/fastboot-info`
+         返回 `fastboot getvar product`、`unlocked`、`current-slot`；在固件校验端点中
+         强制校验设备代号 + 版本号 + SHA256，任一项不匹配直接拒绝执行刷入。
+     (2) **刷前备份原厂分区**：新增 `/phone/backup/verify`（或专用备份接口），
+         将原厂 `boot` / `init_boot` / `vbmeta` 存入 `backup/<型号>_<序列号>_<版本号>/`
+         并生成 SHA256 清单，确认文件存在且大小合法后才允许下一步。
+     (3) **解锁清数据强提醒**：在客户 UI 的弹窗协议中增加“高危红框确认”样式
+         （例如 `danger: true` 字段），在执行解锁 Bootloader 或清盘刷 Debian 前，
+         强制弹出醒目提示“解锁手机将清空全部照片/微信等数据”或“将清空电脑硬盘”，
+         让客户明确点选“我已备份并确认继续”。
+   - 大概工作量：1.5 ~ 2 天（Go 服务端封装接口 + UI 危险确认弹窗）。
+
+2. 【客户使用】双击运行两次导致 tsnet 状态目录锁死、或网络连接失败后卡死无法恢复
+   - 问题在哪：
+     (1) agent/main.go 第 94-100 行、phone-root/agent/main.go 第 94-101 行：
+         `srv.Up(ctx)` 超时或失败后，Windows 下执行 `select {}` 死等，界面只提示
+         “请关闭程序重新打开”，无法在线重试。
+     (2) agent/ui.go 第 112 行：本地 UI 尝试绑定 `18080~18083`，如果客户不小心
+         关闭浏览器标签后又双击了一次 exe，第二个进程会和第一个进程争抢同一个
+         `~/.family-nas-agent/tsnet` 目录锁，导致第二个进程直接连接失败。
+   - 影响什么：客户不懂查看后台进程，以为“双击没反应”就会反复双击，结果两个进程
+     互锁导致无法上线；或者刚开电脑联网慢导致 3 分钟超时后彻底卡死。
+   - 建议怎么改：
+     (1) 启动时做单实例互斥（Windows 命名互斥体或本地锁文件）；若检测到已有实例
+         在运行，直接用浏览器打开已运行的 UI 地址 `http://127.0.0.1:<已占端口>` 并退出新进程。
+     (2) `srv.Up` 失败时不要永久 `select {}`，在 UI 上提供“点击重新连接”按钮，
+         同时检测系统代理/网络连通性给出通俗提示（如“请检查网线或 Wi-Fi 是否联网”）。
+   - 大概工作量：0.5 天。
+
+3. 【客户使用】Windows 未请求管理员权限（UAC），导致硬件检测误报与后续无法刷机
+   - 问题在哪：agent/detect.go 第 12-25 行使用 `$ErrorActionPreference='SilentlyContinue'`，
+     直接调用 `Confirm-SecureBootUEFI`、`Get-BitLockerVolume`；后续刷 Debian 还需要
+     修改 BCD 启动项与写入磁盘。
+   - 影响什么：客户直接双击 exe 默认是普通用户权限。非管理员权限下，BitLocker 和
+     Secure Boot 检测会被 `SilentlyContinue` 静默吞掉错误，输出空值或 `unknown`，
+     导致 Muse 误判客户机器环境，甚至在刷机阶段才发现没权限。
+   - 建议怎么改：
+     (1) 在 Windows 构建时嵌入 UAC `requireAdministrator` 清单（manifest），
+         让客户双击时直接弹出 Windows 标准的“是否允许此应用对设备进行更改”点“是”即可；
+     (2) 在 `detect.go` 中显式返回 `IsAdmin=true/false`，若未提权则在 UI 顶部
+         显示红色醒目提示“请右键本程序 → 以管理员身份运行”。
+   - 大概工作量：0.5 天（embed `.syso` manifest 资源 + 检测字段）。
+
+4. 【客户使用】tools/make_customer_exe.py 与 phone-root 的激活码标记不匹配
+   - 问题在哪：
+     - agent/main.go 第 302 行读取 `"\nFAMILY_NAS_ACTIVATION:"`；
+     - phone-root/agent/main.go 第 304 行读取 `"\nPHONE_ROOT_ACTIVATION:"`；
+     - tools/make_customer_exe.py 第 18 行写死为 `b"\nFAMILY_NAS_ACTIVATION:"`。
+   - 影响什么：虽然当前默认用内置 `TS_AUTHKEY`，但一旦需要用 `make_customer_exe.py`
+     给特定客户生成带专属 `HC2` 的 `phone-root-agent.exe`，嵌入会静默无效。
+   - 建议怎么改：在 `tools/make_customer_exe.py` 增加目标类型选项（或根据源文件名
+     包含 `phone-root` 自动切换对应 marker）。
+   - 大概工作量：10 分钟。
 
 
-一、关于“能否用开发服务器通过 Tailscale 连接”
---------------------------------------------------------------------
-结论：不能（也不适合在该环境运行）。
-原因：
-1. 容器与网络限制：AI Studio 开发服务器运行在受限的无状态容器中，仅开放出站 HTTP(S) 与 3000 端口的 HTTP 入口，没有完整的 TUN/WireGuard 虚拟网卡权限；容器休眠后磁盘数据会被清空，无法持久化 tsnet 的 tailscaled.state 节点状态与配对 token。
-2. 硬件与工具链缺失：容器内既没有 Go 编译环境与 Android SDK，也无法访问客户的本地 Windows/Linux 硬件环境或 USB 连接的手机（adb/fastboot）。
-3. 正确使用方式：tsnet agent 应运行在客户机（Windows/Linux）端，客服/Muse 控制端通过自身的 Tailscale/Headscale 节点访问客户机 8765 端口。
+====================================================================
+P1：功能完整性与客户体验问题（影响排查与顺利交付）
+====================================================================
+
+5. 【安全与信任】客户缺少“随时关闭远程控制”开关与可见的操作记录
+   - 问题在哪：PLAN.md 第 6 项要求“命令日志、客户可随时关闭远程”。
+     当前 `agent/main.go` 与 `phone-root/agent/main.go` 只有后台 `log.Printf`，
+     UI（ui.go）上没有任何控制远程开关与操作动态展示。
+   - 影响什么：客户看到屏幕写着“不要关闭窗口”，但不知道客服正在做什么、
+     什么时候结束，缺少安全感；遇到想中止操作时只能强行关窗。
+   - 建议怎么改：
+     (1) 在内存维护一个全局 `remoteEnabled` 开关（默认开启），UI 提供醒目的
+         “暂停远程控制 / 恢复远程控制”按钮；关闭后 `/exec` 直接拒绝执行并返回提示。
+     (2) 维护最近 20 条客户可读的中文操作摘要（如“正在检测硬件信息”“正在下载系统文件”
+         “正在等待您确认”），通过 `/uistatus` 实时展示在页面下方，不暴露原始命令行细节。
+   - 大概工作量：0.5 天。
+
+6. 【硬件检测精度】agent/detect.go 多项关键指标缺失或不准确，影响 Debian 刷机方案判定
+   - 问题在哪：agent/detect.go 第 11-25 行：
+     (1) `$env:firmware_type` 在不少 Windows 10/11 环境下为空，导致 `UEFI` 常报 `unknown`；
+     (2) `Get-BitLockerVolume` 在 Windows 家庭版或未开启完整 BitLocker（仅设备加密）时
+         可能不返回结果，需要配合 `manage-bde -status` 检查；
+     (3) 缺少**系统盘剩余空间**、**网卡是有线还是 Wi-Fi**（Debian 无人值守安装若只连着
+         Wi-Fi 往往缺无线固件与密码无法自动联网）、**磁盘序列号/ESP 分区大小**、
+         **是否开启 Windows 快速启动（Fast Startup）**；
+     (4) 输出是 `KEY=VALUE` 文本，多块硬盘或设备名带空格/乱码时不易解析。
+   - 影响什么：Muse 可能误判客户可用无线刷机或误判剩余空间，导致刷 Debian 中途失败进救援模式。
+   - 建议怎么改：改用 PowerShell `ConvertTo-Json` 输出结构化 JSON 报告，补全上述字段
+     （尤其明确标注 `HasWiredEthernet` 与 `SystemDriveFreeGB`）。
+   - 大概工作量：0.5 天。
+
+7. 【手机连接故障率】phone-root/agent/phone.go 的 ADB 解析 Bug 与多设备/未授权处理
+   - 问题在哪：phone-root/agent/phone.go 第 81-88 行：
+     (1) 首次启动 `adb devices` 时，输出包含 `* daemon not running; starting now...`
+         和 `* daemon started successfully`。代码只过滤了 `f[0] != "List"`，没有过滤
+         `*` 开头的提示行，且若没有手机连接，可能错误解析状态；
+     (2) 若电脑同时连接了多台手机或残留了安卓模拟器端口，循环会覆盖 `state`，且后续
+         `adb shell getprop` 未加 `-s <serial>` 参数，会直接报 `more than one device` 错误；
+     (3) 当手机处于 `unauthorized`（手机上还没点“允许 USB 调试”）或 `fastboot` 模式时，
+         客户端界面没有任何针对性的引导提示。
+   - 影响什么：客户插上手机后常常卡在“没反应”或客服反复询问“手机弹框点了允许没”。
+   - 建议怎么改：
+     (1) 过滤掉 `*` 开头和空行，收集所有设备序列号及状态列表返回；存在唯一设备时
+         显式传 `-s <serial>`；
+     (2) 若 `adb_state == "unauthorized"`，本地 UI 自动提示“请在手机屏幕上勾选并点击
+         ‘允许 USB 调试’”；若检测到 `fastboot` 设备，同步反馈在 `/phone/detect` 结果中。
+   - 大概工作量：0.5 天。
+
+8. 【下载与大任务超时】handleExec 的超时校验会把长任务强行截断成 60 秒
+   - 问题在哪：agent/main.go 第 149-151 行、phone-root/agent/main.go 第 150-152 行：
+     `if timeout <= 0 || timeout > 10*time.Minute { timeout = 60 * time.Second }`。
+   - 影响什么：如果 Muse 传了超过 10 分钟的 `timeout_sec`（例如下载 2GB Debian 镜像
+     或官方手机线刷包，设了 1200 秒），代码不会钳制为 10 分钟，而是**直接重置成 60 秒**，
+     导致下载一定失败。
+   - 建议怎么改：把超时上限适当放宽（如 30 分钟），超出上限时钳制为上限值（而非重置回 60 秒）；
+     同时对固件/ISO 下载提供独立的异步下载与 `/download/status` 进度查询接口，
+     在客户界面显示下载百分比，避免客户以为程序卡死而提前关掉窗口。
+   - 大概工作量：0.5 ~ 1 天。
+
+9. 【界面与交互细节】ui.go 主按钮常驻禁用、剪贴板兼容性及输入错误后的死循环
+   - 问题在哪：
+     (1) agent/ui.go 第 44 行 `<button disabled>确认安装（等待客服检测）</button>` 永远不可点，
+         但客服实际是通过 `/instruct` 弹窗确认，客户容易一直盯着灰色按钮等它变亮；
+     (2) 复制配对码只用 `navigator.clipboard.writeText`，部分老旧系统默认浏览器可能不生效，
+         且没有给出复制失败的兜底提示；
+     (3) 若走 `/activate` 路线且输入了错误的 HC2 码：`/activate` 先把 `uiNeedActivation`
+         设为 `false` 再重定向回 `/`，随后主循环解析失败又改回 `true`，存在时序竞态，
+         可能导致网页刷新后输入框消失。
+   - 建议怎么改：
+     (1) 用清晰的步骤条替代永远禁用的灰色按钮（1. 已连接客服 → 2. 硬件检测中 →
+         3. 等待您的确认弹窗）；
+     (2) 复制按钮增加 `execCommand('copy')` 降级逻辑与“复制失败请手动选中复制”兜底；
+     (3) 在 `/activate` 处理函数内同步校验 `parseHC2(code)`，格式不对直接带错误提示渲染
+         当前页，消除全局变量竞态。
+   - 大概工作量：0.5 天。
+
+10. 【Android 端落地】android/ 目录目前只是 9 行静态文案壳，无法给客户直接使用
+    - 问题在哪：android/app/src/main/java/com/familynas/agent/MainActivity.java 只有一行
+      固定文案 `TextView`，并未启动 Go 编译出的 `family-nas-agent-android-arm64`，
+      也没有读取并展示配对码和 hostname。
+    - 影响什么：目前安卓端只能靠技术人员在 Termux 里手动跑命令行二进制，普通客户装 APK 后
+      既不会连网也不会显示配对码。
+    - 建议怎么改：将 `family-nas-agent-android-arm64` 随 APK 的 `jniLibs/<abi>/libnasagent.so`
+      打包（利用 Android 允许执行 `nativeLibraryDir` 下可执行文件的特性），在 `MainActivity`
+      中启动前台 `Service` 拉起二进制并将标准输出或本地 `18080` 端口状态渲染到界面。
+    - 大概工作量：1.5 ~ 2 天（含保活与权限适配）。
+
+11. 【Debian 侧部署】deploy/ 服务配置尚缺生产可用细节
+    - 问题在哪：
+      (1) deploy/family-nas-agent.service 未指定 `-state` 参数和 `StateDirectory=family-nas-agent`。
+          在 systemd 下部分精简系统没有 `$HOME`，`os.UserHomeDir()` 可能报错导致状态存到
+          `/.family-nas-agent` 进而权限失败或每次重启换随机 `token`；
+      (2) deploy/docker-compose.yml 仅含未锁定 tag 的 `dperson/samba`，缺少国内镜像源配置、
+          Immich 与私聊服务端的实际服务定义及数据卷目录初始化说明。
+    - 建议怎么改：
+      (1) 在 `family-nas-agent.service` 增加 `StateDirectory=family-nas-agent` 与
+          `ExecStart=/usr/local/bin/family-nas-agent -hostname %H -state /var/lib/family-nas-agent`；
+      (2) 补充固定版本 tag、国内镜像加速或离线 `docker load` 包部署清单。
+    - 大概工作量：0.5 天。
 
 
-二、高优先级 Bug（直接影响构建与发包）
---------------------------------------------------------------------
-1. GitHub Actions 工作流配置重复且 phone-root-agent.exe 构建错误
-   - 现状：仓库同时存在 .github/workflows/build.yml（实际触发）和 github/workflows/build.yml（少了前导点、不生效的副本）。
-   - 问题：.github/workflows/build.yml 第 19 行直接执行 `cp ../family-nas-agent.exe ../phone-root-agent.exe`，并没有编译 phone-root/agent 目录。这会导致发布出去的 phone-root-agent.exe 实际上是家庭 NAS 程序，缺少 /phone/detect、/phone/status 接口以及 adb/fastboot 检查逻辑。
-   - 建议：修正 .github/workflows/build.yml，从 phone-root/agent 独立编译 phone-root-agent.exe，并删除无效的 github/workflows/build.yml。
+====================================================================
+P2：代码结构、可维护性与真机验证（后期优化）
+====================================================================
 
-2. tools/make_customer_exe.py 与 phone-root 的激活码标记不匹配
-   - 现状：agent/main.go 第 302 行查找 `\nFAMILY_NAS_ACTIVATION:`；phone-root/agent/main.go 第 304 行查找 `\nPHONE_ROOT_ACTIVATION:`。
-   - 问题：tools/make_customer_exe.py 第 18 行写死了 `marker = b"\nFAMILY_NAS_ACTIVATION:"`，导致该脚本无法为 phone-root-agent.exe 成功注入 HC2 激活码。
-   - 建议：在 make_customer_exe.py 中增加目标类型参数（如 nas / phone-root），分别写入对应 marker，或统一两侧的标记格式。
+12. 【代码维护】agent/ 与 phone-root/agent/ 存在大量重复代码，修 Bug 易漏改一边
+    - 问题在哪：agent/main.go、agent/ui.go、agent/instruct.go 与 phone-root/agent/ 下的
+      对应文件约 80% 逻辑完全一致，但分属两个独立 Go module。
+    - 影响什么：例如上面提到的超时截断 Bug、单实例锁、UI 竞态修复，每修一次都要两边各改一遍，
+      极易出现一个修好了另一个还坏着的情况。
+    - 建议怎么改：在保持生成两个独立 `.exe` 的前提下，在仓库内部（不改变输出产物）把
+      公共 `tsnet` 连接、配对码、弹窗、认证中间件抽成共享 Go package，两个入口分别引用。
+    - 大概工作量：0.5 ~ 1 天。
 
-3. go.mod 中的 Go 版本号异常
-   - 现状：agent/go.mod 与 phone-root/agent/go.mod 第 3 行声明为 `go 1.27.4`（配合未来日期的依赖版本）。
-   - 问题：在标准 CI 或本地构建环境下会因工具链版本不匹配而报错。
-   - 建议：核实并调整为实际稳定可用的 Go 版本与 tailscale.com 依赖版本。
+13. 【测试闭环】缺少真机全流程验收清单（对应 PLAN.md 第 8 项与 REQUIREMENTS 五.6）
+    - 当前尚未做真机闭环测试，建议按以下顺序验证后再对外提供刷机服务：
+      (1) 找一台带独显/双硬盘/开启 BitLocker/开启 SecureBoot 的真实 Windows 小主机，
+          测试：普通用户双击 UAC 提权 → 复制配对码 → Muse 远程读取 JSON 检测报告 →
+          下载 Debian ISO 并校验 SHA256 → 弹窗二次确认 → 改 BCD 无人值守安装 →
+          重启后 systemd 自动回连；
+      (2) 找一台测试安卓机（建议分别测一台高通 A/B 机型与一台老款 A-only 机型），
+          测试：未开 USB 调试 / `unauthorized` / 正常 `device` / `fastboot` 四种状态下的
+          `/phone/detect` 识别、原厂分区备份校验与恢复回刷流程；
+      (3) 客户在浏览器关闭页签后再次双击 `.exe` 的重入表现。
+    - 大概工作量：2 ~ 3 天（实机调试时间为主）。
 
-
-三、安全、认证与连接健壮性建议
---------------------------------------------------------------------
-1. 移除公用安装包内嵌的 embeddedAuthKey
-   - 现状：.github/workflows/build.yml 通过 `-ldflags "-X main.embeddedAuthKey=${{ secrets.TS_AUTHKEY }}"` 把授权密钥直接编进可下载的 exe 二进制里。
-   - 风险：任何拿到 exe 的用户都可以通过反编译或字符串提取直接获取该 Key，从而随意将任意机器接入你的 Tailnet。
-   - 建议：取消公用内置 Key，统一改用“按订单签发、带有效期与最小 ACL Tag 权限的一次性 HC2 激活码”，通过 make_customer_exe.py 按客户嵌入或由用户在界面粘贴。
-
-2. 为 HC2 激活码补充 controlURL 字段，并增加连接失败后的重试/重填机制
-   - 现状：parseHC2 目前仅解析 `{"authKey": "..."}`。在 Windows 首次运行若输入激活码后 srv.Up(ctx) 超时或失败，主流程会进入 `select {}` 死等，界面无法退回重输激活码或点击重试。
-   - 建议：
-     (a) 在 HC2 JSON 中支持可选字段 controlURL，方便未来无需重编译 exe 即可切换自建 Headscale 控制面；
-     (b) 当 tsnet 连接失败时，允许用户在本地网页 UI 上重新粘贴新激活码或触发重试，而不是只能关闭程序重开。
-
-3. 补齐“客户随时关闭远程控制”开关与操作审计展示
-   - 现状：PLAN.md 明确要求“命令日志、客户可随时关闭远程”。目前仅在后端打了 log.Printf 日志，客户无法在界面上看到远程执行过什么操作，也没有一键暂停/断开远程连接的开关。
-   - 建议：在 ui.go 界面增加“暂停/断开远程访问”按钮，并展示脱敏后的最近操作摘要与连接状态。
-
-4. 本地 Web UI（127.0.0.1:18080）的交互与安全细节
-   - 现状：客户复制配对码后，页面上的主按钮一直显示为禁用的“确认安装（等待客服检测）”；另外 /activate 与 /instruct/ack 缺少同源/CSRF 校验。
-   - 建议：让界面状态与实际流程阶段（等待连接 → 等待检测 → 检测完成 → 等待弹窗确认）联动，并在本地 POST 接口增加基础来源校验与防误触机制。
-
-
-四、功能落地差距（对照 PLAN.md 与 phone-root/README.md）
---------------------------------------------------------------------
-1. Windows 管理员权限（UAC）与硬件检测脚本完善（agent/detect.go）
-   - 现状：Confirm-SecureBootUEFI、Get-BitLockerVolume 以及后续修改 BCD 启动项都需要管理员权限。目前程序未申请 UAC 提权，且脚本第一行使用 `$ErrorActionPreference='SilentlyContinue'`，权限不足时会静默返回空或 unknown，容易误导后续刷机判断。
-   - 建议：
-     (a) 为 Windows exe 嵌入管理员权限 manifest（或启动时检测权限并在界面明确提示“请右键以管理员身份运行”）；
-     (b) 将检测输出由纯文本 KEY=VALUE 改为结构化 JSON，避免设备名称含空格/换行引起解析异常；
-     (c) 补充关键刷机前检测项：系统盘剩余空间（是否够下载 Debian 镜像）、当前联网方式是有线还是 Wi-Fi（关系到 preseed 自动联网）、是否开启快速启动/休眠、ESP 分区大小与精准磁盘编号。
-
-2. android/ 目录目前仅为空壳
-   - 现状：android/app/src/main/java/com/familynas/agent/MainActivity.java 仅有 9 行静态 TextView 提示，未集成编译出的 family-nas-agent-android-arm64，也没有展示动态配对码与激活页面。
-   - 建议：如果目标用户不需要装 Termux 手动运行二进制，需要将 Go agent 打包进 APK（例如作为资产/库文件随前台 Service 启动），并在 Activity 中嵌入 WebView 或原生界面对接本地端口状态。
-
-3. phone-root 缺少固件校验、分区备份管理与进度接口（phone-root/agent/phone.go）
-   - 现状：目前仅有 /phone/status 与 /phone/detect，固件下载、SHA256 校验、backup/ 原厂镜像备份与刷机进度提示完全依赖通用 /exec 拼接命令，面对大文件下载易触及 10 分钟超时或 1MB 输出截断限制。
-   - 建议：增加专用的异步任务/下载进度与校验端点，并将进度同步到客户本地 UI。
-
-4. 部署文件（deploy/）需补全生产细节
-   - deploy/family-nas-agent.service：建议显式添加 `StateDirectory=family-nas-agent` 与 `-state /var/lib/family-nas-agent`，避免部分 Linux 环境下因 systemd 服务缺少 $HOME 导致状态目录落到根目录或不可写位置。
-   - deploy/docker-compose.yml：当前仅包含未锁定版本的 `dperson/samba` 与注释掉的 chat 示例，建议固定稳定镜像 tag，补充国内镜像加速或离线镜像导入脚本，并落地 Immich 及私聊服务端的具体编排与环境变量模板。
-
-
-五、工程结构与仓库清理建议
---------------------------------------------------------------------
-1. 合并两套 agent 的重复代码
-   - 现状：agent/ 与 phone-root/agent/ 中的 main.go、ui.go、instruct.go 存在约 80% 完全相同的代码，后续维护极易漏改一边。
-   - 建议：重构为单一 Go module（抽取共享核心包，例如 internal/agentcore），仅保留两个独立入口与各自的专用检测/刷机扩展接口。
-
-2. 清理冗余文件
-   - 删除错误的 `github/workflows/build.yml` 目录（保留 `.github/workflows/build.yml`）。
-   - 删除根目录与 Go/Android 项目无关的 `bun.lock`。
+14. 【仓库清理】根目录残留的 `bun.lock`
+    - 说明：根目录当前存在一个非 Go/Android 项目的 `bun.lock`（历史容器环境遗留），
+      如无需 Node 工具链可酌情清理，以免误导仓库语言识别（按要求本次未做删除）。
