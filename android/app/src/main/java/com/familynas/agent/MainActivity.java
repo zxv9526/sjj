@@ -2,6 +2,7 @@ package com.familynas.agent;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
@@ -41,7 +42,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 底部导航三页：聊天（家庭聊天）/ 家庭（成员与设备）/ 设置（agent 配对等）。
+ * 底部导航四页：聊天 / 家庭 / 文件 / 设置（文件与家庭位置已互换）。
  * 聊天服务跑在客户小主机上，服务器地址在设置页填写；
  * 未连接时聊天页可本地发消息预览，连接后经 HTTP 发送到小主机。
  */
@@ -85,8 +86,20 @@ public class MainActivity extends Activity {
 
     private LinearLayout chatPage;
     private LinearLayout familyPage;
+    private LinearLayout filesPage;
     private ScrollView settingsPage;
-    private final TextView[] navItems = new TextView[3];
+    private final TextView[] navItems = new TextView[4];
+    // 聊天引用与搜索
+    private LinearLayout quoteBar;
+    private TextView quoteView;
+    private String quotedName = "";
+    private String quotedBody = "";
+    private LinearLayout searchBar;
+    private EditText searchInput;
+    private final java.util.List<View> recordRows = new java.util.ArrayList<>();
+    private final java.util.List<String> recordTexts = new java.util.ArrayList<>();
+    // 文件页
+    private TextView filesStorageView;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newCachedThreadPool();
@@ -170,9 +183,11 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         chatPage = buildChatPage();
         familyPage = buildFamilyPage();
+        filesPage = buildFilesPage();
         settingsPage = buildSettingsPage();
         content.addView(chatPage);
         content.addView(familyPage);
+        content.addView(filesPage);
         content.addView(settingsPage);
         root.addView(content);
 
@@ -185,7 +200,7 @@ public class MainActivity extends Activity {
         LinearLayout nav = new LinearLayout(this);
         nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setBackgroundColor(Color.WHITE);
-        String[] labels = {"💬 聊天", "🏠 家庭", "⚙ 设置"};
+        String[] labels = {"💬 聊天", "🏠 家庭", "📁 文件", "⚙ 设置"};
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             TextView item = text(labels[i], 16, GRAY, false);
@@ -204,7 +219,8 @@ public class MainActivity extends Activity {
     private void showPage(int idx) {
         chatPage.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
         familyPage.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
-        settingsPage.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
+        filesPage.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
+        settingsPage.setVisibility(idx == 3 ? View.VISIBLE : View.GONE);
         for (int i = 0; i < navItems.length; i++) {
             navItems[i].setTextColor(i == idx ? GREEN : GRAY);
             navItems[i].setTypeface(i == idx
@@ -212,6 +228,7 @@ public class MainActivity extends Activity {
         }
         if (idx == 0) checkChatConnection();
         if (idx == 1) refreshFamily();
+        if (idx == 2) refreshFiles();
     }
 
     private TextView pageTitle(String s) {
@@ -230,10 +247,51 @@ public class MainActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.VERTICAL);
         header.setBackgroundColor(Color.WHITE);
-        header.addView(pageTitle("家庭聊天"));
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = pageTitle("家庭聊天");
+        title.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        titleRow.addView(title);
+        TextView searchBtn = text("🔍 搜索", 15, GREEN, true);
+        searchBtn.setPadding(dp(12), dp(12), dp(20), dp(12));
+        searchBtn.setOnClickListener(v -> {
+            boolean show = searchBar.getVisibility() != View.VISIBLE;
+            searchBar.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (!show) { searchInput.setText(""); filterMessages(""); }
+        });
+        titleRow.addView(searchBtn);
+        header.addView(titleRow);
         chatConnView = text("未连接家庭服务器", 14, GRAY, false);
         chatConnView.setPadding(dp(20), 0, dp(20), dp(12));
         header.addView(chatConnView);
+        searchBar = new LinearLayout(this);
+        searchBar.setOrientation(LinearLayout.HORIZONTAL);
+        searchBar.setGravity(Gravity.CENTER_VERTICAL);
+        searchBar.setPadding(dp(14), 0, dp(14), dp(12));
+        searchBar.setVisibility(View.GONE);
+        searchInput = new EditText(this);
+        searchInput.setHint("搜索聊天记录（内容或名字）");
+        searchInput.setTextSize(15);
+        searchInput.setSingleLine(true);
+        searchInput.setBackground(roundBg(BG, 8));
+        searchInput.setPadding(dp(12), dp(9), dp(12), dp(9));
+        searchInput.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        searchInput.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence c, int a, int b, int d) { }
+            public void onTextChanged(CharSequence c, int a, int b, int d) {
+                filterMessages(c.toString().trim());
+            }
+            public void afterTextChanged(android.text.Editable e) { }
+        });
+        searchBar.addView(searchInput);
+        TextView clearBtn = text("清除", 15, GRAY, false);
+        clearBtn.setPadding(dp(12), dp(10), dp(4), dp(10));
+        clearBtn.setOnClickListener(v -> searchInput.setText(""));
+        searchBar.addView(clearBtn);
+        header.addView(searchBar);
         page.addView(header);
 
         msgList = new LinearLayout(this);
@@ -272,6 +330,22 @@ public class MainActivity extends Activity {
         sendBtn.setLayoutParams(slp);
         sendBtn.setOnClickListener(v -> sendMessage());
         inputRow.addView(sendBtn);
+        quoteBar = new LinearLayout(this);
+        quoteBar.setOrientation(LinearLayout.HORIZONTAL);
+        quoteBar.setGravity(Gravity.CENTER_VERTICAL);
+        quoteBar.setBackgroundColor(Color.parseColor("#F0F0F0"));
+        quoteBar.setPadding(dp(14), dp(8), dp(14), dp(8));
+        quoteBar.setVisibility(View.GONE);
+        quoteView = text("", 13, GRAY, false);
+        quoteView.setMaxLines(2);
+        quoteView.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        quoteBar.addView(quoteView);
+        TextView quoteCancel = text("✕", 16, GRAY, true);
+        quoteCancel.setPadding(dp(12), dp(6), dp(4), dp(6));
+        quoteCancel.setOnClickListener(v -> clearQuote());
+        quoteBar.addView(quoteCancel);
+        page.addView(quoteBar);
         page.addView(inputRow);
         return page;
     }
@@ -341,9 +415,21 @@ public class MainActivity extends Activity {
         bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
         bubble.setMaxWidth(dp(260));
         bubble.setOnLongClickListener(v -> {
-            ClipboardManager cm = getSystemService(ClipboardManager.class);
-            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("msg", body));
-            Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show();
+            new AlertDialog.Builder(this)
+                    .setItems(new String[]{"引用回复", "复制"}, (d, which) -> {
+                        if (which == 0) {
+                            quotedName = mine ? "我" : name;
+                            quotedBody = body;
+                            quoteView.setText("引用 " + quotedName + "：" + snippet(body));
+                            quoteBar.setVisibility(View.VISIBLE);
+                            msgInput.requestFocus();
+                        } else {
+                            ClipboardManager cm = getSystemService(ClipboardManager.class);
+                            if (cm != null) cm.setPrimaryClip(
+                                    ClipData.newPlainText("msg", body));
+                            Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show();
+                        }
+                    }).show();
             return true;
         });
         col.addView(bubble);
@@ -370,6 +456,8 @@ public class MainActivity extends Activity {
             row.addView(col);
         }
         msgList.addView(row);
+        recordRows.add(row);
+        recordTexts.add((mine ? "我" : name) + " " + body);
         scrollToBottom();
         return status;
     }
@@ -555,8 +643,11 @@ public class MainActivity extends Activity {
             return;
         }
         msgInput.setText("");
-        TextView status = addBubble("我", body, true);
-        doSend(body, status);
+        String full = quotedBody.isEmpty() ? body
+                : "「引用 " + quotedName + "：" + snippet(quotedBody) + "」\n" + body;
+        clearQuote();
+        TextView status = addBubble("我", full, true);
+        doSend(full, status);
     }
 
     private void doSend(String body, TextView status) {
@@ -617,6 +708,109 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String snippet(String body) {
+        String one = body.replace("\n", " ");
+        return one.length() > 60 ? one.substring(0, 60) + "…" : one;
+    }
+
+    private void clearQuote() {
+        quotedName = "";
+        quotedBody = "";
+        if (quoteBar != null) quoteBar.setVisibility(View.GONE);
+    }
+
+    /** 搜索过滤：只显示名字或内容含关键词的消息，空关键词恢复全部。 */
+    private void filterMessages(String keyword) {
+        int hits = 0;
+        for (int i = 0; i < recordRows.size(); i++) {
+            boolean hit = keyword.isEmpty()
+                    || recordTexts.get(i).toLowerCase(Locale.ROOT)
+                            .contains(keyword.toLowerCase(Locale.ROOT));
+            recordRows.get(i).setVisibility(hit ? View.VISIBLE : View.GONE);
+            if (hit && !keyword.isEmpty()) hits++;
+        }
+        chatConnView.setText(keyword.isEmpty()
+                ? (chatConnected ? "已连接家庭服务器" : "未连接家庭服务器")
+                : "搜索“" + keyword + "”：找到 " + hits + " 条");
+    }
+
+    // ---------- 文件页（占位，待小主机文件接口） ----------
+
+    private LinearLayout buildFilesPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(BG);
+        page.addView(pageTitle("文件"));
+
+        LinearLayout storage = card();
+        storage.addView(text("小主机存储", 18, DARK, true));
+        filesStorageView = text("未连接小主机", 15, GRAY, false);
+        filesStorageView.setPadding(0, dp(8), 0, 0);
+        storage.addView(filesStorageView);
+        View bar = new View(this);
+        bar.setBackground(roundBg(Color.parseColor("#E0E0E0"), 4));
+        LinearLayout.LayoutParams blp = matchWrap(12);
+        blp.height = dp(8);
+        bar.setLayoutParams(blp);
+        storage.addView(bar);
+        TextView cap = text("容量信息连接小主机后显示", 13, GRAY, false);
+        cap.setPadding(0, dp(8), 0, 0);
+        storage.addView(cap);
+        page.addView(storage);
+
+        LinearLayout folders = card();
+        folders.addView(text("文件夹", 18, DARK, true));
+        String[][] items = {{"🖼", "照片"}, {"🎬", "视频"}, {"📄", "文档"},
+                {"🎵", "音乐"}, {"⬇", "下载"}, {"💾", "备份"}};
+        for (String[] it : items) folders.addView(fileRow(it[0], it[1], "—"));
+        page.addView(folders);
+
+        LinearLayout recent = card();
+        recent.addView(text("最近文件", 18, DARK, true));
+        recent.addView(fileRow("🗂", "暂无文件", "连接小主机后显示"));
+        page.addView(recent);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.VERTICAL);
+        actions.setPadding(dp(20), 0, dp(20), dp(20));
+        Button refreshBtn = button("刷新", Color.parseColor("#EEEEEE"), DARK);
+        refreshBtn.setOnClickListener(v -> { checkChatConnection(); refreshFiles(); });
+        actions.addView(refreshBtn);
+        page.addView(actions);
+        return page;
+    }
+
+    private View fileRow(String icon, String name, String desc) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(14), 0, 0);
+        TextView ic = text(icon, 20, DARK, false);
+        ic.setGravity(Gravity.CENTER);
+        ic.setBackground(roundBg(BG, 10));
+        ic.setLayoutParams(new LinearLayout.LayoutParams(dp(44), dp(44)));
+        row.addView(ic);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(14), 0, 0, 0);
+        col.addView(text(name, 17, DARK, true));
+        col.addView(text(desc, 14, GRAY, false));
+        row.addView(col);
+        row.setOnClickListener(v -> Toast.makeText(this,
+                "文件功能开发中，连接小主机后可用", Toast.LENGTH_SHORT).show());
+        return row;
+    }
+
+    private void refreshFiles() {
+        if (filesStorageView == null) return;
+        String base = serverBase();
+        filesStorageView.setText(base.isEmpty()
+                ? "未连接小主机（去“设置”填写服务器地址）"
+                : (chatConnected ? "已连接：" + base : "未连接：" + base));
+        filesStorageView.setTextColor(chatConnected ? GREEN
+                : Color.parseColor("#B00020"));
+    }
+
     // ---------- 家庭页 ----------
 
     private LinearLayout buildFamilyPage() {
@@ -646,7 +840,7 @@ public class MainActivity extends Activity {
             String base = serverBase();
             if (base.isEmpty()) {
                 Toast.makeText(this, "先在设置页填服务器地址", Toast.LENGTH_SHORT).show();
-                showPage(2);
+                showPage(3);
                 return;
             }
             ClipboardManager cm = getSystemService(ClipboardManager.class);
