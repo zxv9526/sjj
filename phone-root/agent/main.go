@@ -1,0 +1,343 @@
+// phone-root agent: joins the operator's tailnet via tsnet and exposes a
+// token-protected remote-exec HTTP endpoint so Muse can inspect hardware
+// and (later) drive deployment. Runs on Windows (pre-flash) and Linux.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"tailscale.com/tsnet"
+)
+
+const version = "0.2.0"
+
+// embeddedAuthKey is injected at build time via -ldflags from GitHub Secrets.
+var embeddedAuthKey string
+
+var token string
+
+func main() {
+	hostname := flag.String("hostname", "", "tailnet hostname (default: phone-root-<random>)")
+	authKey := flag.String("authkey", "", "Tailscale auth key (or set TS_AUTHKEY)")
+	hc2 := flag.String("hc2", "", "HC2 pairing code (or set HC2_CODE)")
+	controlURL := flag.String("control", "", "Headscale control URL (empty = Tailscale SaaS)")
+	stateDir := flag.String("state", "", "state directory")
+	flag.Parse()
+
+	if *authKey == "" {
+		*authKey = os.Getenv("TS_AUTHKEY")
+	}
+	if *hc2 == "" {
+		*hc2 = os.Getenv("HC2_CODE")
+	}
+	if *authKey == "" && *hc2 != "" {
+		*authKey = parseHC2(*hc2)
+	}
+	if *stateDir == "" {
+		home, _ := os.UserHomeDir()
+		*stateDir = filepath.Join(home, ".phone-root-agent")
+	}
+	if *authKey == "" {
+		*authKey = readActivationFile(*stateDir)
+		if *authKey == "" {
+			*authKey = embeddedAuthKey
+		}
+	}
+	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
+	setupLogFile(*stateDir)
+	token = loadOrCreateToken(*stateDir)
+	uiHostname, uiToken = *hostname, token
+	needActivation := runtime.GOOS == "windows" && *authKey == "" && !hasTsnetState(*stateDir)
+	if needActivation {
+		uiNeedActivation = true
+		uiStatus = "等待输入激活码"
+	}
+	checkTools()
+	if runtime.GOOS == "windows" {
+		startUI()
+	}
+	for needActivation {
+		code := <-activationCh
+		*authKey = parseHC2(code)
+		if *authKey != "" {
+			break
+		}
+		uiNeedActivation = true
+		uiStatus = "激活码不正确，请检查后重新粘贴"
+	}
+	srv := &tsnet.Server{
+		Hostname:   *hostname,
+		AuthKey:    *authKey,
+		ControlURL: *controlURL,
+		Dir:        filepath.Join(*stateDir, "tsnet"),
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	st, err := srv.Up(ctx)
+	if err != nil {
+		log.Printf("tsnet up failed: %v", err)
+		uiStatus = "连接失败，请检查网络后关闭程序重新打开。错误：" + err.Error()
+		if runtime.GOOS == "windows" {
+			select {}
+		}
+		log.Fatalf("tsnet up failed: %v", err)
+	}
+	ips := []string{}
+	for _, ip := range st.TailscaleIPs {
+		ips = append(ips, ip.String())
+	}
+	fmt.Println("=== phone-root agent online ===")
+	fmt.Println("hostname:", *hostname)
+	fmt.Println("tailnet IPs:", strings.Join(ips, ", "))
+	fmt.Println("pairing token:", token)
+	fmt.Println("Give the hostname and token to your operator. Keep this window open.")
+	uiIPs = strings.Join(ips, ", ")
+	uiStatus = "已连接成功！"
+
+	ln, err := srv.Listen("tcp", ":8765")
+	if err != nil {
+		log.Printf("listen: %v", err)
+		uiStatus = "启动失败，请关闭程序重新打开。错误：" + err.Error()
+		if runtime.GOOS == "windows" {
+			select {}
+		}
+		log.Fatalf("listen: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"ok": true, "hostname": *hostname, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": version})
+	})
+	mux.HandleFunc("/exec", handleExec)
+	mux.HandleFunc("/phone/detect", handlePhoneDetect)
+	mux.HandleFunc("/phone/status", handlePhoneStatus)
+	mux.HandleFunc("/phone/instruct", handleInstruct)
+	mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
+	log.Fatal(http.Serve(ln, mux))
+}
+
+type execReq struct {
+	Cmd     string `json:"cmd"`
+	Timeout int    `json:"timeout_sec"`
+}
+
+func handleExec(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Agent-Token") != token {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	var req execReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Cmd == "" {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	timeout := time.Duration(req.Timeout) * time.Second
+	if timeout <= 0 || timeout > 10*time.Minute {
+		timeout = 60 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "+req.Cmd)
+	} else if runtime.GOOS == "android" {
+		cmd = exec.CommandContext(ctx, "sh", "-c", req.Cmd)
+	} else {
+		cmd = exec.CommandContext(ctx, "bash", "-lc", req.Cmd)
+	}
+	out, err := cmd.CombinedOutput()
+	if len(out) > 1<<20 {
+		out = append(out[:1<<20], []byte("\n...(output truncated)")...)
+	}
+	resp := map[string]any{"output": string(out)}
+	if err != nil {
+		resp["error"] = err.Error()
+	}
+	log.Printf("exec: %s -> %d bytes", req.Cmd, len(out))
+	writeJSON(w, resp)
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
+func parseHC2(code string) string {
+	s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(code), "HC2:"))
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		raw, err = base64.URLEncoding.DecodeString(s)
+		if err != nil {
+			log.Printf("bad HC2 code: %v", err)
+			return ""
+		}
+	}
+	var v struct {
+		AuthKey string `json:"authKey"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil || v.AuthKey == "" {
+		log.Printf("bad HC2 payload")
+		return ""
+	}
+	return v.AuthKey
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func loadOrCreateToken(dir string) string {
+	os.MkdirAll(dir, 0o700)
+	p := filepath.Join(dir, "token")
+	if b, err := os.ReadFile(p); err == nil && len(strings.TrimSpace(string(b))) >= 16 {
+		return strings.TrimSpace(string(b))
+	}
+	t := randHex(16)
+	os.WriteFile(p, []byte(t), 0o600)
+	return t
+}
+
+func flagPassed(name string) bool {
+	found := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+func hasTsnetState(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "tsnet", "tailscaled.state"))
+	return err == nil
+}
+
+func readActivationFile(stateDir string) string {
+	if code := readEmbeddedActivation(); code != "" {
+		return parseHC2(code)
+	}
+	candidates := []string{filepath.Join(stateDir, "activation.txt")}
+	if exe, err := os.Executable(); err == nil {
+		d := filepath.Dir(exe)
+		candidates = append(candidates, filepath.Join(d, "activation.txt"), filepath.Join(d, "hc2.txt"))
+	}
+	for _, p := range candidates {
+		if b, err := os.ReadFile(p); err == nil {
+			code := strings.TrimSpace(string(b))
+			if code != "" {
+				return parseHC2(code)
+			}
+		}
+	}
+	return ""
+}
+
+func loadOrCreateHostname(dir, given string, explicit bool) string {
+	os.MkdirAll(dir, 0o700)
+	p := filepath.Join(dir, "hostname")
+	if explicit && given != "" {
+		os.WriteFile(p, []byte(given), 0o600)
+		return given
+	}
+	if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
+		return strings.TrimSpace(string(b))
+	}
+	if given == "" {
+		given = "phone-root-" + randHex(3)
+	}
+	os.WriteFile(p, []byte(given), 0o600)
+	return given
+}
+
+func setupLogFile(dir string) {
+	os.MkdirAll(dir, 0o700)
+	if f, err := os.OpenFile(filepath.Join(dir, "agent.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		log.SetOutput(io.MultiWriter(os.Stderr, f))
+	}
+}
+
+// readEmbeddedActivation reads an HC2 code appended to the end of this
+// executable by tools/make_customer_exe.py, so each customer gets a
+// personalized exe that needs no copy-pasting: just double-click.
+func readEmbeddedActivation() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	const tail = 8192
+	start := st.Size() - tail
+	if start < 0 {
+		start = 0
+	}
+	buf := make([]byte, st.Size()-start)
+	if _, err := f.ReadAt(buf, start); err != nil {
+		return ""
+	}
+	marker := []byte("\nPHONE_ROOT_ACTIVATION:")
+	idx := -1
+	for i := len(buf) - len(marker); i >= 0; i-- {
+		match := true
+		for j := range marker {
+			if buf[i+j] != marker[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return ""
+	}
+	return strings.TrimSpace(string(buf[idx+len(marker):]))
+}
+
+func sanitizeHostname(h string) string {
+	h = strings.ToLower(strings.TrimSpace(h))
+	var b strings.Builder
+	for _, c := range h {
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			b.WriteRune(c)
+		} else {
+			b.WriteRune('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		out = "agent-" + randHex(3)
+	}
+	if len(out) > 63 {
+		out = strings.Trim(out[:63], "-")
+	}
+	return out
+}
