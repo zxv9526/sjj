@@ -11,12 +11,15 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.MediaPlayer;
+import android.media.MediaRecorder;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
@@ -79,6 +82,15 @@ public class MainActivity extends Activity {
     private long lastDividerMs;
     private final java.util.List<TextView> pendingStatus = new java.util.ArrayList<>();
     private final java.util.List<String> pendingTexts = new java.util.ArrayList<>();
+    // 语音录制：长按输入框录音，松开发送（本地气泡，服务端暂无语音接口）
+    private MediaRecorder recorder;
+    private MediaPlayer player;
+    private File recordFile;
+    private boolean recording;
+    private boolean recordCancelled;
+    private long recordStartMs;
+    private float recordDownY;
+    private static final int REQ_RECORD_AUDIO = 2;
 
     // 家庭页
     private TextView familyDeviceView;
@@ -310,13 +322,52 @@ public class MainActivity extends Activity {
         inputRow.setPadding(dp(12), dp(8), dp(12), dp(8));
 
         msgInput = new EditText(this);
-        msgInput.setHint("发消息给家人…");
+        msgInput.setHint("长按录制语音聊天，点击输入文本");
         msgInput.setTextSize(16);
         msgInput.setBackground(roundBg(BG, 8));
         msgInput.setPadding(dp(14), dp(10), dp(14), dp(10));
         msgInput.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         msgInput.setMaxLines(4);
+        // 点击正常输入文本；输入框为空时长按开始录音，松开发送、上滑取消。
+        // 有草稿时长按保留系统选字，避免误触丢草稿。
+        // 自行计时判长按，避免与 EditText 系统选字长按冲突
+        final Runnable[] longPress = new Runnable[1];
+        msgInput.setOnTouchListener((v, e) -> {
+            if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                recordDownY = e.getY();
+                if (msgInput.getText().toString().trim().isEmpty()) {
+                    longPress[0] = () -> startRecording();
+                    handler.postDelayed(longPress[0], 450);
+                }
+            }
+            if (!recording) {
+                if ((e.getAction() == MotionEvent.ACTION_UP
+                        || e.getAction() == MotionEvent.ACTION_CANCEL
+                        || (e.getAction() == MotionEvent.ACTION_MOVE
+                            && Math.abs(e.getY() - recordDownY) > dp(24)))
+                        && longPress[0] != null) {
+                    handler.removeCallbacks(longPress[0]);
+                    longPress[0] = null;
+                }
+                return false;
+            }
+            if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                boolean cancel = recordDownY - e.getY() > dp(60);
+                if (cancel != recordCancelled) {
+                    recordCancelled = cancel;
+                    updateRecordingHint();
+                }
+                return true;
+            }
+            if (e.getAction() == MotionEvent.ACTION_UP
+                    || e.getAction() == MotionEvent.ACTION_CANCEL) {
+                finishRecording(recordCancelled
+                        || e.getAction() == MotionEvent.ACTION_CANCEL);
+                return true;
+            }
+            return true;
+        });
         inputRow.addView(msgInput);
 
         Button sendBtn = new Button(this);
@@ -402,6 +453,11 @@ public class MainActivity extends Activity {
     }
 
     private TextView addBubble(String name, String body, boolean mine, long ms) {
+        return addBubble(name, body, mine, ms, null);
+    }
+
+    private TextView addBubble(String name, String body, boolean mine, long ms,
+                               Runnable onBubbleClick) {
         maybeDivider(ms);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -432,6 +488,7 @@ public class MainActivity extends Activity {
                     }).show();
             return true;
         });
+        if (onBubbleClick != null) bubble.setOnClickListener(v -> onBubbleClick.run());
         col.addView(bubble);
         TextView status = null;
         if (mine) {
@@ -632,6 +689,117 @@ public class MainActivity extends Activity {
             return code == 200;
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    private void startRecording() {
+        if (recording) return;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},
+                    REQ_RECORD_AUDIO);
+            Toast.makeText(this, "请允许录音权限后，再长按录音", Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            File dir = new File(getCacheDir(), "voice");
+            if (!dir.exists()) dir.mkdirs();
+            recordFile = new File(dir, "voice_" + System.currentTimeMillis() + ".m4a");
+            recorder = new MediaRecorder();
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+            recorder.setAudioSamplingRate(16000);
+            recorder.setAudioEncodingBitRate(32000);
+            recorder.setAudioChannels(1);
+            recorder.setOutputFile(recordFile.getAbsolutePath());
+            recorder.prepare();
+            recorder.start();
+            recording = true;
+            recordCancelled = false;
+            recordStartMs = System.currentTimeMillis();
+            msgInput.setBackground(roundBg(Color.parseColor("#FDE8E8"), 8));
+            updateRecordingHint();
+            handler.postDelayed(this::tickRecording, 500);
+        } catch (Exception e) {
+            releaseRecorder();
+            Toast.makeText(this, "录音启动失败，请检查麦克风权限", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void tickRecording() {
+        if (!recording) return;
+        updateRecordingHint();
+        handler.postDelayed(this::tickRecording, 500);
+    }
+
+    private void updateRecordingHint() {
+        long sec = Math.max(0, (System.currentTimeMillis() - recordStartMs) / 1000);
+        msgInput.setHint(recordCancelled
+                ? "松开取消录音"
+                : "正在录音 " + sec + "″…松开发送，上滑取消");
+    }
+
+    private void finishRecording(boolean cancel) {
+        if (!recording) return;
+        recording = false;
+        long sec = Math.max(0, Math.round(
+                (System.currentTimeMillis() - recordStartMs) / 1000f));
+        boolean stopped = false;
+        if (recorder != null) {
+            try { recorder.stop(); stopped = true; } catch (Exception ignored) { }
+        }
+        releaseRecorder();
+        msgInput.setBackground(roundBg(BG, 8));
+        msgInput.setHint("长按录制语音聊天，点击输入文本");
+        File f = recordFile;
+        recordFile = null;
+        if (cancel) {
+            if (f != null) f.delete();
+            Toast.makeText(this, "已取消录音", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!stopped || sec < 1 || f == null || !f.exists() || f.length() == 0) {
+            if (f != null) f.delete();
+            Toast.makeText(this, "录音太短，长按久一点再松开", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // 服务端暂无语音接口：先发本地语音气泡，点击可回放。
+        TextView status = addBubble("我", "🎤 语音消息 " + sec + "″（点击播放）",
+                true, System.currentTimeMillis(), () -> playVoice(f));
+        if (status != null) status.setText(serverBase().isEmpty()
+                ? "未连接，仅本机预览"
+                : "语音暂未同步到小主机，仅本机");
+    }
+
+    private void releaseRecorder() {
+        if (recorder != null) {
+            try { recorder.reset(); } catch (Exception ignored) { }
+            try { recorder.release(); } catch (Exception ignored) { }
+            recorder = null;
+        }
+    }
+
+    private void playVoice(File f) {
+        try {
+            if (player != null) {
+                player.stop();
+                player.release();
+                player = null;
+                return;
+            }
+            player = new MediaPlayer();
+            player.setDataSource(f.getAbsolutePath());
+            player.setOnCompletionListener(mp -> {
+                mp.release();
+                if (player == mp) player = null;
+            });
+            player.prepare();
+            player.start();
+            Toast.makeText(this, "正在播放，再点一次停止", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            if (player != null) { player.release(); player = null; }
+            Toast.makeText(this, "语音播放失败", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -1182,6 +1350,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        if (recording) finishRecording(true);
         polling = false;
         handler.removeCallbacks(poll);
         super.onPause();
@@ -1189,6 +1358,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (recording) finishRecording(true);
+        if (player != null) { player.release(); player = null; }
         io.shutdownNow();
         super.onDestroy();
     }
