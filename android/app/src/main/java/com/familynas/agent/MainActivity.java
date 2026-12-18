@@ -5,16 +5,21 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -25,18 +30,56 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+/**
+ * 底部导航三页：聊天（家庭聊天）/ 家庭（成员与设备）/ 设置（agent 配对等）。
+ * 聊天服务跑在客户小主机上，服务器地址在设置页填写；
+ * 未连接时聊天页可本地发消息预览，连接后经 HTTP 发送到小主机。
+ */
 public class MainActivity extends Activity {
+    private static final String PREFS = "family_nas";
+    private static final String KEY_SERVER = "chat_server";
+
+    private static final int GREEN = 0xFF07C160;
+    private static final int DARK = 0xFF111111;
+    private static final int GRAY = 0xFF666666;
+    private static final int BG = 0xFFF5F5F5;
+
+    // 设置页
     private TextView statusView;
     private TextView codeView;
     private Button startStopBtn;
+    private EditText serverInput;
     private String pairingCode = "";
+    private String agentHostname = "";
+
+    // 聊天页
+    private TextView chatConnView;
+    private LinearLayout msgList;
+    private ScrollView msgScroll;
+    private EditText msgInput;
+    private boolean chatConnected;
+
+    // 家庭页
+    private TextView familyDeviceView;
+    private TextView familyConnView;
+
+    private LinearLayout chatPage;
+    private LinearLayout familyPage;
+    private ScrollView settingsPage;
+    private final TextView[] navItems = new TextView[3];
+
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService io = Executors.newCachedThreadPool();
     private boolean polling;
 
     @Override
@@ -49,7 +92,12 @@ public class MainActivity extends Activity {
         }
         setContentView(buildLayout());
         refreshButtons();
+        showPage(0);
+        addSystemMsg("欢迎来到家庭聊天。连接小主机后，家人发的消息会出现在这里。");
+        checkChatConnection();
     }
+
+    // ---------- 基础控件 ----------
 
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density);
@@ -65,12 +113,19 @@ public class MainActivity extends Activity {
         return t;
     }
 
+    private GradientDrawable roundBg(int color, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(radiusDp));
+        return d;
+    }
+
     private Button button(String s, int bg, int fg) {
         Button btn = new Button(this);
         btn.setText(s);
         btn.setTextSize(17);
         btn.setTextColor(fg);
-        btn.setBackgroundColor(bg);
+        btn.setBackground(roundBg(bg, 10));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(56));
         lp.topMargin = dp(12);
@@ -78,25 +133,354 @@ public class MainActivity extends Activity {
         return btn;
     }
 
-    private ScrollView buildLayout() {
+    private LinearLayout.LayoutParams matchWrap(int topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(topDp);
+        return lp;
+    }
+
+    // ---------- 整体布局：内容区 + 底部导航 ----------
+
+    private View buildLayout() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(24), dp(32), dp(24), dp(32));
         root.setBackgroundColor(Color.WHITE);
 
-        TextView title = text("家庭 NAS 助手", 28, Color.parseColor("#111111"), true);
-        title.setGravity(Gravity.CENTER);
-        root.addView(title);
+        FrameLayout content = new FrameLayout(this);
+        content.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        chatPage = buildChatPage();
+        familyPage = buildFamilyPage();
+        settingsPage = buildSettingsPage();
+        content.addView(chatPage);
+        content.addView(familyPage);
+        content.addView(settingsPage);
+        root.addView(content);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.parseColor("#E5E5E5"));
+        divider.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+        root.addView(divider);
+
+        LinearLayout nav = new LinearLayout(this);
+        nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setBackgroundColor(Color.WHITE);
+        String[] labels = {"聊天", "家庭", "设置"};
+        for (int i = 0; i < labels.length; i++) {
+            final int idx = i;
+            TextView item = text(labels[i], 16, GRAY, false);
+            item.setGravity(Gravity.CENTER);
+            item.setPadding(0, dp(14), 0, dp(14));
+            item.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            item.setOnClickListener(v -> showPage(idx));
+            navItems[i] = item;
+            nav.addView(item);
+        }
+        root.addView(nav);
+        return root;
+    }
+
+    private void showPage(int idx) {
+        chatPage.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
+        familyPage.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
+        settingsPage.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
+        for (int i = 0; i < navItems.length; i++) {
+            navItems[i].setTextColor(i == idx ? GREEN : GRAY);
+            navItems[i].setTypeface(i == idx
+                    ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        }
+        if (idx == 0) checkChatConnection();
+        if (idx == 1) refreshFamily();
+    }
+
+    private TextView pageTitle(String s) {
+        TextView t = text(s, 24, DARK, true);
+        t.setPadding(dp(20), dp(24), dp(20), dp(8));
+        return t;
+    }
+
+    // ---------- 聊天页 ----------
+
+    private LinearLayout buildChatPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(Color.parseColor("#EDEDED"));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setBackgroundColor(Color.WHITE);
+        header.addView(pageTitle("家庭聊天"));
+        chatConnView = text("未连接家庭服务器", 14, GRAY, false);
+        chatConnView.setPadding(dp(20), 0, dp(20), dp(12));
+        header.addView(chatConnView);
+        page.addView(header);
+
+        msgList = new LinearLayout(this);
+        msgList.setOrientation(LinearLayout.VERTICAL);
+        msgList.setPadding(dp(14), dp(14), dp(14), dp(14));
+        msgScroll = new ScrollView(this);
+        msgScroll.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        msgScroll.addView(msgList);
+        page.addView(msgScroll);
+
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        inputRow.setBackgroundColor(Color.WHITE);
+        inputRow.setPadding(dp(12), dp(8), dp(12), dp(8));
+
+        msgInput = new EditText(this);
+        msgInput.setHint("发消息给家人…");
+        msgInput.setTextSize(16);
+        msgInput.setBackground(roundBg(BG, 8));
+        msgInput.setPadding(dp(14), dp(10), dp(14), dp(10));
+        msgInput.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        inputRow.addView(msgInput);
+
+        Button sendBtn = new Button(this);
+        sendBtn.setText("发送");
+        sendBtn.setTextSize(16);
+        sendBtn.setTextColor(Color.WHITE);
+        sendBtn.setBackground(roundBg(GREEN, 8));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                dp(76), dp(48));
+        slp.leftMargin = dp(10);
+        sendBtn.setLayoutParams(slp);
+        sendBtn.setOnClickListener(v -> sendMessage());
+        inputRow.addView(sendBtn);
+        page.addView(inputRow);
+        return page;
+    }
+
+    private void addSystemMsg(String s) {
+        TextView t = text(s, 13, Color.WHITE, false);
+        t.setGravity(Gravity.CENTER);
+        t.setBackground(roundBg(Color.parseColor("#C9C9C9"), 6));
+        t.setPadding(dp(12), dp(6), dp(12), dp(6));
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER);
+        row.setPadding(dp(30), dp(8), dp(30), 0);
+        row.addView(t);
+        msgList.addView(row);
+        scrollToBottom();
+    }
+
+    private void addBubble(String name, String body, boolean mine) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(mine ? Gravity.END : Gravity.START);
+
+        String time = new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date());
+        TextView meta = text(name + "  " + time, 12, GRAY, false);
+        meta.setPadding(dp(4), 0, dp(4), dp(3));
+        col.addView(meta);
+
+        TextView bubble = text(body, 16, DARK, false);
+        bubble.setBackground(roundBg(mine ? 0xFF95EC69 : Color.WHITE, 8));
+        bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
+        bubble.setMaxWidth(dp(280));
+        col.addView(bubble);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(mine ? Gravity.END : Gravity.START);
+        row.setPadding(0, dp(10), 0, 0);
+        row.addView(col);
+        msgList.addView(row);
+        scrollToBottom();
+    }
+
+    private void scrollToBottom() {
+        msgScroll.post(() -> msgScroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    private String serverBase() {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String s = p.getString(KEY_SERVER, "").trim();
+        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        return s;
+    }
+
+    private void setChatConn(boolean ok, String label) {
+        chatConnected = ok;
+        chatConnView.setText(label);
+        chatConnView.setTextColor(ok ? GREEN : Color.parseColor("#B00020"));
+    }
+
+    /** 探测小主机聊天服务；地址未填或连不上时提示未连接。 */
+    private void checkChatConnection() {
+        String base = serverBase();
+        if (base.isEmpty()) {
+            setChatConn(false, "未连接家庭服务器（去“设置”填写服务器地址）");
+            return;
+        }
+        io.execute(() -> {
+            boolean ok = httpOk(base + "/health") || httpOk(base + "/api/messages");
+            handler.post(() -> setChatConn(ok, ok
+                    ? "已连接家庭服务器"
+                    : "未连接家庭服务器，请确认小主机已开机"));
+        });
+    }
+
+    private boolean httpOk(String url) {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(2000);
+            c.setReadTimeout(2000);
+            int code = c.getResponseCode();
+            c.disconnect();
+            return code >= 200 && code < 500;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void sendMessage() {
+        String body = msgInput.getText().toString().trim();
+        if (body.isEmpty()) return;
+        msgInput.setText("");
+        addBubble("我", body, true);
+
+        String base = serverBase();
+        if (base.isEmpty()) {
+            addSystemMsg("未连接家庭服务器，消息仅在本机预览");
+            return;
+        }
+        io.execute(() -> {
+            boolean ok = postMessage(base, body);
+            handler.post(() -> {
+                if (ok) {
+                    setChatConn(true, "已连接家庭服务器");
+                } else {
+                    setChatConn(false, "未连接家庭服务器，请确认小主机已开机");
+                    addSystemMsg("发送失败，未连接家庭服务器");
+                }
+            });
+        });
+    }
+
+    /** 发送到小主机聊天服务（HTTP 占位协议，服务端就绪后对齐字段）。 */
+    private boolean postMessage(String base, String body) {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(
+                    base + "/api/messages").openConnection();
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(3000);
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            JSONObject o = new JSONObject();
+            o.put("from", "me");
+            o.put("text", body);
+            try (OutputStream out = c.getOutputStream()) {
+                out.write(o.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            int code = c.getResponseCode();
+            c.disconnect();
+            return code >= 200 && code < 300;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ---------- 家庭页 ----------
+
+    private LinearLayout buildFamilyPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(BG);
+        page.addView(pageTitle("家庭"));
+
+        LinearLayout card = card();
+        familyConnView = text("连接状态：未连接", 17, DARK, true);
+        card.addView(familyConnView);
+        familyDeviceView = text("小主机：未检测到", 15, GRAY, false);
+        familyDeviceView.setPadding(0, dp(8), 0, 0);
+        card.addView(familyDeviceView);
+        page.addView(card);
+
+        LinearLayout members = card();
+        members.addView(text("家庭成员", 18, DARK, true));
+        members.addView(memberRow("我", "本机"));
+        members.addView(memberRow("家人", "待邀请，连接小主机后可添加"));
+        page.addView(members);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.VERTICAL);
+        actions.setPadding(dp(20), 0, dp(20), dp(20));
+        Button inviteBtn = button("邀请家人", GREEN, Color.WHITE);
+        inviteBtn.setOnClickListener(v -> Toast.makeText(this,
+                "连接小主机后可生成邀请码", Toast.LENGTH_SHORT).show());
+        actions.addView(inviteBtn);
+        Button refreshBtn = button("刷新状态", Color.parseColor("#EEEEEE"), DARK);
+        refreshBtn.setOnClickListener(v -> {
+            refreshFamily();
+            checkChatConnection();
+        });
+        actions.addView(refreshBtn);
+        page.addView(actions);
+        return page;
+    }
+
+    private LinearLayout card() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(roundBg(Color.WHITE, 12));
+        c.setPadding(dp(18), dp(16), dp(18), dp(16));
+        LinearLayout.LayoutParams lp = matchWrap(12);
+        lp.leftMargin = dp(20);
+        lp.rightMargin = dp(20);
+        c.setLayoutParams(lp);
+        return c;
+    }
+
+    private View memberRow(String name, String desc) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(14), 0, 0);
+        TextView avatar = text(name.substring(0, 1), 18, Color.WHITE, true);
+        avatar.setGravity(Gravity.CENTER);
+        avatar.setBackground(roundBg(GREEN, 22));
+        avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(44), dp(44)));
+        row.addView(avatar);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(14), 0, 0, 0);
+        col.addView(text(name, 17, DARK, true));
+        col.addView(text(desc, 14, GRAY, false));
+        row.addView(col);
+        return row;
+    }
+
+    private void refreshFamily() {
+        boolean running = AgentService.isRunning();
+        familyConnView.setText("连接状态：" + (chatConnected
+                ? "已连接家庭服务器" : "未连接家庭服务器"));
+        familyDeviceView.setText("小主机：" + (agentHostname.isEmpty()
+                ? (running ? "正在连接…" : "未检测到，去“设置”启动")
+                : agentHostname + "（在线）"));
+    }
+
+    // ---------- 设置页（原 agent 功能） ----------
+
+    private ScrollView buildSettingsPage() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(24), dp(8), dp(24), dp(32));
+        root.setBackgroundColor(Color.WHITE);
+        root.addView(pageTitle("设置"));
 
         statusView = text("未启动", 20, Color.parseColor("#555555"), true);
         statusView.setGravity(Gravity.CENTER);
         statusView.setPadding(dp(16), dp(14), dp(16), dp(14));
-        statusView.setBackgroundColor(Color.parseColor("#F5F5F5"));
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        slp.topMargin = dp(20);
-        statusView.setLayoutParams(slp);
+        statusView.setBackground(roundBg(BG, 10));
+        statusView.setLayoutParams(matchWrap(12));
         root.addView(statusView);
 
         TextView codeLabel = text("把下面的配对码发给客服：", 16,
@@ -104,41 +488,72 @@ public class MainActivity extends Activity {
         codeLabel.setPadding(0, dp(24), 0, dp(8));
         root.addView(codeLabel);
 
-        codeView = text("启动后显示配对码", 19, Color.parseColor("#111111"), true);
+        codeView = text("启动后显示配对码", 19, DARK, true);
         codeView.setGravity(Gravity.CENTER);
         codeView.setPadding(dp(16), dp(20), dp(16), dp(20));
-        codeView.setBackgroundColor(Color.parseColor("#EEF6FF"));
+        codeView.setBackground(roundBg(Color.parseColor("#EEF6FF"), 10));
         codeView.setTextIsSelectable(true);
         root.addView(codeView);
 
-        startStopBtn = button("启动", Color.parseColor("#07C160"), Color.WHITE);
+        startStopBtn = button("启动", GREEN, Color.WHITE);
         startStopBtn.setOnClickListener(v -> toggleAgent());
         root.addView(startStopBtn);
 
-        Button copyBtn = button("复制配对码", Color.parseColor("#EEEEEE"),
-                Color.parseColor("#111111"));
+        Button copyBtn = button("复制配对码", Color.parseColor("#EEEEEE"), DARK);
         copyBtn.setOnClickListener(v -> copyCode());
         root.addView(copyBtn);
 
-        Button openBtn = button("打开本地界面", Color.parseColor("#EEEEEE"),
-                Color.parseColor("#111111"));
+        Button openBtn = button("打开本地界面", Color.parseColor("#EEEEEE"), DARK);
         openBtn.setOnClickListener(v -> openLocalUi());
         root.addView(openBtn);
+
+        TextView serverLabel = text("家庭服务器地址（小主机聊天服务）：", 16,
+                Color.parseColor("#333333"), false);
+        serverLabel.setPadding(0, dp(28), 0, dp(8));
+        root.addView(serverLabel);
+
+        serverInput = new EditText(this);
+        serverInput.setHint("如 http://192.168.1.10:8080");
+        serverInput.setTextSize(16);
+        serverInput.setSingleLine(true);
+        serverInput.setBackground(roundBg(BG, 8));
+        serverInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        serverInput.setText(serverBase());
+        root.addView(serverInput);
+
+        Button saveBtn = button("保存服务器地址", GREEN, Color.WHITE);
+        saveBtn.setOnClickListener(v -> saveServer());
+        root.addView(saveBtn);
 
         TextView tip = text(
                 "\n使用说明：\n"
                         + "1. 点“启动”，等待显示配对码\n"
                         + "2. 复制配对码发给客服，等待远程检测\n"
                         + "3. 客服操作时会弹窗通知你确认\n"
-                        + "4. 请保持本应用运行，不要划掉后台\n\n"
+                        + "4. 填好家庭服务器地址后，到“聊天”页和家人聊天\n"
+                        + "5. 请保持本应用运行，不要划掉后台\n\n"
                         + "本地界面里有暂停远程控制按钮，随时可以暂停客服操作。",
-                15, Color.parseColor("#666666"), false);
+                15, GRAY, false);
         root.addView(tip);
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(root);
         return scroll;
     }
+
+    private void saveServer() {
+        String s = serverInput.getText().toString().trim();
+        if (!s.isEmpty() && !s.startsWith("http://") && !s.startsWith("https://")) {
+            s = "http://" + s;
+            serverInput.setText(s);
+        }
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_SERVER, s).apply();
+        Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
+        checkChatConnection();
+    }
+
+    // ---------- agent 启停与状态轮询 ----------
 
     private boolean agentBinaryExists() {
         return new File(getApplicationInfo().nativeLibraryDir,
@@ -153,6 +568,7 @@ public class MainActivity extends Activity {
             statusView.setText("已停止");
             codeView.setText("启动后显示配对码");
             pairingCode = "";
+            agentHostname = "";
         } else {
             if (!agentBinaryExists()) {
                 statusView.setText("缺少 agent 组件，请安装完整版 APK");
@@ -169,13 +585,14 @@ public class MainActivity extends Activity {
             statusView.setText("正在启动…");
         }
         handler.postDelayed(this::refreshButtons, 800);
+        refreshFamily();
     }
 
     private void refreshButtons() {
         boolean running = AgentService.isRunning();
         startStopBtn.setText(running ? "停止" : "启动");
-        startStopBtn.setBackgroundColor(Color.parseColor(
-                running ? "#B00020" : "#07C160"));
+        startStopBtn.setBackground(roundBg(
+                running ? Color.parseColor("#B00020") : GREEN, 10));
         if (!running && !agentBinaryExists()) {
             statusView.setText("缺少 agent 组件，请安装完整版 APK");
         }
@@ -239,11 +656,13 @@ public class MainActivity extends Activity {
                 } else if (!hostname.isEmpty()) {
                     statusView.setText(status.isEmpty() ? "已连接客服" : status);
                 }
+                if (!hostname.isEmpty()) agentHostname = hostname;
                 if (!hostname.isEmpty() && !token.isEmpty()) {
                     pairingCode = hostname + "\n" + token;
                     codeView.setText(pairingCode);
                 }
                 refreshButtons();
+                refreshFamily();
             });
         } catch (Exception ignored) {
             // agent 未启动或端口未就绪，下一轮再试
@@ -263,5 +682,11 @@ public class MainActivity extends Activity {
         polling = false;
         handler.removeCallbacks(poll);
         super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        io.shutdownNow();
+        super.onDestroy();
     }
 }
