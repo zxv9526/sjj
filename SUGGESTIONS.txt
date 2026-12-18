@@ -1,205 +1,179 @@
-家庭 NAS / 私聊小主机 & phone-root 审查与完善建议（复审版）
+家庭 NAS / 私聊小主机 & phone-root 审查与完善建议（第三轮复审）
 ====================================================================
 审查基线说明：
-- 本次基于工作区最新代码（无 .git 目录，按 2026-12-17 最新修改后快照），
-  完整通读了新增的 agent/remote.go、phone-root/agent/remote.go，以及修改后的
-  agent/{main,ui,detect,instruct}.go、phone-root/agent/{main,ui,phone}.go、
-  deploy/family-nas-agent.service、tools/make_customer_exe.py 等全部文件。
-- 已确认本次更新已解决以下历史问题（本文不再重复作为未完成项列出）：
-  [已解决] tools/make_customer_exe.py 已支持 nas / phone-root 双激活标记。
-  [已解决] agent/ 与 phone-root/agent/ 已加入单实例锁（agent.lock + 探活）、
-           “暂停/恢复远程控制”按钮、最近 20 条操作记录、danger 危险弹窗样式、
-           剪贴板降级复制、/activate 同步校验、/exec 超时上限提升至 30 分钟。
-  [已解决] agent/detect.go 已补充 IsAdmin、有线/Wi-Fi 识别、系统盘剩余空间、
-           快速启动检测。
-  [已解决] phone-root/agent/phone.go 已修复 adb daemon `*` 行解析问题、
-           支持多设备识别与 `-s <serial>`、补充了 fastboot_info 与 A/B 分区属性。
-  [已解决] deploy/family-nas-agent.service 已补充 StateDirectory 与 -state 参数。
+- 本次通读了本轮新增与修改的全部 9 个文件：
+  agent/{detect,instruct,main,remote,ui}.go、
+  phone-root/agent/{main,phone,remote,ui}.go。
+- 已确认本轮已解决的问题（不再作为未解决项重复列出）：
+  [已解决] guardRemote() 已覆盖 /exec、/detect、/phone/detect、/phone/status、
+           /phone/instruct、/phone/backup/verify，暂停后均拦截并记录尝试。
+  [已解决] main.go + ui.go 已去掉连接失败 select {} 死等，增加了重新连接、
+           退出程序按钮、退出时清理 agent.lock，以及 UI 互斥锁 uiMu。
+  [已解决] ui.go 已增加非管理员检测提醒、danger 弹窗 5 秒倒计时+勾选确认、
+           toggleRemote 即时刷新、/instruct/ack POST 校验与操作记录。
+  [已解决] agent/detect.go 已补充 PEFirmwareType 注册表 UEFI 检测和
+           manage-bde -status 家庭版设备加密兜底。
+  [已解决] phone-root/agent/phone.go 已补充 fastboot 多设备拦截与 -s <serial>、
+           is-userspace、ro.boot.dynamic_partitions、ro.product.vendor.device，
+           并新增 /phone/backup/verify 原厂分区备份校验接口。
 
-以下严格按 P0（刷机安全与客户使用阻断）→ P1（体验与功能完善）→ P2（维护与测试）
-列出本次复审发现的新问题与仍待深化的关键点：
+以下按 P0（刷机安全与客户阻断）→ P1（体验与功能完善）→ P2（维护与真机验收）
+列出本轮代码里新发现的真实细节 Bug 与仍待补齐的关键项：
 
 
 ====================================================================
-P0：刷机安全与客户直接使用的阻断问题（最优先）
+P0：刷机安全与客户使用阻断问题（最优先）
 ====================================================================
 
-1. 【重大逻辑漏洞】“暂停远程控制”只拦截了 /exec，未拦截检测与弹窗接口
-   - 问题在哪：
-     - agent/main.go 第 149 行、phone-root/agent/main.go 第 151 行：
-       仅在 handleExec 中检查了 `if !remoteIsEnabled()`。
-     - agent/detect.go 的 handleDetect、agent/instruct.go 的 handleInstruct、
-       phone-root/agent/phone.go 的 handlePhoneDetect / handlePhoneStatus /
-       handleInstruct 均未检查 `remoteIsEnabled()`，也没有调用 `addOp()`。
+1. 【刷机安全】handleBackupVerify 存在“跨机器串包”“旧机型误报缺失”“无文件头校验”三大隐患
+   - 问题在哪：phone-root/agent/phone.go 第 236-301 行：
+     (1) 第 268-290 行：当传入默认 `backup/` 目录且目录内留有历史客户或旧手机的备份子目录时，
+         `filepath.Walk` 会递归扫描所有子目录，并在第 278 行按“文件体积最大”保留同名镜像。
+         若上一台手机的 `boot.img` 比当前手机更大，接口会拿旧手机的备份返回 `ok: true`！
+     (2) 第 266 行：`want` 写死必须同时存在 `boot`、`init_boot`、`vbmeta` 三项。
+         但 Android 12 及更老机型根本没有 `init_boot` 分区，部分新机型也不需要刷 `boot`，
+         导致大量机型跑 `/phone/backup/verify` 永远返回 `ok: false`。
+     (3) 第 273 行：`strings.TrimSuffix(name, ".img")` 无法匹配带槽位后缀的常见备份名
+         （如 `boot_a.img`、`init_boot_b.img`、`vbmeta_a.img`）。
+     (4) 第 294 行：仅校验 `size > 0` 和 `sha256 != ""`，若导出失败生成了几十字节报错文本
+         或全零坏文件，依然会通过校验。
    - 影响什么：
-     客户点击页面“暂停远程控制”后，以为已切断客服的全部远程操作；但实际上
-     客服依然可以持续调用 /detect、/phone/detect 读取电脑/手机信息，也可以
-     继续向客户弹出 /phone/instruct 弹窗，且这些操作不会出现在“最近操作记录”
-     列表中，违背客户信任预期。
+     **刷前备份原厂分区**是救砖最后一道防线，一旦拿错旧备份或坏文件放行刷入，
+     刷坏后将无法恢复原厂分区。
    - 建议怎么改：
-     将 `remoteIsEnabled()` 校验和 `addOp(...)` 摘要记录统一覆盖到 `/detect`、
-     `/phone/detect`、`/phone/status`、`/phone/instruct`（只读状态查询接口如
-     `/health`、`/phone/instruct/status` 可放行，或明确定义暂停范围），
-     并在 `handleInstruct` 被拒时同样向客户记录“客服尝试推送弹窗，已被您暂停”。
-   - 大概工作量：0.5 小时。
-
-2. 【刷机安全】phone-root 仍缺少固件校验、原厂分区备份校验与防误触确认
-   - 问题在哪：
-     - phone-root/agent/phone.go 尚未实现固件下载校验、原厂分区备份管理与
-       进度接口；实际下载、备份、刷入仍需依赖通用 `/exec` 拼接 PowerShell。
-     - handlePhoneStatus（phone.go 第 84-96 行）：若同时连接多个 fastboot 设备，
-       `runTool(fb, "getvar", k)` 未传 `-s <serial>` 会阻塞或失败；且缺少
-       `is-userspace`（区分 bootloader 与 fastbootd）和 `fastboot oem device-info`
-       （部分高通机型 `getvar unlocked` 不返回结果）。
-     - handlePhoneDetect（phone.go 第 134-144 行）：虽已读取 `ro.build.ab_update`，
-       但缺少 `ro.boot.dynamic_partitions` 与 `ro.product.vendor.device`，
-       对部分 GKI 机型（Android 13+ 需修补 `init_boot` 而非 `boot`）的自动化判定
-       还不够完整。
-     - phone-root/agent/ui.go 第 86-91 行：虽然已加入 `danger` 红色弹窗样式，
-       但依然是单次点击“我已完成”即可关闭。
-   - 影响什么：
-     (1) **型号/版本不匹配必须停**：若靠人工读 `/exec` 输出，一旦跨地区/跨小版本
-         刷错 `boot`/`init_boot` 会导致变砖；
-     (2) **刷前备份原厂分区**：没有专用备份校验接口时，无法保证 `backup/` 下的
-         原厂 `boot`/`init_boot`/`vbmeta` 文件完整、非空且通过 SHA256 校验，
-         出问题时可能救不回来；
-     (3) **解锁清数据强提醒**：客户容易不看正文直接随手点红色按钮，导致误触发
-         解锁清盘或清空手机全部数据。
-   - 建议怎么改：
-     (1) 增加 `/phone/backup/verify`（核验本地 `backup/<型号>_<序列号>_<版本>/`
-         下关键分区镜像存在且大小/SHA256 有效）与 `/download`（支持校验预期 SHA256
-         并在 `/uistatus` 展示下载进度百分比，避免 `/exec` 1MB 输出截断）；
-     (2) `/phone/detect` 补齐 `ro.boot.dynamic_partitions`、`ro.product.vendor.device`；
-         `fastboot` 多设备时检测并拒绝盲刷（类似 adb 的 `multiple` 保护），
-         单设备时传 `-s <serial>` 并增补 `is-userspace` 检测；
-     (3) 对 `danger: true` 的高危弹窗，前端增加 3~5 秒倒计时禁用确认按钮，
-         或要求勾选“我已知晓会清空数据并已做好备份”才能点确认。
-   - 大概工作量：1.5 ~ 2 天。
-
-3. 【客户使用阻断】连接失败后程序后台死等，配合单实例锁会导致“重开永远打不开新连接”
-   - 问题在哪：
-     - agent/main.go 第 94-100 行、phone-root/agent/main.go 第 94-101 行：
-       `srv.Up(ctx)` 超时或失败后进入 `select {}` 死等，界面提示“请关闭程序重新打开”；
-     - 但 `agent/remote.go` 第 84-90 行的 `acquireSingleInstance` 通过探测 `18080`
-       的 `/uistatus` 来判断是否已有实例运行。
-   - 影响什么：
-     如果客户第一次启动时网线没插好导致 `srv.Up` 失败，客户通常只会**关掉浏览器网页**
-     （不知道去任务管理器结束后台进程，或关掉控制台窗口），然后再双击一次 exe。
-     新进程检测到旧进程网页端口仍活着，就会直接打开旧进程那个卡死在“连接失败”的页面
-     并自我退出！客户会陷入“不管双击多少次都连不上”的死局。
-   - 建议怎么改：
-     (1) 彻底去掉 `select {}` 死等，改为在 UI 提供“重新连接”按钮和“退出程序”按钮；
-     (2) 或者在 `srv.Up` 失败后允许通过本地 HTTP 触发重试/退出，并在检测到已有
-         实例处于失败态时允许新进程接管重启连接。
+     (1) 强制按 `backup/<device>_<serial>/` 隔离每次备份，或要求请求参数传入预期
+         `device`/`serial` 子目录，禁止跨子目录比大小混选；
+     (2) 允许请求体传入本次需要核验的 `partitions` 列表（例如 A-only 老机传
+         `["boot","vbmeta"]`，GKI 新机传 `["init_boot","vbmeta"]`），同时兼容 `*_a.img`/`*_b.img`；
+     (3) 校验镜像魔数与最小尺寸：`boot`/`init_boot` 校验文件头前 8 字节是否为 `ANDROID!`
+         （且大小通常 > 1MB），`vbmeta` 校验前 4 字节是否为 `AVB0`（大小 > 4KB）。
    - 大概工作量：0.5 天。
 
-4. 【客户使用阻断】Windows 仍未嵌入 UAC 管理员权限清单，且 detect.go 存在两个检测盲区
+2. 【刷机安全】fastboot 返回解析与加密状态仍存在机型兼容缺口，且缺固件下载校验接口
    - 问题在哪：
-     - 虽然 `agent/detect.go` 已加上 `IsAdmin` 字段，但构建时仍未为 Windows exe
-       嵌入 `requireAdministrator` manifest，且 `agent/ui.go` 未根据 `IsAdmin`
-       在界面顶部主动提示客户。
-     - `agent/detect.go` 第 19 行仍使用 `$env:firmware_type`：在常规 Windows 10/11
-       桌面环境下该环境变量经常为空，导致 `UEFI` 依然常报 `unknown`；
-     - `agent/detect.go` 第 21 行仅调用 `Get-BitLockerVolume`：Windows 10/11 家庭版
-       常默认开启“设备加密”，部分精简/家庭版系统中该 cmdlet 可能无输出，漏报加密状态。
+     (1) phone-root/agent/phone.go 第 100-104 行：`if strings.HasPrefix(line, k+":")`。
+         实机中大量高通/小米/一加机型执行 `fastboot getvar` 返回行首带 `(bootloader) `
+         前缀（例如 `(bootloader) product: alioth`），`HasPrefix` 匹配不上，导致返回值
+         带着整段耗时文本，且部分机型需要 `fastboot oem device-info` 才能查解锁状态；
+     (2) 第 148-159 行：仍缺 `ro.crypto.state`（判断 data 是否加密），且还缺少专门的
+         `/download`（带预期 SHA256 校验与 `/uistatus` 下载百分比）接口，下载大固件
+         仍要靠 `/exec` 拼命令。
    - 影响什么：
-     (1) 客户双击运行默认是普通权限，`Confirm-SecureBootUEFI` 和 `Get-BitLockerVolume`
-         仍会因权限不足报错或输出空值，后续改 BCD 刷 Debian 也必须重启提权；
-     (2) 若漏检“设备加密”，刷机调整分区时可能遇到加密卷无法挂载。
+     **型号/版本不匹配必须停**：若 fastboot 返回带 `(bootloader) ` 前缀导致自动化脚本
+     解析失败或误判机型，容易在进 fastboot 后漏检或错刷。
    - 建议怎么改：
-     (1) 通过 `.syso` 资源文件为 `family-nas-agent.exe` 嵌入管理员权限 manifest，
-         客户双击直接点“是”即可；并在 UI 顶部对非管理员运行给出醒目红框提示；
-     (2) `UEFI` 改查注册表 `HKLM:\SYSTEM\CurrentControlSet\Control` 的
-         `PEFirmwareType`（`2`=UEFI，`1`=Legacy BIOS），并配合 `bcdedit` 互验；
-     (3) BitLocker 检测补充 `manage-bde -status` 或 Shell 加密属性作为兜底。
-   - 大概工作量：0.5 天。
-
-
-====================================================================
-P1：客户体验、交互稳定性与部署完善
-====================================================================
-
-5. 【交互与状态并发】ui.go 全局变量无锁读写、按钮反馈延迟与界面引导不足
-   - 问题在哪：
-     - agent/ui.go、phone-root/agent/ui.go 中 `uiStatus`、`uiNeedActivation`、
-       `uiIPs` 被 `main()` 写入的同时被 HTTP handler 并发读取，缺少互斥锁保护；
-     - 点击“暂停远程控制”按钮（`toggleRemote()` 第 67-69 行）只发了 `POST` 请求，
-       没有在返回后立即更新按钮文字和颜色，要等最多 2 秒下一次 `poll()` 才变化；
-     - 第 44 行的 `<button disabled>确认安装（等待客服检测）</button>` 仍是静态写死的
-       禁用按钮，容易误导客户一直等待它变成可点击；
-     - `/instruct/ack`（第 125-130 行）未校验 `POST` 方法，且客户点击确认弹窗后没有
-       写入 `addOp("您已确认：...")`，无法在“最近操作记录”里留下闭环记录；
-     - phone-root 的客户界面仍未实时显示手机 USB 是否已插好或是否未点“允许 USB 调试”。
-   - 影响什么：
-     客户点击暂停会觉得“点了没反应”而连点两下变成暂停又立刻恢复；插上手机如果
-     忘了点手机屏幕上的授权框，电脑界面也没有及时提醒。
-   - 建议怎么改：
-     (1) 为 UI 状态变量加 `sync.RWMutex`；
-     (2) `toggleRemote()` 拿到接口返回 JSON 后立即刷新按钮状态和 `ops` 列表，
-         并在请求过程中短暂禁用按钮防连点；
-     (3) 把永久禁用的灰色按钮改为流程进度提示文字；`/instruct/ack` 增加
-         `POST` 校验与 `addOp` 记录；
-     (4) phone-root 界面定期（如每 3 秒后台低开销或按需）探测一次本地 `adb/fastboot`
-         连接状态，在页面展示“手机未连接 / 请在手机上允许 USB 调试 / 手机已就绪”。
+     (1) 解析 `fastboot getvar` 时先去掉 `(bootloader) ` 前缀再按 `k + ":"` 提取，
+         并补充一次 `fastboot -s <serial> oem device-info` 原始结果作为辅助判断；
+     (2) 补充下载并校验 SHA256 的专用端点，并将下载进度写入 `/uistatus` 供客户界面展示。
    - 大概工作量：0.5 ~ 1 天。
 
-6. 【硬件检测格式】agent/detect.go 仍为纯文本 KEY=VALUE 输出
-   - 问题在哪：agent/detect.go 第 13 行仍用 `"$n=$v"` 拼接纯文本。
-   - 影响什么：遇到多块硬盘、多张网卡或品牌型号中带特殊字符/换行时，远程程序
-     逐行字符串切分容易出错。
-   - 建议怎么改：Windows 侧直接用 PowerShell 构造 hashtable 后 `ConvertTo-Json -Depth 3`
-     输出（Linux 侧也在 Go 端解析或规范字段），确保 Muse 100% 稳定读取。
+3. 【连接重试 Bug】点“重新连接”后 `uiFailed` 未清零，按钮状态会提前恢复且无重连保护
+   - 问题在哪：
+     - agent/main.go 第 100-102 行、phone-root/agent/main.go 第 100-103 行：
+       客户点击“重新连接”后，主循环调用 `setUIStatus("正在重新连接，请稍候…")`，
+       **但没有把 `uiFailed` 重置为 `false`**。
+     - agent/ui.go 第 148-152 行：`reconnect()` 仅把按钮禁用 3 秒就恢复可点，
+       而 `srv.Up(ctx)` 最长可能持续 3 分钟。在重连期间 `poll()` 读到 `s.failed == true`，
+       会持续显示“重新连接”按钮；如果客户误以为没生效再次点击，无缓冲的 `retryCh`
+       会直接丢弃请求，造成交互错觉。
+   - 影响什么：
+     断网恢复后客户点击“重新连接”，3 秒后按钮又弹回“重新连接”，客户可能反复连点
+     或误以为程序坏了直接关掉。
+   - 建议怎么改：
+     新增 `setUIRetry()`（同时设置 `uiFailed = false` 和 `uiStatus = "正在重新连接，请稍候…"`），
+     并在 `/reconnect` 接口里立即先调用一次 `setUIRetry()`，前端收到响应后马上隐藏按钮。
+   - 大概工作量：15 分钟。
+
+4. 【客户使用阻断】Windows 仍未嵌入 UAC 管理员清单，客户双击仍需手动关闭重开
+   - 问题在哪：
+     虽然 `agent/ui.go` 和 `phone-root/agent/ui.go` 第 68-79 行已加上 `checkAdminWarning()`
+     红框提示，但 `.github/workflows/build.yml` 构建出来的 Windows exe 依然是普通权限，
+     没有嵌入 UAC `requireAdministrator` manifest。
+   - 影响什么：
+     不懂电脑的客户双击打开后看到红框提示“请关闭程序，右键 → 以管理员身份运行”，
+     很多客户找不到右键菜单里的“以管理员身份运行”（尤其 Win11 需要点“显示更多选项”），
+     不仅增加客服沟通成本，还会因非管理员运行导致 `Confirm-SecureBootUEFI` 与
+     `manage-bde` 检测不准。
+   - 建议怎么改：
+     使用 Go 资源工具（如 `rsrc` 或 `goversioninfo`）在构建期生成嵌入
+     `requireAdministrator` manifest 的 `.syso` 文件编入两个 Windows `.exe`
+     （注：仅对 `family-nas-agent.exe` 强需求，若 `phone-root-agent.exe` 仅跑 adb/fastboot
+     通常普通权限即可，但若需装驱动也可一并提权，可按实际需求决定）。
+   - 大概工作量：1 ~ 2 小时。
+
+
+====================================================================
+P1：前端交互 Bug 与核心功能落地差距
+====================================================================
+
+5. 【前端弹窗 Bug】`dangerTimer` 未清理会导致后续普通弹窗按钮被误锁死
+   - 问题在哪：agent/ui.go 与 phone-root/agent/ui.go 第 179-206 行：
+     - 当收到一条 `danger: true` 的弹窗时，第 192 行启动了每秒执行 `updateDangerBtn()`
+       的 `dangerTimer`；
+     - 如果客户还没点掉第一个高危弹窗（或刚打开时），客服又推送了一条 `danger: false`
+       的新弹窗（`d.id > shownId`），代码进入第 193-197 行的 `else` 分支隐藏勾选框并启用
+       按钮，**但没有执行 `clearInterval(dangerTimer)`**；
+     - 同样，第 203 行 `#mok.onclick` 关闭弹窗时也没有清理 `dangerTimer`。
+   - 影响什么：
+     `else` 分支执行完 1 秒内，旧的 `dangerTimer` 会再次触发 `updateDangerBtn()`，
+     把新普通弹窗的按钮文案改回上一次的 `dangerConfirm`，并因为勾选框未勾选而把按钮
+     永久禁用（且勾选框已被隐藏，客户永远点不到确认！）。
+   - 建议怎么改：
+     在 `if(d.id > shownId && !d.acked)` 开头以及 `document.getElementById('mok').onclick`
+     中都无条件执行 `if(dangerTimer){ clearInterval(dangerTimer); dangerTimer=null; }`，
+     并在 `else` 分支把 `dangerLeft = 0`。
+   - 大概工作量：10 分钟。
+
+6. 【phone-root 客户引导】手机端 UI 仍未实时显示 USB / ADB 连接自检状态
+   - 问题在哪：phone-root/agent/ui.go 第 106-110 行与 `agent/ui.go` 几乎一样，
+     客户插上手机数据线后，界面不会提示当前是否识别到手机、是否忘了点手机屏幕上的
+     “允许 USB 调试”授权框。
+   - 影响什么：
+     客户插上线如果手机没开 USB 调试或没点授权，自己完全看不出来，只能等客服远程检测后
+     才告知，来回沟通耗时长。
+   - 建议怎么改：
+     在 `phone-root` 的本地 `/uistatus`（或独立轻量轮询，例如每 3 秒执行一次
+     `adb devices` / `fastboot devices` 或只读缓存）返回一个简明中文提示字段 `phone_hint`：
+     “未检测到手机，请检查数据线和 USB 调试” / “请在手机屏幕上点‘允许 USB 调试’” /
+     “已检测到手机（等待客服检测）” / “手机已处于 fastboot 模式”。
    - 大概工作量：2 ~ 3 小时。
 
-7. 【Android APK 落地】android/ 目录仍为空壳（已知待完善第 4 项）
-   - 问题在哪：android/app/src/main/java/com/familynas/agent/MainActivity.java
-     仍只有 9 行静态 `TextView`，未集成 `family-nas-agent-android-arm64`。
-   - 影响什么：目前手机端/安卓小主机只能靠技术人员用 Termux 跑命令行二进制，
-     无法交付给普通客户直接安装 APK 使用。
-   - 建议怎么改：将 Go 编译产物作为 `jniLibs/arm64-v8a/libnasagent.so` 随 APK 打包，
-     通过前台 `Service` 启动进程，并在 `MainActivity` 用 WebView 或原生页面展示
-     配对码、状态与远程开关。
-   - 大概工作量：1.5 ~ 2 天。
+7. 【硬件检测格式与细节】agent/detect.go 仍为文本格式，且 checkAdminWarning 仅靠轮询兜底
+   - 问题在哪：
+     (1) `agent/detect.go` 第 13 行仍输出 `KEY=VALUE` 文本，未改为 JSON；
+     (2) 第 68 行 `go checkAdminWarning()` 异步执行，页面首次渲染时往往还没跑完，
+         要等 2 秒后 `poll()` 才弹出管理员警告；
+     (3) 第 154 行 `exitProgram()` 点击退出后 `poll()` 的 `setTimeout` 仍在继续请求已关闭的端口。
+   - 建议怎么改：
+     (1) Windows 检测改用 `ConvertTo-Json` 输出结构化 JSON；
+     (2) 若尚未做 UAC manifest，改为在 `startUI()` 前同步完成 `checkAdminWarning()`（仅耗时几十毫秒）；
+     (3) `exitProgram()` 增加停止轮询标记 `exited = true`。
+   - 大概工作量：2 小时。
 
-8. 【Debian 服务部署】deploy/docker-compose.yml 尚缺生产可用编排与国内镜像方案
-   - 问题在哪：deploy/docker-compose.yml 目前仅包含未锁定版本的 `dperson/samba`
-     以及注释掉的 chat 示例，缺少 Immich、国内镜像加速/离线包方案、以及
-     Debian 无人值守刷机（下载 ISO + 校验 + 改 BCD + preseed）配套脚本。
-   - 影响什么：虽然 `family-nas-agent.service` 已补齐 `StateDirectory`，但刷完
-     Debian 回连后，NAS 与私聊服务的标准化一键部署清单还未成型。
-   - 建议怎么改：锁定 Samba/Immich 稳定镜像版本、补全国内源/离线镜像导入脚本，
-     并整理好 Debian 刷机前后的标准操作手册与恢复指南（U 盘救援）。
-   - 大概工作量：1 ~ 2 天（随实际私聊服务端选型而定）。
+8. 【Android APK 与 Debian 刷机/部署模块仍待落地】
+   - 现状（均未改动，属阶段性待建功能）：
+     (1) `android/` 仍为 9 行静态 `MainActivity.java` 壳，尚未集成 `family-nas-agent-android-arm64`；
+     (2) `PLAN.md` 中的 Windows 刷 Debian 模块（国内镜像下载、校验、改 BCD 启动项、preseed 无人值守）
+         与 `deploy/docker-compose.yml` 完整服务清单（Samba 固定版本号 + Immich + 私聊服务端 + 国内源）尚待编写。
+   - 大概工作量：Android APK 约 1.5 ~ 2 天；Debian 刷机与部署编排约 2 ~ 3 天。
 
 
 ====================================================================
 P2：代码维护与真机验收（后期优化）
 ====================================================================
 
-9. 【双目录代码同步成本】agent/ 与 phone-root/agent/ 已新增一套完全重复的 remote.go
-   - 问题在哪：agent/remote.go 与 phone-root/agent/remote.go（114 行）一字不差，
-     加上 main.go、ui.go、instruct 处理逻辑也有约 85% 完全一致。
-   - 影响什么：在保持最终产出两个独立 `.exe` 的前提下，目前每次修 bug 都要同时改
-     两份文件，未来规模变大后非常容易改漏。
-   - 建议怎么改：后续可在保持构建产物为两个独立 exe 不变的前提下，抽取一个共享
-     Go module/package 放公共 `tsnet`、UI、单实例锁、弹窗与远程开关逻辑。
+9. 【双目录同步维护】agent/ 与 phone-root/agent/ 现已存在 4 个高度重复文件
+   - 问题在哪：`remote.go`（146 行完全一致）、`ui.go`（301 行仅标题和一行提示不同）、
+     `main.go`（约 90% 一致）、`instruct` 逻辑完全重复。
+   - 影响什么：例如本次发现的 `dangerTimer` Bug 和 `setUIRetry` Bug，修复时需要在两个目录
+     各改一次，长期非常容易遗漏。
+   - 建议怎么改：在保持编译产出两个独立 `.exe` 的前提下，将公共代码抽为仓库内共享 Go 包。
    - 大概工作量：0.5 ~ 1 天。
 
-10. 【单实例锁清理细节】正常退出时未主动清理 agent.lock
-    - 问题在哪：agent/remote.go 第 73-99 行创建了 `agent.lock`，但未注册退出清理。
-    - 影响什么：虽然下次启动探活失败会在 4 秒后自动清理接管（不影响最终可用性），
-      但会白白多等约 4 秒（2 次 × 2 秒 `time.Sleep`）才弹出界面，客户可能会觉得
-      双击后反应有点慢。
-    - 建议怎么改：在退出路径（包括信号退出或新增 UI 退出按钮）主动删除 `agent.lock`，
-      正常重启即可毫秒级秒开。
-    - 大概工作量：30 分钟。
-
-11. 【真机全流程验收】（对应 PLAN.md 第 8 项与 REQUIREMENTS 五.6）
-    - 当前仍缺少真实硬件闭环测试，建议在对外售卖前至少实测以下场景：
-      (1) Windows 真实小主机（含 SecureBoot 开启 / BitLocker 开启 / 仅 Wi-Fi / 双硬盘）：
-          验证 UAC 提权、硬件检测、连接失败重试、单实例重开、防误触弹窗、
-          Debian 无人值守安装及重启后 systemd 自动回连；
-      (2) 真实安卓手机（至少测 1 台 A/B GKI 机型 + 1 台老机型）：
-          验证未开 USB 调试 / `unauthorized` / 正常 `device` / `fastboot` / 多设备
-          拦截、原厂分区备份校验与回刷救砖流程。
+10. 【真机全流程验收】（对应 PLAN.md 第 8 项与 REQUIREMENTS 五.6）
+    - 代码层面基础链路已较完整，下一步最关键是实机验证：
+      (1) Windows 小主机实测：UAC / SecureBoot / 家庭版设备加密识别 / 有线与 Wi-Fi 判定 /
+          `danger` 5 秒倒计时弹窗 / 暂停与恢复远程 / 单实例重开 / 连接失败重连 / Debian 刷机与回连；
+      (2) 真手机实测：`unauthorized` / `device` / `fastboot`（含 `(bootloader) ` 前缀实测）/
+          多设备拦截 / `backup/verify` 原厂分区校验与回刷救砖。
     - 大概工作量：2 ~ 3 天。
