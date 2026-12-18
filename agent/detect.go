@@ -133,6 +133,7 @@ func handleDetect(w http.ResponseWriter, r *http.Request) {
 	if !guardRemote(w, "检测硬件信息") {
 		return
 	}
+	defer beginRemoteOp()()
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	var cmd *exec.Cmd

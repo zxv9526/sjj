@@ -99,8 +99,9 @@ func startUI() {
 button{font-size:18px;padding:12px 32px;border-radius:10px;cursor:pointer}
 textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px;box-sizing:border-box}
 .tip{color:#666;font-size:14px;line-height:1.6}
-.warn{color:#b00020;background:#fdecea;padding:14px;border-radius:12px;font-size:16px;line-height:1.6}</style></head><body>
-<h1>家庭 NAS 安装助手</h1><p id="status">%s</p>`, html.EscapeString(snap.Status))
+.warn{color:#b00020;background:#fdecea;padding:14px;border-radius:12px;font-size:16px;line-height:1.6}
+.badge{font-size:22px;font-weight:bold;padding:12px 16px;border-radius:12px;margin:14px 0;background:#f5f5f5;color:#555}</style></head><body>
+<h1>家庭 NAS 安装助手</h1><div id="connState" class="badge">未连接</div><p id="status">%s</p>`, html.EscapeString(snap.Status))
 		if snap.ToolsWarning != "" {
 			fmt.Fprintf(w, `<p class="warn">%s</p>`, html.EscapeString(snap.ToolsWarning))
 		}
@@ -135,12 +136,13 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 let shownId=0, wasActivation=%v, exited=false;
 async function copyCode(btn){
  const text=document.getElementById('code').innerText;
- try{ await navigator.clipboard.writeText(text); btn.innerText='已复制'; return; }catch(e){}
+ try{ await navigator.clipboard.writeText(text); btn.innerText='已复制，发给客服即可'; setTimeout(()=>{ btn.innerText='复制配对码'; },3000); return; }catch(e){}
  const ta=document.createElement('textarea'); ta.value=text; ta.style.position='fixed'; ta.style.opacity='0';
  document.body.appendChild(ta); ta.select();
  let ok=false; try{ ok=document.execCommand('copy'); }catch(e){}
  document.body.removeChild(ta);
- btn.innerText=ok?'已复制':'复制失败，请长按选中配对码手动复制';
+ btn.innerText=ok?'已复制，发给客服即可':'复制失败，请长按选中配对码手动复制';
+ if(ok) setTimeout(()=>{ btn.innerText='复制配对码'; },3000);
 }
 function applyRemote(enabled){
  const rb=document.getElementById('remoteBtn');
@@ -193,6 +195,15 @@ async function poll(){
   if(aw && s.admin_warning){ if(awt) awt.innerText=s.admin_warning; aw.style.display='block'; }
   const rc=document.getElementById('reconnectBtn');
   if(rc) rc.style.display=s.failed?'':'none';
+  const cs=document.getElementById('connState');
+  if(cs){
+    if(s.failed){ cs.innerText='未连接'; cs.style.background='#fdecea'; cs.style.color='#b00020'; }
+    else if(!s.remote_enabled){ cs.innerText='已暂停远程控制'; cs.style.background='#fdecea'; cs.style.color='#b00020'; }
+    else if(s.status && s.status.indexOf('成功')>=0){
+      if(s.remote_busy){ cs.innerText='客服操作中…'; cs.style.background='#e8f4fd'; cs.style.color='#0b57d0'; }
+      else{ cs.innerText='已连接客服'; cs.style.background='#e6f4ea'; cs.style.color='#137333'; }
+    }else{ cs.innerText='未连接'; cs.style.background='#fff4e5'; cs.style.color='#b06000'; }
+  }
   const fl=document.getElementById('flow');
   if(fl){
     if(s.failed) fl.innerText='流程：连接中断或失败，请检查网络后点“重新连接”';
@@ -254,7 +265,7 @@ poll();
 	})
 	mux.HandleFunc("/uistatus", func(w http.ResponseWriter, r *http.Request) {
 		snap := snapshotUI()
-		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "remote_enabled": remoteIsEnabled(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning, "download": downloadStatus()})
+		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "remote_enabled": remoteIsEnabled(), "remote_busy": isRemoteBusy(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning, "download": downloadStatus()})
 	})
 	mux.HandleFunc("/reconnect", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -360,19 +371,29 @@ poll();
 		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
-	// Port may be taken by a previous instance; try a few.
+	// Port may be taken briefly during UAC relaunch; retry 18080 once before trying fallbacks.
 	var ln net.Listener
 	var err error
-	for _, port := range []string{"18080", "18081", "18082", "18083"} {
+	ports := []string{"18080", "18080", "18081", "18082", "18083"}
+	for i, port := range ports {
 		ln, err = net.Listen("tcp", "127.0.0.1:"+port)
 		if err == nil {
 			uiLn = ln
 			go http.Serve(ln, mux)
 			if runtime.GOOS == "windows" {
-				exec.Command("rundll32", "url.dll,FileProtocolHandler", "http://127.0.0.1:"+port).Start()
+				openBrowser("http://127.0.0.1:" + port)
 			}
 			return
 		}
+		if i == 0 {
+			time.Sleep(250 * time.Millisecond)
+		}
 	}
 	log.Printf("ui listen failed: %v", err)
+}
+
+func openBrowser(url string) {
+	if err := exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start(); err != nil {
+		_ = exec.Command("cmd", "/c", "start", "", url).Start()
+	}
 }

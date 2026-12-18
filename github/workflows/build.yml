@@ -16,12 +16,22 @@ jobs:
       - name: Build phone-root exe
         working-directory: phone-root/agent
         run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../../phone-root-agent.exe .
+      - name: Bundle phone-root with platform-tools
+        run: |
+          mkdir -p phone-root-bundle/tools
+          cp phone-root-agent.exe phone-root-bundle/
+          curl -fsSL https://dl.google.com/android/repository/platform-tools-latest-windows.zip -o pt.zip
+          unzip -q pt.zip -d pt_tmp
+          cp -r pt_tmp/platform-tools/* phone-root-bundle/tools/
+          (cd phone-root-bundle && zip -qr ../phone-root-agent-windows.zip .)
+          rm -rf pt.zip pt_tmp phone-root-bundle
       - uses: actions/upload-artifact@v4
         with:
           name: agent-binaries
           path: |
             family-nas-agent*
             phone-root-agent.exe
+            phone-root-agent-windows.zip
   apk:
     runs-on: ubuntu-latest
     steps:

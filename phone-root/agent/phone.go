@@ -81,6 +81,7 @@ func handlePhoneStatus(w http.ResponseWriter, r *http.Request) {
 	if !guardRemote(w, "查看手机连接状态") {
 		return
 	}
+	defer beginRemoteOp()()
 	adb, fb := findTool("adb"), findTool("fastboot")
 	adbOut, fbOut := runTool(adb, "devices"), runTool(fb, "devices")
 	fbList := parseDeviceList(fbOut)
@@ -125,8 +126,10 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 	if !guardRemote(w, "检测手机型号和版本") {
 		return
 	}
+	defer beginRemoteOp()()
 	adb := findTool("adb")
 	if adb == "" {
+		updateFlashStage("detect", "blocked", "电脑缺少 adb 工具")
 		writeJSON(w, map[string]any{"error": "adb not found", "adb_found": false, "fastboot_found": findTool("fastboot") != ""})
 		return
 	}
@@ -143,10 +146,12 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(ready) > 1 {
 		// 多台手机同时连接：不猜，返回列表让客服确认只留一台
+		updateFlashStage("detect", "blocked", "检测到多台设备，请只留一台手机")
 		writeJSON(w, map[string]any{"adb_state": "multiple", "adb_devices": devices, "adb_device_list": list, "props": map[string]string{}})
 		return
 	}
 	if len(ready) == 0 {
+		updateFlashStage("detect", "blocked", "等待连接手机或授权 USB 调试（"+state+"）")
 		writeJSON(w, map[string]any{"adb_state": state, "adb_devices": devices, "adb_device_list": list, "props": map[string]string{}})
 		return
 	}
@@ -170,6 +175,7 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 			props[k] = runTool(adb, "-s", serial, "shell", "getprop", k)
 		}
 	}
+	updateFlashStage("detect", "done", strings.TrimSpace(props["ro.product.model"]+" ("+props["ro.product.device"]+")"))
 	writeJSON(w, map[string]any{"adb_state": state, "serial": serial, "props": props, "adb_devices": devices, "adb_device_list": list})
 }
 
@@ -327,6 +333,7 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 	if !guardRemote(w, "校验原厂分区备份") {
 		return
 	}
+	defer beginRemoteOp()()
 	q := r.URL.Query()
 	dir, device, serial := q.Get("dir"), q.Get("device"), q.Get("serial")
 	var partitions []string
@@ -470,8 +477,14 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 			invalid = append(invalid, part)
 		}
 	}
+	ok := len(missing) == 0 && len(invalid) == 0
+	if ok {
+		markBackupVerified(true, "原厂分区校验通过（"+strings.Join(partitions, "、")+"）")
+	} else {
+		markBackupVerified(false, "原厂分区备份不完整")
+	}
 	writeJSON(w, map[string]any{
-		"ok": len(missing) == 0 && len(invalid) == 0, "dir": target, "base_dir": base,
+		"ok": ok, "dir": target, "base_dir": base,
 		"device": device, "serial": serial, "partitions": partitions,
 		"files": files, "missing": missing, "invalid": invalid,
 	})
@@ -551,4 +564,145 @@ func verifyPartitionImage(part, path string) map[string]any {
 	entry["magic_ok"] = true
 	entry["valid"] = true
 	return entry
+}
+
+type flashStepDef struct {
+	Key   string `json:"key"`
+	Num   int    `json:"num"`
+	Label string `json:"label"`
+}
+
+var flashSteps = []flashStepDef{
+	{Key: "detect", Num: 1, Label: "检测手机型号与解锁状态"},
+	{Key: "backup", Num: 2, Label: "备份并校验原厂分区"},
+	{Key: "patch", Num: 3, Label: "准备并修补 Root 镜像"},
+	{Key: "flash", Num: 4, Label: "刷入修补镜像"},
+	{Key: "verify", Num: 5, Label: "重启验证 Root 与系统"},
+}
+
+type flashStageState struct {
+	Step           string `json:"step"`
+	StepNum        int    `json:"step_num"`
+	TotalSteps     int    `json:"total_steps"`
+	Label          string `json:"label"`
+	Status         string `json:"status"` // idle / running / done / blocked / error
+	Detail         string `json:"detail,omitempty"`
+	BackupVerified bool   `json:"backup_verified"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
+}
+
+var (
+	flashMu sync.Mutex
+	flashSt = flashStageState{
+		Step:       "detect",
+		StepNum:    1,
+		TotalSteps: len(flashSteps),
+		Label:      flashSteps[0].Label,
+		Status:     "idle",
+	}
+)
+
+func findFlashStep(key string) (flashStepDef, bool) {
+	for _, s := range flashSteps {
+		if s.Key == key {
+			return s, true
+		}
+	}
+	return flashStepDef{}, false
+}
+
+func getFlashStage() flashStageState {
+	flashMu.Lock()
+	defer flashMu.Unlock()
+	return flashSt
+}
+
+func updateFlashStage(step, status, detail string) {
+	def, ok := findFlashStep(step)
+	if !ok {
+		return
+	}
+	flashMu.Lock()
+	flashSt.Step = def.Key
+	flashSt.StepNum = def.Num
+	flashSt.TotalSteps = len(flashSteps)
+	flashSt.Label = def.Label
+	flashSt.Status = status
+	flashSt.Detail = detail
+	flashSt.UpdatedAt = time.Now().Format("15:04:05")
+	flashMu.Unlock()
+}
+
+func markBackupVerified(verified bool, detail string) {
+	flashMu.Lock()
+	if verified {
+		flashSt.BackupVerified = true
+	}
+	flashMu.Unlock()
+	if verified {
+		updateFlashStage("backup", "done", detail)
+	} else {
+		updateFlashStage("backup", "blocked", detail)
+	}
+}
+
+func handlePhoneStage(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Agent-Token") != token {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Method == http.MethodGet {
+		writeJSON(w, map[string]any{"stage": getFlashStage(), "steps": flashSteps})
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Step   string `json:"step"`
+		Status string `json:"status"`
+		Detail string `json:"detail"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Step == "" {
+		http.Error(w, "bad request: step required", http.StatusBadRequest)
+		return
+	}
+	def, ok := findFlashStep(strings.TrimSpace(req.Step))
+	if !ok {
+		http.Error(w, "bad request: unknown step", http.StatusBadRequest)
+		return
+	}
+	if req.Status == "" {
+		req.Status = "running"
+	}
+	switch req.Status {
+	case "idle", "running", "done", "blocked", "error":
+	default:
+		http.Error(w, "bad request: invalid status", http.StatusBadRequest)
+		return
+	}
+	if !guardRemote(w, "更新刷机步骤："+def.Label) {
+		return
+	}
+	flashMu.Lock()
+	if def.Key == "flash" && !flashSt.BackupVerified {
+		flashMu.Unlock()
+		writeJSON(w, map[string]any{
+			"ok":    false,
+			"error": "原厂分区备份尚未通过 /phone/backup/verify 校验，禁止进入刷入阶段",
+			"stage": getFlashStage(),
+		})
+		return
+	}
+	flashSt.Step = def.Key
+	flashSt.StepNum = def.Num
+	flashSt.TotalSteps = len(flashSteps)
+	flashSt.Label = def.Label
+	flashSt.Status = req.Status
+	flashSt.Detail = strings.TrimSpace(req.Detail)
+	flashSt.UpdatedAt = time.Now().Format("15:04:05")
+	cur := flashSt
+	flashMu.Unlock()
+	writeJSON(w, map[string]any{"ok": true, "stage": cur})
 }

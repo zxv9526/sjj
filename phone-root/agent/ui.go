@@ -99,8 +99,9 @@ func startUI() {
 button{font-size:18px;padding:12px 32px;border-radius:10px;cursor:pointer}
 textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px;box-sizing:border-box}
 .tip{color:#666;font-size:14px;line-height:1.6}
-.warn{color:#b00020;background:#fdecea;padding:14px;border-radius:12px;font-size:16px;line-height:1.6}</style></head><body>
-<h1>手机 Root 助手</h1><p id="status">%s</p>`, html.EscapeString(snap.Status))
+.warn{color:#b00020;background:#fdecea;padding:14px;border-radius:12px;font-size:16px;line-height:1.6}
+.badge{font-size:22px;font-weight:bold;padding:12px 16px;border-radius:12px;margin:14px 0;background:#f5f5f5;color:#555}</style></head><body>
+<h1>手机 Root 助手</h1><div id="connState" class="badge">未连接</div><p id="status">%s</p>`, html.EscapeString(snap.Status))
 		if snap.ToolsWarning != "" {
 			fmt.Fprintf(w, `<p class="warn">%s</p>`, html.EscapeString(snap.ToolsWarning))
 		}
@@ -123,6 +124,7 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 <button id="exitBtn" onclick="exitProgram()">退出程序</button></p>
 <p class="tip">暂停后客服无法远程操作这台电脑，恢复后才能继续。</p>
 <p id="phoneHint" style="font-size:17px;font-weight:bold"></p>
+<p id="flashStage" style="font-size:15px;font-weight:bold;color:#137333"></p>
 <p class="tip" id="download"></p>
 <div style="text-align:left"><p style="font-weight:bold">最近操作记录</p><ul id="ops" style="color:#555;font-size:14px;line-height:1.7;padding-left:20px"></ul></div>`)
 		fmt.Fprintf(w, `<p class="tip">版本 %s</p>
@@ -136,12 +138,13 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 let shownId=0, wasActivation=%v, exited=false;
 async function copyCode(btn){
  const text=document.getElementById('code').innerText;
- try{ await navigator.clipboard.writeText(text); btn.innerText='已复制'; return; }catch(e){}
+ try{ await navigator.clipboard.writeText(text); btn.innerText='已复制，发给客服即可'; setTimeout(()=>{ btn.innerText='复制配对码'; },3000); return; }catch(e){}
  const ta=document.createElement('textarea'); ta.value=text; ta.style.position='fixed'; ta.style.opacity='0';
  document.body.appendChild(ta); ta.select();
  let ok=false; try{ ok=document.execCommand('copy'); }catch(e){}
  document.body.removeChild(ta);
- btn.innerText=ok?'已复制':'复制失败，请长按选中配对码手动复制';
+ btn.innerText=ok?'已复制，发给客服即可':'复制失败，请长按选中配对码手动复制';
+ if(ok) setTimeout(()=>{ btn.innerText='复制配对码'; },3000);
 }
 function applyRemote(enabled){
  const rb=document.getElementById('remoteBtn');
@@ -194,6 +197,15 @@ async function poll(){
   if(aw && s.admin_warning){ if(awt) awt.innerText=s.admin_warning; aw.style.display='block'; }
   const rc=document.getElementById('reconnectBtn');
   if(rc) rc.style.display=s.failed?'':'none';
+  const cs=document.getElementById('connState');
+  if(cs){
+    if(s.failed){ cs.innerText='未连接'; cs.style.background='#fdecea'; cs.style.color='#b00020'; }
+    else if(!s.remote_enabled){ cs.innerText='已暂停远程控制'; cs.style.background='#fdecea'; cs.style.color='#b00020'; }
+    else if(s.status && s.status.indexOf('成功')>=0){
+      if(s.remote_busy){ cs.innerText='客服操作中…'; cs.style.background='#e8f4fd'; cs.style.color='#0b57d0'; }
+      else{ cs.innerText='已连接客服'; cs.style.background='#e6f4ea'; cs.style.color='#137333'; }
+    }else{ cs.innerText='未连接'; cs.style.background='#fff4e5'; cs.style.color='#b06000'; }
+  }
   const fl=document.getElementById('flow');
   if(fl){
     if(s.failed) fl.innerText='流程：连接中断或失败，请检查网络后点“重新连接”';
@@ -205,6 +217,13 @@ async function poll(){
   if(ul && s.ops){ ul.innerHTML=''; s.ops.forEach(function(o){ const li=document.createElement('li'); li.innerText=o; ul.appendChild(li); }); }
   const ph=document.getElementById('phoneHint');
   if(ph && s.phone_hint) ph.innerText=s.phone_hint;
+  const fs=document.getElementById('flashStage');
+  if(fs && s.flash_stage){
+    const st=s.flash_stage;
+    const statusMap={idle:'待开始',running:'进行中',done:'已完成',blocked:'需处理',error:'异常'};
+    fs.innerText='刷机进度：第 '+st.step_num+'/'+st.total_steps+' 步 · '+st.label+'（'+(statusMap[st.status]||st.status)+'）'+(st.detail?' — '+st.detail:'');
+    fs.style.color=(st.status==='blocked'||st.status==='error')?'#b00020':(st.status==='done'?'#137333':'#0b57d0');
+  }
   const dl=document.getElementById('download');
   if(dl && s.download && s.download.state && s.download.state!=='idle'){
     const mb=(s.download.downloaded/1048576).toFixed(1);
@@ -257,7 +276,7 @@ poll();
 	})
 	mux.HandleFunc("/uistatus", func(w http.ResponseWriter, r *http.Request) {
 		snap := snapshotUI()
-		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "remote_enabled": remoteIsEnabled(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning, "download": downloadStatus(), "phone_hint": phoneHint()})
+		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "remote_enabled": remoteIsEnabled(), "remote_busy": isRemoteBusy(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning, "download": downloadStatus(), "phone_hint": phoneHint(), "flash_stage": getFlashStage()})
 	})
 	mux.HandleFunc("/reconnect", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -363,19 +382,29 @@ poll();
 		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
-	// Port may be taken by a previous instance; try a few.
+	// Port may be taken briefly during UAC relaunch; retry 18080 once before trying fallbacks.
 	var ln net.Listener
 	var err error
-	for _, port := range []string{"18080", "18081", "18082", "18083"} {
+	ports := []string{"18080", "18080", "18081", "18082", "18083"}
+	for i, port := range ports {
 		ln, err = net.Listen("tcp", "127.0.0.1:"+port)
 		if err == nil {
 			uiLn = ln
 			go http.Serve(ln, mux)
 			if runtime.GOOS == "windows" {
-				exec.Command("rundll32", "url.dll,FileProtocolHandler", "http://127.0.0.1:"+port).Start()
+				openBrowser("http://127.0.0.1:" + port)
 			}
 			return
 		}
+		if i == 0 {
+			time.Sleep(250 * time.Millisecond)
+		}
 	}
 	log.Printf("ui listen failed: %v", err)
+}
+
+func openBrowser(url string) {
+	if err := exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start(); err != nil {
+		_ = exec.Command("cmd", "/c", "start", "", url).Start()
+	}
 }

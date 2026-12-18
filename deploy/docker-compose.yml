@@ -1,13 +1,72 @@
+# 家庭 NAS + 私聊小主机 Docker Compose 部署清单
+# 使用前建议先在 Debian 小主机运行：sudo bash deploy/init-nas-dirs.sh
+#
+# 国内镜像加速提示：
+# 若直接拉取 Docker Hub / GHCR 速度慢，请先配置 /etc/docker/daemon.json
+# 添加可用的国内 registry-mirrors 后执行 `systemctl restart docker`，
+# 或在内网提前 `docker save / docker load` 离线镜像包。
+
 services:
+  # 1. 局域网/Tailnet 文件共享（已锁定版本 4.21，避免 latest 意外升级破坏权限）
   samba:
-    image: dperson/samba
+    image: dockurr/samba:4.21
     container_name: samba
     restart: unless-stopped
-    ports: ["139:139", "445:445"]
-    volumes: ["/srv/nas:/share"]
-    command: -s "NAS;/share;yes;no;no"
-  # 家庭聊天服务端：替换为用户私聊软件的镜像/命令
-  # chat:
-  #   image: your-chat-server:latest
+    environment:
+      NAME: "FamilyNAS"
+      USER: "${NAS_SMB_USER:-nas}"
+      PASS: "${NAS_SMB_PASS:-ChangeMeBeforeStart123}"
+      UID: "1000"
+      GID: "1000"
+    ports:
+      - "139:139"
+      - "445:445"
+    volumes:
+      - /srv/nas:/storage
+
+  # 2. 家庭相册备份（Immich 占位编排，按需取消注释并配合 .env 中的 IMMICH_VERSION / DB_PASSWORD 使用）
+  # 完整官方编排可按版本拉取后锁死 IMMICH_VERSION（如 v1.126.1 / v3.x），避免库与服务版本不一致。
+  # immich-server:
+  #   image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-v3}
+  #   container_name: immich_server
   #   restart: unless-stopped
-  #   volumes: ["/srv/chat:/data"]
+  #   ports:
+  #     - "2283:2283"
+  #   volumes:
+  #     - /srv/immich/library:/usr/src/app/upload
+  #     - /etc/localtime:/etc/localtime:ro
+  #   environment:
+  #     DB_HOSTNAME: immich-postgres
+  #     DB_USERNAME: postgres
+  #     DB_DATABASE_NAME: immich
+  #     DB_PASSWORD: "${IMMICH_DB_PASSWORD:-ChangeMeImmichDB}"
+  #     REDIS_HOSTNAME: immich-redis
+  #   depends_on:
+  #     - immich-redis
+  #     - immich-postgres
+  #
+  # immich-redis:
+  #   image: valkey/valkey:8-alpine
+  #   container_name: immich_redis
+  #   restart: unless-stopped
+  #
+  # immich-postgres:
+  #   image: ghcr.io/immich-app/postgres:14-vectorchord0.3.0-pgvectors0.2.0
+  #   container_name: immich_postgres
+  #   restart: unless-stopped
+  #   environment:
+  #     POSTGRES_USER: postgres
+  #     POSTGRES_DB: immich
+  #     POSTGRES_PASSWORD: "${IMMICH_DB_PASSWORD:-ChangeMeImmichDB}"
+  #   volumes:
+  #     - /srv/immich/postgres:/var/lib/postgresql/data
+
+  # 3. 家庭私聊服务端（占位编排：替换为客户购买的私聊服务端固定版本镜像与数据目录）
+  # chat-server:
+  #   image: your-registry/family-chat-server:1.0.0
+  #   container_name: family_chat
+  #   restart: unless-stopped
+  #   ports:
+  #     - "8090:8090"
+  #   volumes:
+  #     - /srv/chat:/data

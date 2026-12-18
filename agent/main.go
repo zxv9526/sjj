@@ -229,6 +229,7 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 		timeout = 30 * time.Minute
 	}
 	addOp("客服执行：" + firstLine(req.Cmd))
+	defer beginRemoteOp()()
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
@@ -352,10 +353,54 @@ func loadOrCreateHostname(dir, given string, explicit bool) string {
 	return given
 }
 
+const maxLogBytes = 5 << 20
+
+type rotatingLogWriter struct {
+	mu   sync.Mutex
+	path string
+	f    *os.File
+	size int64
+}
+
+func (w *rotatingLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.f == nil {
+		return len(p), nil
+	}
+	if w.size+int64(len(p)) >= maxLogBytes {
+		w.f.Close()
+		backup := w.path + ".1"
+		os.Remove(backup)
+		os.Rename(w.path, backup)
+		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		if err != nil {
+			w.f = nil
+			w.size = 0
+			return len(p), err
+		}
+		w.f = f
+		w.size = 0
+	}
+	n, err := w.f.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
 func setupLogFile(dir string) {
 	os.MkdirAll(dir, 0o700)
-	if f, err := os.OpenFile(filepath.Join(dir, "agent.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
-		log.SetOutput(io.MultiWriter(os.Stderr, f))
+	p := filepath.Join(dir, "agent.log")
+	if st, err := os.Stat(p); err == nil && st.Size() >= maxLogBytes {
+		backup := p + ".1"
+		os.Remove(backup)
+		os.Rename(p, backup)
+	}
+	if f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		var sz int64
+		if st, err := f.Stat(); err == nil {
+			sz = st.Size()
+		}
+		log.SetOutput(io.MultiWriter(os.Stderr, &rotatingLogWriter{path: p, f: f, size: sz}))
 	}
 }
 

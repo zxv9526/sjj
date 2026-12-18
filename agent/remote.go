@@ -18,8 +18,18 @@ import (
 
 // 远程控制开关：客户可在本地界面暂停/恢复，暂停后 /exec 拒绝执行。
 var remoteEnabled int32 = 1
+var activeRemoteOps int32
 
 func remoteIsEnabled() bool { return atomic.LoadInt32(&remoteEnabled) == 1 }
+
+func beginRemoteOp() func() {
+	atomic.AddInt32(&activeRemoteOps, 1)
+	return func() { atomic.AddInt32(&activeRemoteOps, -1) }
+}
+
+func isRemoteBusy() bool {
+	return atomic.LoadInt32(&activeRemoteOps) > 0 || downloadStatus().State == "running"
+}
 
 // guardRemote 统一拦截远程接口：暂停时拒绝并记录尝试，正常时记录操作摘要。
 // /health、/phone/instruct/status 等只读状态查询不走此拦截。
