@@ -10,12 +10,12 @@ jobs:
       - name: Build agent binaries
         working-directory: agent
         run: |
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=http://192.168.0.100:3100 -X main.buildVersion=0.1.0" -o ../family-nas-agent.exe .
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=http://192.168.0.100:3100 -X main.buildVersion=0.1.0" -o ../family-nas-agent .
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=http://192.168.0.100:3100 -X main.buildVersion=0.1.0" -o ../family-nas-agent-android .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=${{ secrets.TS_AUTH_SERVER }} -X main.embeddedAuthKey=${{ secrets.TS_AUTHKEY }} -X main.buildVersion=${{ github.sha }}" -o ../family-nas-agent.exe .
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=${{ secrets.TS_AUTH_SERVER }} -X main.embeddedAuthKey=${{ secrets.TS_AUTHKEY }} -X main.buildVersion=${{ github.sha }}" -o ../family-nas-agent-linux .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=${{ secrets.TS_AUTH_SERVER }} -X main.embeddedAuthKey=${{ secrets.TS_AUTHKEY }} -X main.buildVersion=${{ github.sha }}" -o ../family-nas-agent-android-arm64 .
       - name: Build phone-root exe
         working-directory: phone-root/agent
-        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=http://192.168.0.100:3100 -X main.buildVersion=0.1.0" -o ../../phone-root-agent.exe .
+        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=${{ secrets.TS_AUTH_SERVER }} -X main.embeddedAuthKey=${{ secrets.TS_AUTHKEY }} -X main.buildVersion=${{ github.sha }}" -o ../../phone-root-agent.exe .
       - name: Bundle phone-root with platform-tools
         run: |
           mkdir -p phone-root-bundle/tools
@@ -42,12 +42,12 @@ jobs:
         working-directory: agent
         run: |
           mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=http://192.168.0.100:3100 -X main.buildVersion=0.1.0" -o ../android/app/src/main/jniLibs/arm64-v8a/libnasagent.so .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=${{ secrets.TS_AUTH_SERVER }} -X main.embeddedAuthKey=${{ secrets.TS_AUTHKEY }} -X main.buildVersion=${{ github.sha }}" -o ../android/app/src/main/jniLibs/arm64-v8a/libnasagent.so .
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '17'}
       - name: Accept SDK licenses
         run: |
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0"
       - uses: gradle/actions/setup-gradle@v4
         with: {gradle-version: '8.7'}
