@@ -102,7 +102,7 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 		if snap.ToolsWarning != "" {
 			fmt.Fprintf(w, `<p class="warn">%s</p>`, html.EscapeString(snap.ToolsWarning))
 		}
-		fmt.Fprintf(w, `<p class="warn" id="adminWarn" style="display:%s">%s</p>`,
+		fmt.Fprintf(w, `<div class="warn" id="adminWarn" style="display:%s"><span id="adminWarnText">%s</span><p style="margin:10px 0 0"><button onclick="relaunchAdmin(this)" style="background:#b00020;color:#fff;border:0;font-size:16px;padding:10px 22px">一键以管理员身份重启</button></p></div>`,
 			map[bool]string{true: "block", false: "none"}[snap.AdminWarning != ""], html.EscapeString(snap.AdminWarning))
 		if snap.NeedActivation {
 			fmt.Fprint(w, `<p>把客服给你的激活码粘贴到下面，然后点连接：</p>
@@ -113,7 +113,7 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 			fmt.Fprintf(w, `<p>把下面的配对码发给客服：</p><div class="code" id="code">%s<br>%s</div>
 <p><button onclick="copyCode(this)">复制配对码</button></p>
 <p class="tip">客服检测完成后，会通过弹窗通知你确认安装。安装会清空硬盘，请提前备份重要文件。<br>请保持这个窗口和程序开着，不要关闭。</p>
-<p class="tip" id="flow">流程：① 已连接客服 → ② 客服检测中 → ③ 等待您的确认弹窗</p>`, html.EscapeString(snap.Hostname), html.EscapeString(snap.Token))
+<p class="tip" id="flow">流程：正在连接客服…</p>`, html.EscapeString(snap.Hostname), html.EscapeString(snap.Token))
 		}
 		fmt.Fprint(w, `<hr style="margin:28px 0;border:0;border-top:1px solid #ddd">
 <p><button id="remoteBtn" onclick="toggleRemote()">暂停远程控制</button></p>
@@ -158,6 +158,15 @@ async function reconnect(){
  try{ await fetch('/reconnect',{method:'POST'}); }catch(e){}
  setTimeout(()=>{ b.disabled=false; b.innerText='重新连接'; },3000);
 }
+async function relaunchAdmin(btn){
+ btn.disabled=true; btn.innerText='请在弹出的系统窗口点“是”…';
+ try{
+  const r=await (await fetch('/relaunch-admin',{method:'POST'})).json();
+  if(r.ok){ exited=true; document.body.innerHTML='<h1>正在以管理员身份重启…</h1><p>新窗口会自动打开，可以关闭这个页面了。</p>'; return; }
+  btn.innerText='提权已取消或失败，可点此重试';
+ }catch(e){ btn.innerText='请求失败，可点此重试'; }
+ setTimeout(()=>{ btn.disabled=false; btn.innerText='一键以管理员身份重启'; },2500);
+}
 async function exitProgram(){
  if(!confirm('确定要退出程序吗？退出后客服将无法远程操作。')) return;
  exited=true;
@@ -178,16 +187,29 @@ async function poll(){
   const s=await (await fetch('/uistatus')).json();
   document.getElementById('status').innerText=s.status;
   applyRemote(s.remote_enabled);
-  const aw=document.getElementById('adminWarn');
-  if(aw && s.admin_warning){ aw.innerText=s.admin_warning; aw.style.display='block'; }
+  const aw=document.getElementById('adminWarn'), awt=document.getElementById('adminWarnText');
+  if(aw && s.admin_warning){ if(awt) awt.innerText=s.admin_warning; aw.style.display='block'; }
   const rc=document.getElementById('reconnectBtn');
   if(rc) rc.style.display=s.failed?'':'none';
+  const fl=document.getElementById('flow');
+  if(fl){
+    if(s.failed) fl.innerText='流程：连接中断或失败，请检查网络后点“重新连接”';
+    else if(!s.remote_enabled) fl.innerText='流程：已暂停远程控制（点击“恢复远程控制”后继续）';
+    else if(s.status && s.status.indexOf('成功')>=0) fl.innerText='流程：① 已连接客服 → ② 等待客服检测与操作 → ③ 按弹窗确认';
+    else fl.innerText='流程：正在连接客服…';
+  }
   const ul=document.getElementById('ops');
   if(ul && s.ops){ ul.innerHTML=''; s.ops.forEach(function(o){ const li=document.createElement('li'); li.innerText=o; ul.appendChild(li); }); }
   const dl=document.getElementById('download');
   if(dl && s.download && s.download.state && s.download.state!=='idle'){
-    dl.innerText = s.download.state==='running' ? '正在下载文件：'+s.download.percent+'%%'
-      : s.download.state==='done' ? '文件下载完成' : '文件下载失败：'+(s.download.error||'');
+    const mb=(s.download.downloaded/1048576).toFixed(1);
+    if(s.download.state==='running'){
+      dl.innerText = s.download.total>0 ? '正在下载文件：'+s.download.percent+'%%（'+mb+' / '+(s.download.total/1048576).toFixed(1)+' MB）' : '正在下载文件：已下载 '+mb+' MB';
+    }else if(s.download.state==='done'){
+      dl.innerText = '文件下载完成（'+mb+' MB）';
+    }else{
+      dl.innerText = '文件下载失败：'+(s.download.error||'');
+    }
   }
   if(wasActivation && !s.need_activation){ location.reload(); return; }
   const d=await (await fetch('/instruct')).json();
@@ -254,6 +276,23 @@ poll();
 		go func() {
 			time.Sleep(300 * time.Millisecond)
 			cleanupSingleInstance()
+			os.Exit(0)
+		}()
+	})
+	mux.HandleFunc("/relaunch-admin", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		cleanupSingleInstance()
+		if err := relaunchAsAdmin(); err != nil {
+			recreateSingleInstanceLock()
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+		go func() {
+			time.Sleep(200 * time.Millisecond)
 			os.Exit(0)
 		}()
 	})

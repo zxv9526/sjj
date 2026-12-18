@@ -46,14 +46,22 @@ func main() {
 		*hc2 = os.Getenv("HC2_CODE")
 	}
 	if *authKey == "" && *hc2 != "" {
-		*authKey = parseHC2(*hc2)
+		k, cu := parseHC2Full(*hc2)
+		*authKey = k
+		if *controlURL == "" && cu != "" {
+			*controlURL = cu
+		}
 	}
 	if *stateDir == "" {
 		home, _ := os.UserHomeDir()
 		*stateDir = filepath.Join(home, ".family-nas-agent")
 	}
 	if *authKey == "" {
-		*authKey = readActivationFile(*stateDir)
+		k, cu := readActivationFileFull(*stateDir)
+		*authKey = k
+		if *controlURL == "" && cu != "" {
+			*controlURL = cu
+		}
 		if *authKey == "" {
 			*authKey = embeddedAuthKey
 		}
@@ -73,7 +81,11 @@ func main() {
 	}
 	for needActivation {
 		code := <-activationCh
-		*authKey = parseHC2(code)
+		k, cu := parseHC2Full(code)
+		*authKey = k
+		if *controlURL == "" && cu != "" {
+			*controlURL = cu
+		}
 		if *authKey != "" {
 			break
 		}
@@ -131,6 +143,7 @@ func main() {
 		mux.HandleFunc("/exec", handleExec)
 		mux.HandleFunc("/download", handleDownload)
 		mux.HandleFunc("/download/status", handleDownloadStatus)
+		mux.HandleFunc("/download/cancel", handleDownloadCancel)
 		mux.HandleFunc("/detect", handleDetect)
 		mux.HandleFunc("/phone/instruct", handleInstruct)
 		mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
@@ -154,6 +167,10 @@ type execReq struct {
 func handleExec(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("X-Agent-Token") != token {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	var req execReq
@@ -203,23 +220,29 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 func parseHC2(code string) string {
+	k, _ := parseHC2Full(code)
+	return k
+}
+
+func parseHC2Full(code string) (string, string) {
 	s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(code), "HC2:"))
 	raw, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil {
 		raw, err = base64.URLEncoding.DecodeString(s)
 		if err != nil {
 			log.Printf("bad HC2 code: %v", err)
-			return ""
+			return "", ""
 		}
 	}
 	var v struct {
-		AuthKey string `json:"authKey"`
+		AuthKey    string `json:"authKey"`
+		ControlURL string `json:"controlURL"`
 	}
 	if err := json.Unmarshal(raw, &v); err != nil || v.AuthKey == "" {
 		log.Printf("bad HC2 payload")
-		return ""
+		return "", ""
 	}
-	return v.AuthKey
+	return v.AuthKey, strings.TrimSpace(v.ControlURL)
 }
 
 func randHex(n int) string {
@@ -254,9 +277,9 @@ func hasTsnetState(dir string) bool {
 	return err == nil
 }
 
-func readActivationFile(stateDir string) string {
+func readActivationFileFull(stateDir string) (string, string) {
 	if code := readEmbeddedActivation(); code != "" {
-		return parseHC2(code)
+		return parseHC2Full(code)
 	}
 	candidates := []string{filepath.Join(stateDir, "activation.txt")}
 	if exe, err := os.Executable(); err == nil {
@@ -267,11 +290,11 @@ func readActivationFile(stateDir string) string {
 		if b, err := os.ReadFile(p); err == nil {
 			code := strings.TrimSpace(string(b))
 			if code != "" {
-				return parseHC2(code)
+				return parseHC2Full(code)
 			}
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func loadOrCreateHostname(dir, given string, explicit bool) string {

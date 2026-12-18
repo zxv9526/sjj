@@ -93,6 +93,16 @@ func cleanupSingleInstance() {
 	}
 }
 
+func recreateSingleInstanceLock() {
+	if instanceLockPath == "" {
+		return
+	}
+	if f, err := os.OpenFile(instanceLockPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
+		fmt.Fprintf(f, "%d\n", os.Getpid())
+		f.Close()
+	}
+}
+
 func acquireSingleInstance(stateDir string) {
 	os.MkdirAll(stateDir, 0o700)
 	lockPath := filepath.Join(stateDir, "agent.lock")

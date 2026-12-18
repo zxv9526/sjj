@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os/exec"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -16,11 +17,22 @@ J Cores (Get-CimInstance Win32_Processor).NumberOfLogicalProcessors
 J RAM_GB ([math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB,1))
 Get-CimInstance Win32_DiskDrive | ForEach-Object { J Disk "$($_.Model) $([math]::Round($_.Size/1GB))GB $($_.InterfaceType)" }
 Get-NetAdapter -Physical | ForEach-Object { J NIC "$($_.Name) $($_.InterfaceDescription) $($_.Status)" }
+$uefi = 'unknown'
 try {
   $pe = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name PEFirmwareType).PEFirmwareType
-  J UEFI $(if($pe -eq 2){'UEFI'}elseif($pe -eq 1){'LegacyBIOS'}elseif($env:firmware_type){$env:firmware_type}else{'unknown'})
-} catch { J UEFI $(if($env:firmware_type){$env:firmware_type}else{'unknown'}) }
-try { J SecureBoot (Confirm-SecureBootUEFI) } catch { J SecureBoot 'unknown' }
+  if($pe -eq 2){$uefi='UEFI'}elseif($pe -eq 1){$uefi='LegacyBIOS'}
+} catch {}
+if($uefi -eq 'unknown' -and $env:firmware_type){ $uefi = $env:firmware_type }
+$sbVal = 'unknown'
+try {
+  $sb = Confirm-SecureBootUEFI
+  if($sb -is [bool]){
+    $sbVal = $sb
+    if($uefi -eq 'unknown'){ $uefi = 'UEFI' }
+  }
+} catch {}
+J UEFI $uefi
+J SecureBoot $sbVal
 $bl = $null
 try { $bl = Get-BitLockerVolume } catch {}
 if ($bl) { $bl | ForEach-Object { J BitLocker "$($_.MountPoint) $($_.ProtectionStatus) $($_.VolumeStatus)" } }
@@ -32,7 +44,7 @@ else {
   } catch { J BitLocker 'unknown' }
 }
 J Model "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
-try { Get-Disk | ForEach-Object { J DiskStyle "$($_.Number) $($_.PartitionStyle) Boot=$($_.IsBoot) $([math]::Round($_.Size/1GB))GB" } } catch { J DiskStyle 'unknown' }
+try { Get-Disk | ForEach-Object { J DiskStyle "$($_.Number) $($_.PartitionStyle) Bus=$($_.BusType) Boot=$($_.IsBoot) $([math]::Round($_.Size/1GB))GB" } } catch { J DiskStyle 'unknown' }
 J OS (Get-CimInstance Win32_OperatingSystem).Caption
 try { J IsAdmin ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { J IsAdmin 'unknown' }
 try {
@@ -58,7 +70,7 @@ const linuxDetect = `
 echo CPU=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)
 echo Cores=$(nproc)
 echo RAM_GB=$(awk '/MemTotal/{printf "%.1f",$2/1048576}' /proc/meminfo)
-lsblk -d -o NAME,SIZE,MODEL 2>/dev/null | tail -n +2 | while read l; do echo Disk=$l; done
+lsblk -d -o NAME,SIZE,TRAN,MODEL 2>/dev/null | tail -n +2 | while read l; do echo Disk=$l; done
 ip -br link 2>/dev/null | while read l; do echo NIC=$l; done
 echo UEFI=$([ -d /sys/firmware/efi ] && echo true || echo false)
 echo OS=$(. /etc/os-release 2>/dev/null; echo $PRETTY_NAME)
@@ -66,6 +78,30 @@ echo IsAdmin=$([ "$(id -u)" = 0 ] && echo true || echo false)
 echo SystemDriveFreeGB=$(df -BG / 2>/dev/null | awk 'NR==2{gsub("G","",$4); print $4}')
 echo FastStartup=n/a
 `
+
+func parseDetectReport(out string) map[string]any {
+	multiKeys := map[string]bool{"Disk": true, "NIC": true, "BitLocker": true, "DiskStyle": true}
+	parsed := map[string]any{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		idx := strings.IndexByte(line, '=')
+		if idx <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(line[:idx])
+		v := strings.TrimSpace(line[idx+1:])
+		if multiKeys[k] {
+			arr, _ := parsed[k].([]string)
+			parsed[k] = append(arr, v)
+		} else {
+			parsed[k] = v
+		}
+	}
+	return parsed
+}
 
 func handleDetect(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("X-Agent-Token") != token {
@@ -87,7 +123,12 @@ func handleDetect(w http.ResponseWriter, r *http.Request) {
 		cmd = exec.CommandContext(ctx, "bash", "-lc", linuxDetect)
 	}
 	out, err := cmd.CombinedOutput()
-	resp := map[string]any{"os": runtime.GOOS, "report": string(out)}
+	report := string(out)
+	resp := map[string]any{
+		"os":     runtime.GOOS,
+		"report": report,
+		"parsed": parseDetectReport(report),
+	}
 	if err != nil {
 		resp["error"] = err.Error()
 	}

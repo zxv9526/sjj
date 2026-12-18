@@ -152,6 +152,7 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 	}
 	serial := ready[0]
 	state = "device"
+	allProps := parseBulkGetprop(runTool(adb, "-s", serial, "shell", "getprop"))
 	props := map[string]string{}
 	for _, k := range []string{
 		"ro.product.model", "ro.product.device", "ro.product.brand",
@@ -163,9 +164,31 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		"sys.oem_unlock_allowed", "ro.boot.vbmeta.device_state",
 		"ro.boot.dynamic_partitions", "ro.product.vendor.device", "ro.crypto.state",
 	} {
-		props[k] = runTool(adb, "-s", serial, "shell", "getprop", k)
+		if v, ok := allProps[k]; ok {
+			props[k] = v
+		} else {
+			props[k] = runTool(adb, "-s", serial, "shell", "getprop", k)
+		}
 	}
 	writeJSON(w, map[string]any{"adb_state": state, "serial": serial, "props": props, "adb_devices": devices, "adb_device_list": list})
+}
+
+func parseBulkGetprop(out string) map[string]string {
+	m := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "[") {
+			continue
+		}
+		sep := strings.Index(line, "]: [")
+		if sep <= 1 || !strings.HasSuffix(line, "]") {
+			continue
+		}
+		k := line[1:sep]
+		v := line[sep+4 : len(line)-1]
+		m[k] = v
+	}
+	return m
 }
 
 // 弹窗指令：Muse 远程推送，客户电脑界面弹出，客户点确认后 Muse 能查到
@@ -246,12 +269,18 @@ func computePhoneHint() string {
 		return "缺少刷机工具，请把配对码发给客服"
 	}
 	if fb != "" {
-		if list := parseDeviceList(runToolTimeout(3*time.Second, fb, "devices")); len(list) > 0 {
+		if list := parseDeviceList(runToolTimeout(3*time.Second, fb, "devices")); len(list) > 1 {
+			return "检测到多台 fastboot 设备，请只保留需要刷机的手机"
+		} else if len(list) == 1 {
 			return "手机已处于 fastboot 模式，等待客服操作"
 		}
 	}
 	if adb != "" {
-		for _, dev := range parseDeviceList(runToolTimeout(3*time.Second, adb, "devices")) {
+		list := parseDeviceList(runToolTimeout(3*time.Second, adb, "devices"))
+		if len(list) > 1 {
+			return "检测到多台手机或模拟器，请拔掉多余设备只保留一台"
+		}
+		for _, dev := range list {
 			switch dev["state"] {
 			case "device":
 				return "已检测到手机，等待客服检测"
@@ -374,8 +403,10 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 			match = name
 		}
 		// 根目录本身就是该机备份目录时也接受
+		baseLower := strings.ToLower(filepath.Base(base))
 		if match == "" && dirHasImage(base) &&
-			(serial == "" || strings.Contains(strings.ToLower(filepath.Base(base)), strings.ToLower(serial))) {
+			(serial == "" || strings.Contains(baseLower, strings.ToLower(serial))) &&
+			(device == "" || strings.Contains(baseLower, strings.ToLower(device))) {
 			match = "."
 		}
 		if match == "" {
@@ -487,6 +518,15 @@ func verifyPartitionImage(part, path string) map[string]any {
 	case "boot", "init_boot":
 		if string(head) != "ANDROID!" {
 			entry["error"] = "bad magic, not an Android boot image"
+			return entry
+		}
+		if st.Size() <= 1<<20 {
+			entry["error"] = "image too small"
+			return entry
+		}
+	case "vendor_boot":
+		if string(head) != "VNDRBOOT" {
+			entry["error"] = "bad magic, not a vendor_boot image"
 			return entry
 		}
 		if st.Size() <= 1<<20 {
