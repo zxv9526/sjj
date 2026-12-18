@@ -1,19 +1,23 @@
 # 家庭 NAS / 私聊小主机项目完善清单
 
-## 已验证
-- tsnet agent 组网 + 远程执行（Termux 实测，2026-12-17）
-- HC2 一次性授权码接入、ACL、后台踢设备（用户已有）
-- Muse 内置 Tailscale 客户端加入用户网络远程操作
+## 已完成（2026-12-18）
+- tsnet 组网 + 远程执行、弹窗指令、暂停远程、操作记录
+- 两个独立 exe（NAS / 手机刷机），Secrets 注入密钥双击自动组网
+- 硬件检测、刷机检测、备份校验、下载校验、版本号注入
+- Debian 安装骨架：前置硬校验、danger 确认、preseed（预置用户/固件/目标盘）、
+  kernel/initrd 下载校验；设计文档 docs/DEBIAN_INSTALL_DESIGN.md
+- platform-tools 打包进刷机版 zip，客户不用自装 adb/fastboot
+- 客户使用说明 README、部署清单 deploy/（Samba/Immich 占位）
 
-## 待完善（按优先级）
-1. **exe 纯双击**：HC2 码由后台按订单签发后嵌进下载包，或界面里粘贴激活码；客户不碰参数。
-2. **硬件检测脚本**：Windows PowerShell 一键检测 CPU/内存/硬盘/网卡/UEFI/Secure Boot/BitLocker/分区，输出结构化报告，Muse 据此定刷机方案。
-3. **刷机模块**：下载 Debian（国内镜像）+ 校验 + 改 BCD 启动项 + preseed 无人值守安装；刷机前二次确认清盘；失败恢复（U 盘救援）教程。
-4. **Debian 侧 agent**：开机自启（systemd）、断线重连、自动更新；刷完自动组网回连。
-5. **服务部署清单**：Docker Compose 一键部署 NAS（Samba/Immich）+ 家庭聊天（用户已有私聊软件则部署其服务端）；国内镜像源/离线镜像包。
-6. **安全与信任**：命令日志、客户可随时关闭远程、配对码一次性、agent 只监听 tailnet、令牌验证；exe 数字签名防杀毒误报。
-7. **教程与售后**：图文教程（买机建议、插线、双击、发配对码、确认）、常见问题、远程维护流程与收费方式。
-8. **测试**：需一台 Windows 小主机实测刷机全流程；无测试机前不对外卖刷机功能。
+## 待完善
+1. **ESP/BCD 引导写入**：真机或虚拟机验证后启用，含失败恢复。
+2. **Debian 侧 agent 回连**：刷完自动组网、systemd 自启、自动更新。
+3. **服务一键部署**：Samba/Immich/私聊服务端正式编排与国内镜像。
+4. **APK 集成**：当前安卓端以 Termux 二进制为主，APK 壳未集成。
+5. **exe 签名**：防 SmartScreen/杀毒误报。
+6. **真机验收**：Windows 小主机刷机全流程、真手机刷 root 全流程。
+   无测试机前不对外卖刷机功能。
 
 ## 客户流程
-双击 exe → 界面显示配对码发客服 → Muse 远程检测 → 客户点确认安装 → 自动刷 Debian → agent 回连 → Muse 部署 NAS+聊天 → 客户手机 App 登录使用。
+双击 exe → 配对码发客服 → 远程检测 → 红色弹窗确认清盘 →
+自动刷 Debian → agent 回连 → 部署 NAS+聊天 → 手机 App 登录。
