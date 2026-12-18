@@ -45,12 +45,12 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 	if !guardRemote(w, "推送弹窗："+req.Title) {
 		return
 	}
-	instructMu.Lock()
-	instructID++
 	if req.Danger && req.Binding == "" {
 		http.Error(w, "bad request: danger requires binding", http.StatusBadRequest)
 		return
 	}
+	instructMu.Lock()
+	instructID++
 	instructTitle, instructBody, instructConfirm, instructDanger, instructBinding = req.Title, req.Body, req.Confirm, req.Danger, req.Binding
 	instructAcked = false
 	instructConsumed = false
@@ -98,10 +98,10 @@ func instructAckedLocked(now time.Time) bool {
 }
 
 // ackInstruct 本地 UI 点击确认时调用；danger 过期/已消费则拒绝。
-func ackInstruct() (string, bool) {
+func ackInstruct(id int) (string, bool) {
 	instructMu.Lock()
 	defer instructMu.Unlock()
-	if instructID == 0 || instructExpiredLocked(time.Now()) {
+	if id <= 0 || id != instructID || instructExpiredLocked(time.Now()) {
 		return instructTitle, false
 	}
 	if !instructAcked {

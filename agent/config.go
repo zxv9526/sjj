@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/url"
@@ -27,22 +29,23 @@ var (
 	cfgDir              string
 	cfgCurrent          tailscaleConfig
 	cfgModTime          time.Time
+	cfgHash             string
 	configReloadPending int32
 )
 
 func consumeConfigReload() bool { return atomic.SwapInt32(&configReloadPending, 0) == 1 }
 func triggerConfigReload() {
 	atomic.StoreInt32(&configReloadPending, 1)
-	closeActiveTsnet()
+	closeActiveTsnetForReload()
 }
 
 // watchConfigFile 外部改 tailscale.json 后自动重读并重连，不必重启进程。
 func watchConfigFile() {
 	for {
 		time.Sleep(5 * time.Second)
-		old := currentConfig()
+		old := peekConfig() // 不能用 currentConfig：它会先重读，old 就变成新值，变更永远检测不到
 		if reloadTailscaleConfig() {
-			now := currentConfig()
+			now := peekConfig()
 			if now.AuthKey != old.AuthKey || now.ControlURL != old.ControlURL {
 				triggerConfigReload()
 			}
@@ -55,12 +58,13 @@ func reloadTailscaleConfig() bool {
 	if cfgDir == "" {
 		return false
 	}
-	st, err := os.Stat(configPath())
-	if err != nil || !st.ModTime().After(cfgModTime) {
-		return false
-	}
 	b, err := os.ReadFile(configPath())
 	if err != nil {
+		return false
+	}
+	sum := sha256.Sum256(b)
+	h := hex.EncodeToString(sum[:])
+	if h == cfgHash {
 		return false
 	}
 	var c tailscaleConfig
@@ -68,7 +72,10 @@ func reloadTailscaleConfig() bool {
 		return false
 	}
 	cfgCurrent = c
-	cfgModTime = st.ModTime()
+	cfgHash = h
+	if st, err := os.Stat(configPath()); err == nil {
+		cfgModTime = st.ModTime()
+	}
 	return true
 }
 
@@ -79,7 +86,10 @@ func loadTailscaleConfig(stateDir string) tailscaleConfig {
 	defer cfgMu.Unlock()
 	cfgDir = stateDir
 	cfgCurrent = tailscaleConfig{}
+	cfgHash = ""
 	if b, err := os.ReadFile(configPath()); err == nil {
+		sum := sha256.Sum256(b)
+		cfgHash = hex.EncodeToString(sum[:])
 		json.Unmarshal(b, &cfgCurrent)
 		if st, err := os.Stat(configPath()); err == nil {
 			cfgModTime = st.ModTime()
@@ -110,10 +120,19 @@ func saveTailscaleConfig(c tailscaleConfig) error {
 		return err
 	}
 	cfgCurrent = c
+	sum := sha256.Sum256(b)
+	cfgHash = hex.EncodeToString(sum[:])
 	if st, err := os.Stat(configPath()); err == nil {
 		cfgModTime = st.ModTime()
 	}
 	return nil
+}
+
+// peekConfig 只读内存中的配置，不触发文件重读（watch 比较新旧时用）。
+func peekConfig() tailscaleConfig {
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	return cfgCurrent
 }
 
 func currentConfig() tailscaleConfig {

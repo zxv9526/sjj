@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"html"
 	"log"
@@ -331,7 +332,7 @@ async function poll(){
 document.getElementById('mok').onclick=async()=>{
  if(dangerTimer){ clearInterval(dangerTimer); dangerTimer=null; }
  dangerLeft=0;
- await fetch('/instruct/ack',{method:'POST'});
+ await fetch('/instruct/ack',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:shownId})});
  document.getElementById('mask').style.display='none';
 };
 poll();
@@ -421,7 +422,11 @@ poll();
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		title, ok := ackInstruct()
+		var ackReq struct {
+			ID int `json:"id"`
+		}
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&ackReq)
+		title, ok := ackInstruct(ackReq.ID)
 		if !ok {
 			writeJSON(w, map[string]any{"ok": false, "error": "确认已过期或已使用，请联系客服重新发送"})
 			return

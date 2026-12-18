@@ -281,10 +281,10 @@ func instructAckedLocked(now time.Time) bool {
 }
 
 // ackInstruct 本地 UI 点击确认时调用；danger 过期/已消费则拒绝。
-func ackInstruct() (string, bool) {
+func ackInstruct(id int) (string, bool) {
 	instructMu.Lock()
 	defer instructMu.Unlock()
-	if instructID == 0 || instructExpiredLocked(time.Now()) {
+	if id <= 0 || id != instructID || instructExpiredLocked(time.Now()) {
 		return instructTitle, false
 	}
 	if !instructAcked {

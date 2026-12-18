@@ -75,8 +75,18 @@ func setActiveTsnet(s *tsnet.Server) {
 	tsSrvMu.Unlock()
 }
 
+// closeActiveTsnet 关闭当前 tsnet 并标记进程退出/提权重开，main 循环据此 return。
 func closeActiveTsnet() {
 	atomic.StoreInt32(&relaunching, 1)
+	closeActiveTsnetOnly()
+}
+
+// closeActiveTsnetForReload 仅为配置变更断开旧连接，不标记退出，main 循环应重连。
+func closeActiveTsnetForReload() {
+	closeActiveTsnetOnly()
+}
+
+func closeActiveTsnetOnly() {
 	tsSrvMu.Lock()
 	s := activeTsSrv
 	activeTsSrv = nil
