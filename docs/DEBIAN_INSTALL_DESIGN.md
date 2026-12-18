@@ -21,11 +21,12 @@
 所有接口均走 `X-Agent-Token` 鉴权，写操作均经过 `guardRemote()` 与 `beginRemoteOp()`：
 
 1. `GET /install/debian/check`
-   - 实时运行一次 `detect`，结合上述 7 项前置条件返回：
+   - 实时运行一次 `detect`，结合上述前置条件返回（含已连接有线网卡型号列表 `wired_nics` 与磁盘清单 `disks`）：
      ```json
      {
        "ready": false,
        "checks": {
+         "windows_host": true,
          "is_admin": true,
          "uefi": true,
          "secure_boot_off": false,
@@ -33,34 +34,33 @@
          "wired_ethernet": true,
          "free_space_ok": true
        },
-       "blocking_reasons": ["SecureBoot 已开启，请先引导客户在 BIOS 关闭"],
+       "wired_nics": ["Ethernet | Realtek PCIe GbE Family Controller | 1 Gbps"],
+       "disks": [{"number": "0", "partition_style": "GPT", "bus_type": "NVMe", "is_boot": true, "size": "512GB"}],
+       "blocking_reasons": ["SecureBoot 未关闭或状态未知，请先引导客户在 BIOS 中关闭 Secure Boot"],
        "detected": { ... }
      }
      ```
 2. `POST /install/debian`
-   - 请求体：
+   - 请求体（`mirror_host` 默认 `mirrors.tuna.tsinghua.edu.cn`；若省略 `kernel_url` / `initrd_url`，会自动拼接对应镜像站 Bookworm amd64 netboot 默认地址，但仍**必须**提供从镜像站 `.../images/SHA256SUMS` 核对后的 64 位 `kernel_sha256` / `initrd_sha256`）：
      ```json
      {
-       "kernel_url": "https://mirrors.tuna.tsinghua.edu.cn/debian/dists/bookworm/main/installer-amd64/current/images/netboot/debian-installer/amd64/linux",
-       "kernel_sha256": "...",
-       "initrd_url": "https://mirrors.tuna.tsinghua.edu.cn/debian/dists/bookworm/main/installer-amd64/current/images/netboot/debian-installer/amd64/initrd.gz",
-       "initrd_sha256": "...",
-       "grub_url": "...",
-       "grub_sha256": "...",
        "mirror_host": "mirrors.tuna.tsinghua.edu.cn",
-       "target_disk_hint": "nvme0n1",
+       "kernel_url": "https://mirrors.tuna.tsinghua.edu.cn/debian/dists/bookworm/main/installer-amd64/current/images/netboot/debian-installer/amd64/linux",
+       "kernel_sha256": "<来自同镜像站 images/SHA256SUMS 的 64 位哈希>",
+       "initrd_url": "https://mirrors.tuna.tsinghua.edu.cn/debian/dists/bookworm/main/installer-amd64/current/images/netboot/debian-installer/amd64/initrd.gz",
+       "initrd_sha256": "<来自同镜像站 images/SHA256SUMS 的 64 位哈希>",
+       "target_disk": "/dev/nvme0n1",
        "instruct_id": 3,
        "dry_run": false
      }
      ```
    - 执行步骤：
-     1. 再次运行前置安全校验；不满足直接拒绝。
+     1. 再次运行前置安全校验；不满足直接拒绝并更新状态。
      2. 校验 `instruct_id` 对应的 `danger: true` 弹窗已由客户确认（`acked == true`）。
-     3. 复用 `download.go` 或独立带进度校验器下载内核/initrd 到工作目录并严格校验 SHA256（缺哈希拒绝）。
-     4. 生成 `preseed.cfg`（配置国内镜像源 `mirrors.tuna.tsinghua.edu.cn` / `mirrors.ustc.edu.cn`、禁用交互、整盘分区、安装 `openssh-server` + `curl` + `ca-certificates`，并在 `preseed/late_command` 自动安装 `family-nas-agent-linux` 与 `deploy/family-nas-agent.service` 实现重启后自动回连客服）。
-     5. 把 `preseed.cfg` 打包为 cpio 追加到 `initrd.gz` 末尾（Debian 官方支持多段 gzip cpio initrd 自动拼接，无需重解包）。
-     6. 挂载临时 ESP 分区盘符（如 `mountvol Z: /S`），把 `linux`、`initrd.gz`、带 `grub.cfg` 的独立 UEFI 引导文件写入 `\EFI\familynas\`，并用 `bcdedit /copy {bootmgr}` + `/set` 配置一次性下次启动项（不覆盖 Windows 主引导，失败时重启仍可回 Windows）。
-     7. `dry_run: true` 时到第 6 步写盘前停止并返回预演结果；正式模式写入引导后延迟 5 秒执行 `shutdown /r /t 5`。
+     3. 按 `detect` 的 `DiskStyle` 总线类型（`NVMe` -> `/dev/nvme0n1`，`SATA/ATA` -> `/dev/sda`；多盘或 `USB` 盘必须由客服显式传入 `target_disk` 并校验证匹配，防装错盘）。
+     4. 生成 `preseed.cfg`（锁定语言/地区避免交互卡住、启用 `hw-detect/load_firmware` 与 `apt-setup/non-free-firmware`、创建随机强密码 `nas` 用户并禁用 root 密码登录、清理旧 LVM/MD 后按 `target_disk` 整盘分区、预装 `openssh-server sudo curl ca-certificates`）。
+     5. 下载内核/initrd 到工作目录并严格校验 SHA256（缺哈希拒绝），实时同步进度到 `/install/debian/status` 与客户界面，支持客户“暂停远程控制”立即中断。
+     6. `dry_run: true` 时仅生成预览并返回，不下载不写盘；正式模式当前停在 `staged` 暂存校验完成状态，待 Windows 测试机实测后再启用 cpio 追加、ESP 写入与一次性 BCD/重启。
 3. `GET /install/debian/status`
    - 返回当前刷机阶段（`idle` / `checking` / `downloading` / `preparing_esp` / `awaiting_confirm` / `rebooting` / `error`）及详细日志摘要，并同步到 `/uistatus` 让客户页面实时可见。
 

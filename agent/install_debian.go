@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,17 +18,33 @@ import (
 	"time"
 )
 
+type diskInfo struct {
+	Number         string `json:"number"`
+	PartitionStyle string `json:"partition_style"`
+	BusType        string `json:"bus_type"`
+	IsBoot         bool   `json:"is_boot"`
+	Size           string `json:"size"`
+	Raw            string `json:"raw"`
+}
+
 type debianPrecheckResult struct {
 	Ready           bool            `json:"ready"`
 	Checks          map[string]bool `json:"checks"`
 	BlockingReasons []string        `json:"blocking_reasons"`
+	WiredNICs       []string        `json:"wired_nics,omitempty"`
+	Disks           []diskInfo      `json:"disks,omitempty"`
+	FirmwareNote    string          `json:"firmware_note,omitempty"`
 	Detected        map[string]any  `json:"detected"`
 	RawReport       string          `json:"raw_report,omitempty"`
 }
 
 type debianInstallState struct {
-	State           string          `json:"state"` // idle / checking / dry_run_ok / downloading / staged / blocked / error
+	State           string          `json:"state"` // idle / checking / dry_run_ok / downloading / staged / cancelled / blocked / error
 	Message         string          `json:"message,omitempty"`
+	File            string          `json:"file,omitempty"`
+	Downloaded      int64           `json:"downloaded,omitempty"`
+	Total           int64           `json:"total,omitempty"`
+	Percent         int             `json:"percent,omitempty"`
 	MirrorHost      string          `json:"mirror_host,omitempty"`
 	WorkDir         string          `json:"work_dir,omitempty"`
 	KernelPath      string          `json:"kernel_path,omitempty"`
@@ -41,8 +58,10 @@ type debianInstallState struct {
 }
 
 var (
-	debianMu sync.Mutex
-	debianSt = debianInstallState{State: "idle"}
+	debianMu           sync.Mutex
+	debianSt           = debianInstallState{State: "idle"}
+	debianCancel       context.CancelFunc
+	debianCancelReason string
 )
 
 func setDebianState(st debianInstallState) {
@@ -56,6 +75,19 @@ func getDebianState() debianInstallState {
 	debianMu.Lock()
 	defer debianMu.Unlock()
 	return debianSt
+}
+
+func cancelDebianByPause() {
+	debianMu.Lock()
+	cancel := debianCancel
+	downloading := debianSt.State == "downloading"
+	if downloading && debianCancelReason == "" {
+		debianCancelReason = "paused"
+	}
+	debianMu.Unlock()
+	if downloading && cancel != nil {
+		cancel()
+	}
 }
 
 func isBitLockerSafe(vals []string) bool {
@@ -75,16 +107,46 @@ func isBitLockerSafe(vals []string) bool {
 			strings.Contains(low, "usedspaceonlyencrypted") {
 			return false
 		}
-		if strings.Contains(low, " On ") || strings.HasPrefix(low, "on ") || strings.Contains(low, " off") ||
-			strings.Contains(low, "fullydecrypted") || strings.Contains(low, "protection off") || strings.Contains(low, "保护已关闭") {
-			if strings.Contains(low, " on ") || strings.Contains(low, ": on") {
-				return false
-			}
+		if strings.Contains(low, " on ") || strings.HasPrefix(low, "on ") || strings.Contains(low, ": on") ||
+			strings.HasSuffix(low, " on") {
+			return false
+		}
+		if strings.Contains(low, " off") ||
+			strings.Contains(low, "fullydecrypted") ||
+			strings.Contains(low, "protection off") ||
+			strings.Contains(low, "保护已关闭") {
 			continue
 		}
 		return false
 	}
 	return true
+}
+
+// parseDiskInfos parses detect.go DiskStyle lines, e.g. "0 GPT Bus=NVMe Boot=True 512GB".
+func parseDiskInfos(parsed map[string]any) []diskInfo {
+	var out []diskInfo
+	vals, _ := parsed["DiskStyle"].([]string)
+	for _, raw := range vals {
+		f := strings.Fields(raw)
+		if len(f) == 0 || strings.EqualFold(f[0], "unknown") {
+			continue
+		}
+		d := diskInfo{Number: f[0], Raw: raw}
+		if len(f) > 1 {
+			d.PartitionStyle = f[1]
+		}
+		for _, tok := range f[2:] {
+			if strings.HasPrefix(tok, "Bus=") {
+				d.BusType = strings.TrimPrefix(tok, "Bus=")
+			} else if strings.HasPrefix(tok, "Boot=") {
+				d.IsBoot = strings.EqualFold(strings.TrimPrefix(tok, "Boot="), "true")
+			} else if strings.HasSuffix(strings.ToUpper(tok), "GB") || strings.HasSuffix(strings.ToUpper(tok), "TB") {
+				d.Size = tok
+			}
+		}
+		out = append(out, d)
+	}
+	return out
 }
 
 func evaluateDebianPrecheck(ctx context.Context) debianPrecheckResult {
@@ -134,6 +196,22 @@ func evaluateDebianPrecheck(ctx context.Context) debianPrecheckResult {
 		reasons = append(reasons, "系统盘 BitLocker/设备加密未关闭或状态未知，请先关闭设备加密")
 	}
 
+	wiredNICs, _ := parsed["WiredNIC"].([]string)
+	if len(wiredNICs) == 0 {
+		if nics, ok := parsed["NIC"].([]string); ok {
+			for _, nic := range nics {
+				low := strings.ToLower(nic)
+				if strings.Contains(low, " up") &&
+					!strings.Contains(low, "wi-fi") &&
+					!strings.Contains(low, "wifi") &&
+					!strings.Contains(low, "wlan") &&
+					!strings.Contains(low, "wireless") &&
+					!strings.Contains(low, "802.11") {
+					wiredNICs = append(wiredNICs, nic)
+				}
+			}
+		}
+	}
 	if wired, ok := parsed["HasWiredEthernet"].(bool); ok && wired {
 		checks["wired_ethernet"] = true
 	} else {
@@ -146,10 +224,14 @@ func evaluateDebianPrecheck(ctx context.Context) debianPrecheckResult {
 		reasons = append(reasons, "系统盘可用空间不足 4GB")
 	}
 
+	fwNote := "preseed 已启用 non-free-firmware 与 hw-detect/load_firmware；若为新型号 2.5G 网卡（如 RTL8125/I226），需确认对应内核驱动与 firmware-realtek/firmware-misc-nonfree 可用"
 	return debianPrecheckResult{
 		Ready:           len(reasons) == 0,
 		Checks:          checks,
 		BlockingReasons: reasons,
+		WiredNICs:       wiredNICs,
+		Disks:           parseDiskInfos(parsed),
+		FirmwareNote:    fwNote,
 		Detected:        parsed,
 		RawReport:       report,
 	}
@@ -210,33 +292,88 @@ func generatePassword() (string, error) {
 	return string(out), nil
 }
 
-// 从 detect 的 DiskStyle 解析磁盘编号列表，如 "0 GPT Bus=NVMe Boot=True 512GB"
-func detectDiskNumbers(parsed map[string]any) []string {
-	var nums []string
-	vals, _ := parsed["DiskStyle"].([]string)
-	for _, v := range vals {
-		f := strings.Fields(v)
-		if len(f) > 0 && f[0] != "unknown" {
-			nums = append(nums, f[0])
-		}
-	}
-	return nums
-}
-
-func isSafeTargetDisk(d string) bool {
-	if d == "" || len(d) > 40 {
+func allDigits(s string) bool {
+	if s == "" {
 		return false
 	}
-	for _, c := range d {
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_') {
+	for _, c := range s {
+		if c < '0' || c > '9' {
 			return false
 		}
 	}
-	return strings.HasPrefix(d, "/dev/")
+	return true
+}
+
+// isSafeTargetDisk only allows whole-disk Linux device paths (/dev/sda, /dev/nvme0n1, /dev/vda, /dev/mmcblk0).
+func isSafeTargetDisk(d string) bool {
+	if !strings.HasPrefix(d, "/dev/") || len(d) > 40 {
+		return false
+	}
+	name := strings.TrimPrefix(d, "/dev/")
+	if strings.HasPrefix(name, "sd") || strings.HasPrefix(name, "vd") {
+		return len(name) == 3 && name[2] >= 'a' && name[2] <= 'z'
+	}
+	if strings.HasPrefix(name, "nvme") {
+		rest := strings.TrimPrefix(name, "nvme")
+		parts := strings.Split(rest, "n")
+		return len(parts) == 2 && allDigits(parts[0]) && allDigits(parts[1])
+	}
+	if strings.HasPrefix(name, "mmcblk") {
+		return allDigits(strings.TrimPrefix(name, "mmcblk"))
+	}
+	return false
+}
+
+func resolveTargetDisk(requested string, disks []diskInfo) (string, string) {
+	targetDisk := strings.TrimSpace(requested)
+	if targetDisk == "" {
+		if len(disks) == 0 {
+			return "", "无法解析磁盘列表，请先检查 /detect 结果并在 target_disk 明确指定目标盘（如 /dev/nvme0n1 或 /dev/sda）"
+		}
+		if len(disks) > 1 {
+			return "", "检测到多块硬盘，请在 target_disk 明确指定目标盘（如 /dev/nvme0n1 或 /dev/sda）"
+		}
+		d := disks[0]
+		bus := strings.ToUpper(d.BusType)
+		switch bus {
+		case "NVME":
+			return "/dev/nvme0n1", ""
+		case "SATA", "ATA", "SCSI", "SAS", "RAID", "IDE":
+			return "/dev/sda", ""
+		case "USB":
+			return "", "唯一检测到的磁盘为 USB 设备（Bus=USB），拒绝自动选中；如确认安装请显式传入 target_disk"
+		default:
+			return "", fmt.Sprintf("未知磁盘总线类型 (%s)，请在 target_disk 明确指定目标盘", d.BusType)
+		}
+	}
+	if !isSafeTargetDisk(targetDisk) {
+		return "", "invalid_format"
+	}
+	if len(disks) > 0 {
+		isNVMeReq := strings.HasPrefix(targetDisk, "/dev/nvme")
+		isSDReq := strings.HasPrefix(targetDisk, "/dev/sd")
+		hasNVMe, hasNonNVMe := false, false
+		for _, d := range disks {
+			if strings.EqualFold(d.BusType, "NVMe") {
+				hasNVMe = true
+			} else {
+				hasNonNVMe = true
+			}
+		}
+		if isNVMeReq && !hasNVMe {
+			return "", "target_disk 指定为 NVMe 设备，但本机未检测到 Bus=NVMe 磁盘"
+		}
+		if isSDReq && !hasNonNVMe {
+			return "", "target_disk 指定为 SATA/sd* 设备，但本机仅检测到 NVMe 磁盘（应为 /dev/nvme0n1 等）"
+		}
+	}
+	return targetDisk, ""
 }
 
 func buildDebianPreseed(mirrorHost, username, password, targetDisk string) string {
 	return fmt.Sprintf(`#_preseed_V1
+d-i debian-installer/language string en
+d-i debian-installer/country string CN
 d-i debian-installer/locale string en_US.UTF-8
 d-i keyboard-configuration/xkb-keymap select us
 d-i hw-detect/load_firmware boolean true
@@ -247,6 +384,9 @@ d-i mirror/country string manual
 d-i mirror/http/hostname string %s
 d-i mirror/http/directory string /debian
 d-i mirror/http/proxy string
+d-i apt-setup/non-free-firmware boolean true
+d-i apt-setup/non-free boolean true
+d-i apt-setup/contrib boolean true
 d-i clock-setup/utc boolean true
 d-i time/zone string Asia/Shanghai
 d-i passwd/root-login boolean false
@@ -258,20 +398,71 @@ d-i passwd/user-password-again password %s
 d-i user-setup/allow-password-weak boolean true
 d-i partman-auto/disk string %s
 d-i partman-auto/method string regular
+d-i partman-lvm/device_remove_lvm boolean true
+d-i partman-md/device_remove_md boolean true
+d-i partman-lvm/confirm boolean true
+d-i partman-lvm/confirm_nooverwrite boolean true
 d-i partman-auto/choose_recipe select atomic
 d-i partman-partitioning/confirm_write_new_label boolean true
 d-i partman/choose_partition select finish
 d-i partman/confirm boolean true
 d-i partman/confirm_nooverwrite boolean true
 tasksel tasksel/first multiselect standard, ssh-server
-d-i pkgsel/include string openssh-server curl ca-certificates
+d-i pkgsel/include string openssh-server sudo curl ca-certificates
 d-i grub-installer/only_debian boolean true
 d-i grub-installer/bootdev string %s
 d-i finish-install/reboot_in_progress note
 `, mirrorHost, username, password, password, targetDisk, targetDisk)
 }
 
-func downloadVerifiedFile(ctx context.Context, rawURL, expectSHA, dest string) error {
+type debianProgressWriter struct {
+	w          io.Writer
+	total      int64
+	done       int64
+	last       time.Time
+	fileLabel  string
+	mirrorHost string
+	workDir    string
+	targetDisk string
+	username   string
+	checks     map[string]bool
+	kernelPath string
+	preseed    string
+}
+
+func (p *debianProgressWriter) Write(b []byte) (int, error) {
+	if !remoteIsEnabled() {
+		cancelDebianByPause()
+		return 0, errors.New("remote control paused by customer")
+	}
+	n, err := p.w.Write(b)
+	p.done += int64(n)
+	if time.Since(p.last) > 400*time.Millisecond {
+		p.last = time.Now()
+		pct := 0
+		if p.total > 0 {
+			pct = int(p.done * 100 / p.total)
+		}
+		setDebianState(debianInstallState{
+			State:       "downloading",
+			File:        p.fileLabel,
+			Downloaded:  p.done,
+			Total:       p.total,
+			Percent:     pct,
+			MirrorHost:  p.mirrorHost,
+			WorkDir:     p.workDir,
+			KernelPath:  p.kernelPath,
+			PreseedPath: p.preseed,
+			Checks:      p.checks,
+			TargetDisk:  p.targetDisk,
+			Username:    p.username,
+			Message:     fmt.Sprintf("正在下载并校验 Debian %s", p.fileLabel),
+		})
+	}
+	return n, err
+}
+
+func downloadVerifiedFile(ctx context.Context, rawURL, expectSHA, dest string, prog *debianProgressWriter) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
@@ -290,7 +481,13 @@ func downloadVerifiedFile(ctx context.Context, rawURL, expectSHA, dest string) e
 		return err
 	}
 	h := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(f, h), resp.Body)
+	var dst io.Writer = io.MultiWriter(f, h)
+	if prog != nil {
+		prog.total = resp.ContentLength
+		prog.w = dst
+		dst = prog
+	}
+	_, copyErr := io.Copy(dst, resp.Body)
 	closeErr := f.Close()
 	if copyErr != nil {
 		os.Remove(part)
@@ -341,6 +538,12 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: invalid mirror_host", http.StatusBadRequest)
 		return
 	}
+	if strings.TrimSpace(req.KernelURL) == "" {
+		req.KernelURL = fmt.Sprintf("https://%s/debian/dists/bookworm/main/installer-amd64/current/images/netboot/debian-installer/amd64/linux", req.MirrorHost)
+	}
+	if strings.TrimSpace(req.InitrdURL) == "" {
+		req.InitrdURL = fmt.Sprintf("https://%s/debian/dists/bookworm/main/installer-amd64/current/images/netboot/debian-installer/amd64/initrd.gz", req.MirrorHost)
+	}
 	if !strings.HasPrefix(req.KernelURL, "https://") && !strings.HasPrefix(req.KernelURL, "http://") {
 		http.Error(w, "bad request: valid kernel_url required", http.StatusBadRequest)
 		return
@@ -350,7 +553,7 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !isValidSHA256Hex(req.KernelSHA256) || !isValidSHA256Hex(req.InitrdSHA256) {
-		http.Error(w, "bad request: valid 64-hex kernel_sha256 and initrd_sha256 required", http.StatusBadRequest)
+		http.Error(w, fmt.Sprintf("bad request: valid 64-hex kernel_sha256 and initrd_sha256 required (see https://%s/debian/dists/bookworm/main/installer-amd64/current/images/SHA256SUMS)", req.MirrorHost), http.StatusBadRequest)
 		return
 	}
 	if !guardRemote(w, "准备安装 Debian 系统") {
@@ -383,27 +586,28 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetDisk := strings.TrimSpace(req.TargetDisk)
-	if targetDisk == "" {
-		nums := detectDiskNumbers(pre.Detected)
-		if len(nums) == 1 {
-			// 单盘自动：Linux 设备名需实机确认，默认 /dev/sda，NVMe 机器客服应传 target_disk
-			targetDisk = "/dev/sda"
-		} else if len(nums) > 1 {
-			writeJSON(w, map[string]any{"ok": false, "state": "blocked", "error": "检测到多块硬盘，请在 target_disk 指定目标盘（如 /dev/nvme0n1）", "disks": nums})
-			return
-		} else {
-			writeJSON(w, map[string]any{"ok": false, "state": "blocked", "error": "无法解析磁盘列表，请在 target_disk 指定目标盘"})
-			return
-		}
-	}
-	if !isSafeTargetDisk(targetDisk) {
-		http.Error(w, "bad request: invalid target_disk", http.StatusBadRequest)
+	targetDisk, diskErr := resolveTargetDisk(req.TargetDisk, pre.Disks)
+	if diskErr == "invalid_format" {
+		setDebianState(debianInstallState{State: "blocked", MirrorHost: req.MirrorHost, Checks: pre.Checks, Message: "目标磁盘格式无效"})
+		http.Error(w, "bad request: invalid target_disk (expect whole disk like /dev/nvme0n1 or /dev/sda)", http.StatusBadRequest)
 		return
 	}
+	if diskErr != "" {
+		setDebianState(debianInstallState{
+			State:           "blocked",
+			MirrorHost:      req.MirrorHost,
+			Checks:          pre.Checks,
+			BlockingReasons: []string{diskErr},
+			Message:         diskErr,
+		})
+		writeJSON(w, map[string]any{"ok": false, "state": "blocked", "error": diskErr, "disks": pre.Disks})
+		return
+	}
+
 	username := "nas"
 	password, err := generatePassword()
 	if err != nil {
+		setDebianState(debianInstallState{State: "error", MirrorHost: req.MirrorHost, Message: "生成随机密码失败"})
 		writeJSON(w, map[string]any{"ok": false, "error": "生成密码失败"})
 		return
 	}
@@ -414,13 +618,19 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 			MirrorHost: req.MirrorHost,
 			Message:    "Dry-run 校验通过，未修改磁盘或引导项",
 			Checks:     pre.Checks,
+			TargetDisk: targetDisk,
+			Username:   username,
 		})
 		writeJSON(w, map[string]any{
 			"ok":              true,
 			"state":           "dry_run_ok",
 			"precheck":        pre,
 			"preseed_preview": strings.ReplaceAll(preseed, password, "***"),
-			"username":        username, "password": password, "target_disk": targetDisk,
+			"kernel_url":      req.KernelURL,
+			"initrd_url":      req.InitrdURL,
+			"username":        username,
+			"password":        password,
+			"target_disk":     targetDisk,
 		})
 		return
 	}
@@ -430,32 +640,95 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		workDir = filepath.Join(filepath.Dir(exe), "debian-install")
 	}
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
-		setDebianState(debianInstallState{State: "error", Message: err.Error()})
+		setDebianState(debianInstallState{State: "error", TargetDisk: targetDisk, Username: username, Message: err.Error()})
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	preseedPath := filepath.Join(workDir, "preseed.cfg")
 	if err := os.WriteFile(preseedPath, []byte(preseed), 0o600); err != nil {
-		setDebianState(debianInstallState{State: "error", Message: err.Error()})
+		setDebianState(debianInstallState{State: "error", TargetDisk: targetDisk, Username: username, Message: err.Error()})
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 
 	kernelPath := filepath.Join(workDir, "linux")
 	initrdPath := filepath.Join(workDir, "initrd.gz")
-	setDebianState(debianInstallState{State: "downloading", MirrorHost: req.MirrorHost, WorkDir: workDir, PreseedPath: preseedPath, Checks: pre.Checks, Message: "正在下载并校验 Debian 安装内核"})
-
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
-	defer cancel()
-	if err := downloadVerifiedFile(ctx, req.KernelURL, req.KernelSHA256, kernelPath); err != nil {
-		setDebianState(debianInstallState{State: "error", WorkDir: workDir, Message: "kernel 下载校验失败: " + err.Error()})
-		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+	debianMu.Lock()
+	debianCancel = cancel
+	debianCancelReason = ""
+	debianMu.Unlock()
+	defer func() {
+		cancel()
+		debianMu.Lock()
+		debianCancel = nil
+		debianCancelReason = ""
+		debianMu.Unlock()
+	}()
+
+	handleDownloadErr := func(label string, dlErr error) {
+		debianMu.Lock()
+		reason := debianCancelReason
+		debianMu.Unlock()
+		if reason == "paused" || !remoteIsEnabled() {
+			setDebianState(debianInstallState{
+				State:      "cancelled",
+				MirrorHost: req.MirrorHost,
+				WorkDir:    workDir,
+				TargetDisk: targetDisk,
+				Username:   username,
+				Message:    "已由您暂停并取消安装文件下载",
+			})
+			addOp("已暂停取消 Debian " + label + " 下载")
+		} else {
+			setDebianState(debianInstallState{
+				State:      "error",
+				MirrorHost: req.MirrorHost,
+				WorkDir:    workDir,
+				TargetDisk: targetDisk,
+				Username:   username,
+				Message:    label + " 下载校验失败: " + dlErr.Error(),
+			})
+		}
+		writeJSON(w, map[string]any{"ok": false, "error": dlErr.Error()})
+	}
+
+	setDebianState(debianInstallState{
+		State:       "downloading",
+		File:        "linux",
+		MirrorHost:  req.MirrorHost,
+		WorkDir:     workDir,
+		PreseedPath: preseedPath,
+		Checks:      pre.Checks,
+		TargetDisk:  targetDisk,
+		Username:    username,
+		Message:     "正在下载并校验 Debian 安装内核",
+	})
+	if err := downloadVerifiedFile(ctx, req.KernelURL, req.KernelSHA256, kernelPath, &debianProgressWriter{
+		fileLabel: "linux", mirrorHost: req.MirrorHost, workDir: workDir,
+		targetDisk: targetDisk, username: username, checks: pre.Checks, preseed: preseedPath,
+	}); err != nil {
+		handleDownloadErr("kernel", err)
 		return
 	}
-	setDebianState(debianInstallState{State: "downloading", MirrorHost: req.MirrorHost, WorkDir: workDir, KernelPath: kernelPath, PreseedPath: preseedPath, Checks: pre.Checks, Message: "正在下载并校验 Debian initrd"})
-	if err := downloadVerifiedFile(ctx, req.InitrdURL, req.InitrdSHA256, initrdPath); err != nil {
-		setDebianState(debianInstallState{State: "error", WorkDir: workDir, Message: "initrd 下载校验失败: " + err.Error()})
-		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+
+	setDebianState(debianInstallState{
+		State:       "downloading",
+		File:        "initrd.gz",
+		MirrorHost:  req.MirrorHost,
+		WorkDir:     workDir,
+		KernelPath:  kernelPath,
+		PreseedPath: preseedPath,
+		Checks:      pre.Checks,
+		TargetDisk:  targetDisk,
+		Username:    username,
+		Message:     "正在下载并校验 Debian initrd",
+	})
+	if err := downloadVerifiedFile(ctx, req.InitrdURL, req.InitrdSHA256, initrdPath, &debianProgressWriter{
+		fileLabel: "initrd.gz", mirrorHost: req.MirrorHost, workDir: workDir,
+		targetDisk: targetDisk, username: username, checks: pre.Checks, kernelPath: kernelPath, preseed: preseedPath,
+	}); err != nil {
+		handleDownloadErr("initrd", err)
 		return
 	}
 
@@ -470,14 +743,20 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		Checks:      pre.Checks,
 		TargetDisk:  targetDisk,
 		Username:    username,
+		Percent:     100,
 		Message:     msg,
 	})
 	addOp("已完成 Debian 安装文件校验（待实机启用引导写入）")
 	writeJSON(w, map[string]any{
-		"ok":       true,
-		"state":    "staged",
-		"message":  msg,
-		"work_dir": workDir, "username": username, "password": password, "target_disk": targetDisk,
-		"precheck": pre,
+		"ok":          true,
+		"state":       "staged",
+		"message":     msg,
+		"work_dir":    workDir,
+		"kernel_url":  req.KernelURL,
+		"initrd_url":  req.InitrdURL,
+		"username":    username,
+		"password":    password,
+		"target_disk": targetDisk,
+		"precheck":    pre,
 	})
 }

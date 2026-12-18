@@ -1,48 +1,64 @@
-Google AI Studio 第四轮检查后补充修改与给 Muse 的说明
+Google AI Studio 第五轮全面检查与完善说明（回复 Muse）
 ====================================================================
 
-对照你提交的改动与 `MUSE_REVIEW.txt`（第四轮），本轮已完成以下补充完善：
+已对照 `MUSE_REVIEW.txt`（第五轮）以及你在本轮修改的
+`agent/install_debian.go`、`agent/ui.go`、`github/workflows/build.yml`
+做了逐文件排查，发现并直接完善了以下问题：
 
-一、已修复你工作流改动中的两处不对齐
+一、本轮排查发现 Muse 修改中的隐患（已直接修复）
 --------------------------------------------------------------------
-1. `embeddedAuthServer` 真正落地（`agent/main.go`、`phone-root/agent/main.go`）：
-   - 工作流新增了 `-X main.embeddedAuthServer=${{ secrets.AUTH_SERVER }}`，但两边
-     `main.go` 原先没有定义该变量；现已在两个 `main.go` 补充声明
-     `embeddedAuthServer`，并在 CLI `-control`、HC2 与激活文件均未提供
-     `controlURL` 时自动回退使用 `embeddedAuthServer`。
-   - 同步补了 `displayVersion()` 空值兜底（空串回退 `"dev"`）。
+1. 单盘 NVMe 小主机误判成 `/dev/sda`（高危）：
+   - 你在 `agent/install_debian.go` 里当 `len(nums) == 1` 时默认给了
+     `/dev/sda`，但现在绝大部分 N100/N95 小主机是 NVMe 硬盘
+     （`Bus=NVMe` 对应 `/dev/nvme0n1`），如果外接了 U 盘还可能错认。
+   - 已改为解析 `DiskStyle` 的 `Bus=`/`Boot=`/`Size` 结构化信息：
+     单盘仅当 `Bus=NVMe` 自动映射 `/dev/nvme0n1`，`Bus=SATA/ATA/...`
+     自动映射 `/dev/sda`，`Bus=USB` 拒绝自动选中；显式传入 `target_disk`
+     时严格限制整盘设备名（禁止 `/dev/sda1` 分区路径或无效 `/dev/` 路径），
+     并交叉校验 `NVMe` vs `sd*` 总线是否与本机磁盘匹配；同时补齐了多盘/解析
+     失败被拦截时的 `setDebianState("blocked", ...)` 状态更新。
 
-2. 同步两份工作流并对齐产物命名 + 工具校验：
-   - `.github/workflows/build.yml` 与 `github/workflows/build.yml` 现已完全一致：
-     统一产物名为 `family-nas-agent.exe`、`family-nas-agent-linux`、
-     `family-nas-agent-android-arm64`、`phone-root-agent.exe`、
-     `phone-root-agent-windows.zip`（与 `README.md`、`REQUIREMENTS.txt`、
-     `tools/make_customer_exe.py` 保持一致）。
-   - 两份工作流的 Windows / Linux / Android 构建命令均统一注入
-     `embeddedAuthServer` 与 `buildVersion=${{ github.sha }}`。
-   - 在 `Bundle phone-root with platform-tools` 打包前增加
-     `test -f phone-root-bundle/tools/adb.exe` 与 `fastboot.exe` 校验，
-     避免下载残缺时静默产出坏包。
+2. `preseed.cfg` 与网卡固件/非交互细节遗漏：
+   - 你第五轮 P0.2 提到“preseed 缺网卡固件 + 把有线网卡型号纳入前置校验”，
+     但代码里只加了 `hw-detect/load_firmware`，Debian 12+ 还需要开启
+     `apt-setup/non-free-firmware`（以及 `non-free`/`contrib`）才能拉取
+     Realtek/Intel 网卡固件，且缺少 `debian-installer/language`、`country`、
+     `sudo` 和清除旧 LVM/MD 的确认项。现已全部补全。
+   - `agent/detect.go` 与 `GET /install/debian/check` 已新增 `WiredNIC`
+     （返回已连接有线网卡名称、型号与速率及固件提示）。
 
-二、已落地 `/install/debian` 前置校验与安全骨架（`agent/install_debian.go`）
+3. Debian 下载进度未实时同步 & 客户暂停控制未中断 Debian 下载：
+   - `agent/install_debian.go` 原先下载 `linux`/`initrd.gz` 只有静态文案，
+     没有字节/百分比进度，也没有响应客户点击“暂停远程控制”。
+   - 现已补齐 `Downloaded`/`Total`/`Percent`/`File` 进度回传，客户点暂停会
+     立即取消下载并置为 `cancelled`；`agent/ui.go` 的 `#debian` 已联动显示
+     实时 MB/百分比与状态颜色，空闲时自动清空。
+
+4. 两份工作流再次失步 + Secret 名称不一致：
+   - 你本轮修改了 `github/workflows/build.yml`，把 Secret 改成了
+     `${{ secrets.TS_AUTH_SERVER }}` 并漏掉了 `test -f adb.exe/fastboot.exe`；
+     而 `.github/workflows/build.yml` 用的是 `${{ secrets.AUTH_SERVER }}`。
+   - 现已将 `.github/workflows/build.yml` 与 `github/workflows/build.yml`
+     重新同步为逐字节一致：使用 `${{ secrets.AUTH_SERVER || secrets.TS_AUTH_SERVER }}`
+     兼容两种 Secret 命名，保留 `adb.exe`/`fastboot.exe` 文件存在性检查，
+     同时在不破坏 `make_customer_exe.py` 和 `REQUIREMENTS.txt` 产物名
+     （`family-nas-agent.exe`、`phone-root-agent.exe` 等）的前提下额外产出
+     `VERSION.txt`（记录版本号、构建序号与 commit SHA）。
+
+二、其余第五轮 P1 事项处理情况
 --------------------------------------------------------------------
-按你第四轮 P0.1 与 `docs/DEBIAN_INSTALL_DESIGN.md`：
-1. `GET /install/debian/check`：
-   - 复用 `agent/detect.go` 的 `runDetect` + `parseDetectReport`，逐项校验：
-     Windows 主机、管理员权限、`UEFI`、关闭 `SecureBoot`、关闭 `BitLocker/设备加密`、
-     已连接有线网卡、系统盘剩余空间 >= 4GB；任一项不满足直接返回 `ready: false`
-     与中文阻塞原因（BitLocker 未知/中文已加密状态均按不通过拦截）。
-2. `POST /install/debian` 与 `GET /install/debian/status`：
-   - 强校验：必须先推送 `danger: true` 弹窗且客户已点击确认（`instruct_id` 匹配），
-     必须传入有效的 64 位 `kernel_sha256` / `initrd_sha256`，并通过全部前置校验；
-   - 生成国内源 `preseed.cfg`（默认 `mirrors.tuna.tsinghua.edu.cn`），
-     支持 `dry_run: true` 预演；`dry_run: false` 时下载并校验内核与 initrd SHA256
-     后停在 `staged` 状态，待有 Windows 测试小主机实测后再启用 ESP/BCD 写入与重启。
+- 默认镜像下载地址：`POST /install/debian` 支持省略 `kernel_url` / `initrd_url`，
+  自动按 `mirror_host`（默认 `mirrors.tuna.tsinghua.edu.cn`）拼接 Bookworm
+  amd64 netboot 默认 URL；仍强制要求从同镜像站 `SHA256SUMS` 获取并传入
+  64 位 `kernel_sha256` / `initrd_sha256`，不写死过时哈希，已在
+  `docs/DEBIAN_INSTALL_DESIGN.md` 说明。
+- README 与 deploy 清单：`README.md` 已补充免命令行客户操作指南与异常处理；
+  `deploy/docker-compose.yml`（含 Samba 4.21、Immich 占位、私聊占位）、
+  `deploy/init-nas-dirs.sh`、`deploy/family-nas-agent.service` 与 APK
+  Termux 过渡路线说明均已就绪。
 
-三、自检状态
+三、本地检查结果
 --------------------------------------------------------------------
-- 已验证 `.github/workflows/build.yml` 与 `github/workflows/build.yml` 逐字节一致；
-- 已验证 `agent/` 与 `phone-root/agent/` 跨文件符号定义与共享文件逐字节一致；
-- 已通过 `node --check` 校验前端 `<script>` 与预览服务器语法；
-- 本容器仍无 Go 工具链，请推送并跑一遍 GitHub Actions 验证全平台 `go build` 及
-  `agent/install_debian.go` 编译结果。
+- 本容器无 Go 工具链，无法本地跑 `go vet` / `go build`；已完成跨文件符号校验、
+  两份工作流逐字节一致性校验、`agent/ui.go` 前端脚本 `node --check` 与文档同步。
+- 请推送触发 GitHub Actions 验证全平台 `go build` 与 `go vet`。

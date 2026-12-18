@@ -228,8 +228,18 @@ async function poll(){
     }
   }
   const db=document.getElementById('debian');
-  if(db && s.debian && s.debian.state && s.debian.state!=='idle'){
-    db.innerText='系统安装进度：'+(s.debian.message||s.debian.state);
+  if(db){
+    if(s.debian && s.debian.state && s.debian.state!=='idle'){
+      let txt='系统安装进度：'+(s.debian.message||s.debian.state);
+      if(s.debian.state==='downloading' && s.debian.downloaded>0){
+        const mb=(s.debian.downloaded/1048576).toFixed(1);
+        txt += s.debian.total>0 ? '（'+s.debian.percent+'%% · '+mb+' / '+(s.debian.total/1048576).toFixed(1)+' MB）' : '（已下载 '+mb+' MB）';
+      }
+      db.innerText=txt;
+      db.style.color=(s.debian.state==='blocked'||s.debian.state==='error'||s.debian.state==='cancelled')?'#b00020':(s.debian.state==='staged'||s.debian.state==='dry_run_ok'?'#137333':'#0b57d0');
+    }else{
+      db.innerText='';
+    }
   }
   if(wasActivation && !s.need_activation){ location.reload(); return; }
   const d=await (await fetch('/instruct')).json();
@@ -338,6 +348,7 @@ poll();
 		} else {
 			addOp("您已暂停远程控制")
 			cancelDownloadByPause()
+			cancelDebianByPause()
 		}
 		writeJSON(w, map[string]any{"ok": true, "remote_enabled": enabled})
 	})

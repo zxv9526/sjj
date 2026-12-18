@@ -55,6 +55,7 @@ try {
   J HasWiredEthernet ([bool]$wired)
   J HasWiFi ([bool]$wifi)
   J NetworkType $(if($wired -and $wifi){'Wired+WiFi'}elseif($wired){'Wired'}elseif($wifi){'WiFi'}else{'none'})
+  if ($wired) { $wired | ForEach-Object { J WiredNIC "$($_.Name) | $($_.InterfaceDescription) | $($_.LinkSpeed)" } }
 } catch { J NetworkType 'unknown' }
 try {
   $drive = Get-PSDrive ($env:SystemDrive.TrimEnd(':'))
@@ -102,7 +103,7 @@ func parseDetectValue(k, v string) any {
 }
 
 func parseDetectReport(out string) map[string]any {
-	multiKeys := map[string]bool{"Disk": true, "NIC": true, "BitLocker": true, "DiskStyle": true}
+	multiKeys := map[string]bool{"Disk": true, "NIC": true, "WiredNIC": true, "BitLocker": true, "DiskStyle": true}
 	parsed := map[string]any{}
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
