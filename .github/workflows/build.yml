@@ -10,15 +10,14 @@ jobs:
       - name: Build agent binaries
         working-directory: agent
         run: |
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent.exe .
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent-linux .
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent-android-arm64 .
-          GOOS=android GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent-android-x86_64 .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-s -w -X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent.exe .
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-s -w -X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent-linux .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-s -w -X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../libagent.so .
         env:
           AUTH_SERVER_URL: ${{ vars.AUTH_SERVER_URL }}
       - name: Build phone-root exe
         working-directory: phone-root/agent
-        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../../phone-root-agent.exe .
+        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-s -w -X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../../phone-root-agent.exe .
         env:
           AUTH_SERVER_URL: ${{ vars.AUTH_SERVER_URL }}
       - name: Bundle phone-root with platform-tools
@@ -34,32 +33,32 @@ jobs:
         with:
           name: agent-binaries
           path: |
-            family-nas-agent*
+            family-nas-agent.exe
+            family-nas-agent-linux
+            libagent.so
             phone-root-agent.exe
             phone-root-agent-windows.zip
   apk:
+    needs: binaries
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: agent-binaries, path: artifacts}
+      - name: Place agent binary into jniLibs
+        run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp artifacts/libagent.so android/app/src/main/jniLibs/arm64-v8a/libagent.so
+          ls -la android/app/src/main/jniLibs/arm64-v8a/
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '17'}
       - uses: gradle/actions/setup-gradle@v4
-      - name: Download agent binary
-        uses: actions/download-artifact@v4
-        with: {name: agent-binaries, path: app/src/main/assets}
-      - name: Rename asset binary
-        run: |
-          mv app/src/main/assets/family-nas-agent-android-arm64 app/src/main/assets/family-nas-agent
-          mv app/src/main/assets/family-nas-agent-android-x86_64 app/src/main/assets/family-nas-agent-x86_64
-          rm -f app/src/main/assets/family-nas-agent.exe app/src/main/assets/family-nas-agent-linux
-          rm -f app/src/main/assets/phone-root-agent.exe app/src/main/assets/phone-root-agent-windows.zip
-          chmod +x app/src/main/assets/family-nas-agent app/src/main/assets/family-nas-agent-x86_64
-          ls -la app/src/main/assets/
       - name: Build debug APK
+        working-directory: android
         run: gradle assembleDebug --no-daemon
         env:
           AUTH_SERVER_URL: ${{ vars.AUTH_SERVER_URL }}
       - uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
