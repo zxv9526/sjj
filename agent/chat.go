@@ -603,7 +603,7 @@ func handleLANAdminConfig(w http.ResponseWriter, r *http.Request) {
 			(strings.HasPrefix(req.AuthKey, "tskey-") && len(req.AuthKey) >= 20) ||
 			(!strings.HasPrefix(req.AuthKey, "tskey-") && validateAuthKey(req.AuthKey))
 		if !validKey {
-			writeJSON(w, map[string]any{"ok": false, "error": "机密不正确，请粘贴你自己 Tailscale 后台生成的 auth key（tskey-auth- 开头）"})
+			writeJSON(w, map[string]any{"ok": false, "error": "机密不正确，请粘贴你自己 Tailscale 后台生成的 auth key（tskey-auth- 开头）或 HC2: 授权码（确认整串复制完整、未过期）"})
 			return
 		}
 		if !validateControlURL(req.ControlURL) {

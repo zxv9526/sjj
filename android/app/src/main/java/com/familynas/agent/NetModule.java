@@ -147,7 +147,7 @@ abstract class NetModule extends FilesModule {
         String msg = "已找到小主机" + (host.isEmpty() ? "" : "（" + host + "）")
                 + "，已填入并保存：" + addr;
         if (!o.optBoolean("configured") || o.optBoolean("need_activation")) {
-            msg += "。它尚未配置组网，管理员可在下方填机密后点“下发组网配置到小主机”";
+            msg += "。它尚未配置组网，管理员可在下方粘贴机密或 HC2: 授权码后点“下发组网配置到小主机”";
         }
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
         checkChatConnection();
@@ -345,32 +345,34 @@ abstract class NetModule extends FilesModule {
      */
     protected void pushAdminConfigToHost() {
         String base0 = normalizeServerUrl(serverInput.getText().toString());
+        // 先在本机解析 tskey/HC2，解析不过不弹确认、不发请求，避免白烧一次性码
+        Hc2.Result r = Hc2.parse(authKeyInput.getText().toString(),
+                controlInput.getText().toString());
+        if (!r.ok()) {
+            Toast.makeText(this, r.error, Toast.LENGTH_LONG).show();
+            return;
+        }
+        String extra = r.parsed.isHc2
+                ? "\n" + r.parsed.summary() + "\n确认后授权码将用于这台小主机，不能再保存到本机。"
+                : "";
         new AlertDialog.Builder(this).setTitle("确认下发到这台小主机？")
-            .setMessage("目标：" + (base0.isEmpty() ? "未填地址" : base0) + "\n请核对这是你自己的小主机，确认后再下发组网机密。")
+            .setMessage("目标：" + (base0.isEmpty() ? "未填地址" : base0)
+                    + "\n请核对这是你自己的小主机，确认后再下发组网机密。" + extra)
             .setNegativeButton("取消", null)
-            .setPositiveButton("确认下发", (d,w) -> doPushAdminConfigToHost()).show();
+            .setPositiveButton("确认下发", (d,w) -> doPushAdminConfigToHost(r.parsed)).show();
     }
-    protected void doPushAdminConfigToHost() {
+    protected void doPushAdminConfigToHost(Hc2.Parsed parsed) {
         String base = normalizeServerUrl(serverInput.getText().toString());
         if (base.isEmpty()) {
             Toast.makeText(this, "请先填家庭服务器地址，或点“自动查找小主机”",
                     Toast.LENGTH_LONG).show();
             return;
         }
-        String key = authKeyInput.getText().toString().trim();
-        String control = controlInput.getText().toString().trim();
+        // 只下发解析出的机密原文，不把整串 HC2 码发过去
+        String key = parsed.authKey;
+        String control = parsed.controlUrl;
         String ownerToken = ownerTokenInput.getText().toString().trim();
         String setupCode = setupCodeInput == null ? "" : setupCodeInput.getText().toString().trim();
-        if (key.isEmpty()) {
-            Toast.makeText(this, "请先填 Tailscale 机密，再下发到小主机",
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
-        if (!control.isEmpty() && !control.startsWith("https://")) {
-            Toast.makeText(this, "控制面地址应为 https:// 开头或留空",
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
         if (pushAdminBtn != null) {
             pushAdminBtn.setEnabled(false);
             pushAdminBtn.setText("正在下发到小主机…");

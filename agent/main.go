@@ -317,25 +317,86 @@ func parseHC2(code string) string {
 	return k
 }
 
+// parseHC2Full 解析手动粘贴的 HC2 授权码：HC2:<base64url(JSON)>，
+// JSON 含 authKey，可选 controlURL/familyName/expiresAt 等。
+// 容忍粘贴带入的换行、空格和首尾引号，前缀大小写不敏感；
+// expiresAt 已过期则拒绝（一次性码过期再用只会连不上，还容易误判）。
+// 不记录码和机密原文到日志。
 func parseHC2Full(code string) (string, string) {
-	s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(code), "HC2:"))
+	s := strings.Join(strings.Fields(strings.TrimSpace(code)), "")
+	s = strings.Trim(s, `"'`)
+	if len(s) >= 4 && strings.EqualFold(s[:4], "HC2:") {
+		s = s[4:]
+	}
 	raw, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil {
 		raw, err = base64.URLEncoding.DecodeString(s)
 		if err != nil {
-			log.Printf("bad HC2 code: %v", err)
+			log.Printf("bad HC2 code")
 			return "", ""
 		}
 	}
 	var v struct {
-		AuthKey    string `json:"authKey"`
-		ControlURL string `json:"controlURL"`
+		AuthKey    string          `json:"authKey"`
+		AuthKeyAlt string          `json:"auth_key"`
+		ControlURL string          `json:"controlURL"`
+		ControlAlt string          `json:"control_url"`
+		ExpiresAt  json.RawMessage `json:"expiresAt"`
+		ExpiresAlt json.RawMessage `json:"expires_at"`
 	}
-	if err := json.Unmarshal(raw, &v); err != nil || v.AuthKey == "" {
+	if err := json.Unmarshal(raw, &v); err != nil {
 		log.Printf("bad HC2 payload")
 		return "", ""
 	}
-	return v.AuthKey, strings.TrimSpace(v.ControlURL)
+	key := strings.TrimSpace(v.AuthKey)
+	if key == "" {
+		key = strings.TrimSpace(v.AuthKeyAlt)
+	}
+	if key == "" {
+		log.Printf("bad HC2 payload: no authKey")
+		return "", ""
+	}
+	exp := v.ExpiresAt
+	if len(exp) == 0 {
+		exp = v.ExpiresAlt
+	}
+	if t, ok := parseHC2Expiry(exp); ok && time.Now().After(t) {
+		log.Printf("HC2 code expired at %s", t.Format(time.RFC3339))
+		return "", ""
+	}
+	cu := strings.TrimSpace(v.ControlURL)
+	if cu == "" {
+		cu = strings.TrimSpace(v.ControlAlt)
+	}
+	return key, cu
+}
+
+// parseHC2Expiry 兼容秒/毫秒数字与 ISO8601 字符串；解析不了按未写有效期处理。
+func parseHC2Expiry(raw json.RawMessage) (time.Time, bool) {
+	if len(raw) == 0 {
+		return time.Time{}, false
+	}
+	var n int64
+	if json.Unmarshal(raw, &n) == nil {
+		if n <= 0 {
+			return time.Time{}, false
+		}
+		if n < 100_000_000_000 {
+			return time.Unix(n, 0), true
+		}
+		return time.UnixMilli(n), true
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return time.Time{}, false
+	}
+	s = strings.TrimSpace(s)
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 func randHex(n int) string {

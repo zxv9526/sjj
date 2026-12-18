@@ -145,16 +145,17 @@ func currentConfig() tailscaleConfig {
 // validateAuthKey 接受客户自己的 Tailscale auth key（tskey-auth-...）
 // 或旧 HC2 激活码（兼容已发客户）。不接受空/明显乱填。
 func validateAuthKey(k string) bool {
-	k = strings.TrimSpace(k)
+	k = strings.Join(strings.Fields(strings.TrimSpace(k)), "")
 	if strings.HasPrefix(k, "tskey-") {
 		return len(k) >= 20
 	}
 	return parseHC2(k) != ""
 }
 
-// normalizeAuthInput 把输入统一成 (authKey, controlURL)。
+// normalizeAuthInput 把手动输入统一成 (authKey, controlURL)：
+// 接受 tskey- 机密原文或 HC2: 授权码（码里可带 controlURL，手填控制面优先）。
 func normalizeAuthInput(input, control string) (string, string) {
-	input = strings.TrimSpace(input)
+	input = strings.Join(strings.Fields(strings.TrimSpace(input)), "")
 	control = strings.TrimSpace(control)
 	if strings.HasPrefix(input, "tskey-") {
 		return input, control

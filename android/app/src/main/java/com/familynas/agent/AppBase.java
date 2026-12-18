@@ -86,6 +86,7 @@ abstract class AppBase extends Activity {
     protected EditText nameInput;
     protected EditText tokenInput;
     protected EditText authKeyInput;
+    protected TextView authInfoView; // HC2/tskey 识别摘要（不含机密原文）
     protected EditText controlInput;
     protected EditText ownerTokenInput;
     protected EditText setupCodeInput;

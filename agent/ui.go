@@ -189,8 +189,8 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 <p class="tip" id="debian"></p>
 <div style="text-align:left">
 <p style="font-weight:bold">管理员选项</p>
-<p class="tip">组网由你自己注册配置：到 tailscale.com 注册账号，在后台 Settings → Keys 生成 auth key（机密），粘贴到下面保存。控制面地址留空用 Tailscale 官方；自建 Headscale 才填 https 地址。机密只保存在本机，不会显示明文。</p>
-<p><input id="authKey" type="password" placeholder="Tailscale 机密 tskey-auth-..." style="width:100%;padding:12px;border-radius:10px;box-sizing:border-box;font-size:15px"></p>
+<p class="tip">组网由你自己注册配置：到 tailscale.com 注册账号，在后台 Settings → Keys 生成 auth key（机密），或粘贴 HC2: 授权码，到下面保存（HC2 多为一次性码，只能用在一台设备）。控制面地址留空用 Tailscale 官方；自建 Headscale 才填 https 地址。机密只保存在本机，不会显示明文。</p>
+<p><input id="authKey" type="password" placeholder="粘贴 Tailscale 机密 tskey-auth-... 或 HC2: 授权码" style="width:100%;padding:12px;border-radius:10px;box-sizing:border-box;font-size:15px"></p>
 <p><input id="controlUrl" placeholder="控制面地址（可留空）https://..." style="width:100%;padding:12px;border-radius:10px;box-sizing:border-box;font-size:15px"></p>
 <p><button onclick="saveAdmin(this)">保存组网配置</button></p>
 <p class="tip" id="adminState"></p>
@@ -580,8 +580,12 @@ func saveAdminConfig(input, control string) string {
 		if cur := currentConfig(); cur.AuthKey != "" && strings.TrimSpace(input) == "" {
 			key, cu = cur.AuthKey, control
 		} else {
-			return "机密不正确，请粘贴你自己 Tailscale 后台生成的 auth key（tskey-auth- 开头）"
+			return "机密不正确，请粘贴你自己 Tailscale 后台生成的 auth key（tskey-auth- 开头）或 HC2: 授权码（确认整串复制完整、未过期）"
 		}
+	}
+	// HC2 码里带的控制面也要校验，不能只校验手填的那个
+	if !validateControlURL(cu) {
+		return "控制面地址不正确，应为 https:// 开头或留空"
 	}
 	cfg := currentConfig()
 	cfg.AuthKey, cfg.ControlURL = key, cu

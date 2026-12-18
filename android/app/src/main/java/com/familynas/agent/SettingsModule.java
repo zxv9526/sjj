@@ -129,19 +129,33 @@ abstract class SettingsModule extends NetModule {
 
         root.addView(sectionTitle("管理员选项（组网自配）"));
         TextView adminTip = text("组网由你自己注册配置，我们不提供 Tailscale 账号："
-                + "到 tailscale.com 注册，在后台 Settings → Keys 生成机密（auth key），填到下面。"
-                + "可保存到本机（手机自己组网），也可下发到上方家庭服务器地址的小主机（小主机组网）。"
-                + "机密不会明文显示。控制面留空用官方，自建 Headscale 才填。",
+                + "到 tailscale.com 注册，在后台 Settings → Keys 生成机密（auth key），填到下面；"
+                + "也可以粘贴 HC2: 开头的授权码（码里带机密，粘贴后下方会显示识别结果）。"
+                + "可保存到本机（手机自己组网），也可下发到上方家庭服务器地址的小主机（小主机组网）；"
+                + "HC2 多为一次性码，只能用在一台设备，两处二选一。"
+                + "机密不会明文显示，也不会保存在手机里。控制面留空用官方，自建 Headscale 才填。",
                 14, GRAY, false);
         adminTip.setPadding(0, dp(8), 0, dp(8));
         root.addView(adminTip);
         authKeyInput = new EditText(this);
-        authKeyInput.setHint("Tailscale 机密 tskey-auth-...");
-        authKeyInput.setInputType(0x00000081); // textPassword
-        authKeyInput.setTextSize(16); authKeyInput.setSingleLine(true);
+        authKeyInput.setHint("粘贴 Tailscale 机密 tskey-auth-... 或 HC2: 授权码");
+        // textPassword | textMultiLine：长授权码粘贴后可换行，不截断
+        authKeyInput.setInputType(0x00020081);
+        authKeyInput.setTextSize(16); authKeyInput.setSingleLine(false);
+        authKeyInput.setMinLines(2);
         authKeyInput.setBackground(roundBg(Color.WHITE, 8));
         authKeyInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         root.addView(authKeyInput);
+        authInfoView = text("", 14, GRAY, false);
+        authInfoView.setPadding(0, dp(8), 0, 0);
+        root.addView(authInfoView);
+        authKeyInput.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(android.text.Editable s) {
+                updateAuthInputInfo();
+            }
+        });
         controlInput = new EditText(this);
         controlInput.setHint("控制面地址（可留空）https://...");
         controlInput.setTextSize(16); controlInput.setSingleLine(true);
@@ -191,7 +205,7 @@ abstract class SettingsModule extends NetModule {
         root.addView(sectionTitle("使用说明"));
         TextView tip = text(
                 "\n使用说明：\n"
-                        + "1. 管理员在管理员选项填自己 Tailscale 机密，下发到小主机（或保存到本机再启动组网服务）\n"
+                        + "1. 管理员在管理员选项粘贴自己 Tailscale 机密或 HC2: 授权码：手机组网点“保存到本机”，小主机组网点“下发到小主机”（HC2 一次性码二选一）\n"
                         + "2. 自动查找或填好家庭服务器地址后，到“聊天”页和家人聊天\n"
                         + "3. 请保持本应用运行，不要划掉后台",
                 15, GRAY, false);
@@ -203,13 +217,68 @@ abstract class SettingsModule extends NetModule {
     }
 
 
-    /** 管理员保存组网配置：存本机并下发给本地 agent（127.0.0.1:18080）。 */
+    /** 输入框内容变化时显示识别摘要（HC2 家庭/有效期或 tskey），不显示机密原文。 */
+    protected void updateAuthInputInfo() {
+        if (authInfoView == null || authKeyInput == null) return;
+        String s = authKeyInput.getText().toString().trim();
+        if (s.isEmpty()) {
+            authInfoView.setText("");
+            return;
+        }
+        Hc2.Result r = Hc2.parse(s,
+                controlInput == null ? "" : controlInput.getText().toString());
+        authInfoView.setText(r.ok() ? r.parsed.summary() : r.error);
+        authInfoView.setTextColor(r.ok()
+                ? Color.parseColor("#1A7F37") : Color.parseColor("#B00020"));
+    }
+
+    /** 管理员保存组网配置到本机：解析 tskey/HC2 后下发给本地 agent（127.0.0.1:18080）。 */
     protected void saveAdminConfig() {
-        String key = authKeyInput.getText().toString().trim();
+        String raw = authKeyInput.getText().toString().trim();
         String control = controlInput.getText().toString().trim();
         if (!control.isEmpty() && !control.startsWith("https://")) {
             Toast.makeText(this, "控制面地址应为 https:// 开头或留空", Toast.LENGTH_LONG).show();
             return;
+        }
+        // 输入框留空 = 只改控制面、保留已存机密（旧行为）；填了就必须能解析
+        Hc2.Parsed parsed = null;
+        if (!raw.isEmpty()) {
+            Hc2.Result r = Hc2.parse(raw, control);
+            if (!r.ok()) {
+                Toast.makeText(this, r.error, Toast.LENGTH_LONG).show();
+                updateAuthInputInfo();
+                return;
+            }
+            parsed = r.parsed;
+        }
+        if (parsed != null && parsed.isHc2) {
+            // 一次性码防误用：保存到本机就不能再拿同一个码下发小主机
+            Hc2.Parsed p = parsed;
+            new AlertDialog.Builder(this).setTitle("把 HC2 授权码用在本机？")
+                    .setMessage(p.summary()
+                            + "\n\n确认后授权码将用于这台手机组网，不能再下发到小主机。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("确认保存到本机",
+                            (d, w) -> doSaveAdminConfig(p, control)).show();
+            return;
+        }
+        doSaveAdminConfig(parsed, control);
+    }
+
+    protected void doSaveAdminConfig(Hc2.Parsed parsed, String manualControl) {
+        String key = parsed == null ? "" : parsed.authKey;
+        String control = parsed == null ? manualControl : parsed.controlUrl;
+        if (!AgentService.isRunning()) {
+            // 本地 agent 没跑就存不进去；先帮用户启动，输入保留，几秒后再点一次
+            if (agentBinaryExists()) toggleAgent();
+            Toast.makeText(this, "正在启动本机组网服务，等几秒后再点一次"
+                    + "“保存组网配置到本机”（输入内容已保留）",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        // HC2 码里带的控制面回填到输入框，让用户看得见实际用的控制面
+        if (!control.isEmpty() && controlInput.getText().toString().trim().isEmpty()) {
+            controlInput.setText(control);
         }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString("ts_control_url", control).apply();
@@ -225,7 +294,7 @@ abstract class SettingsModule extends NetModule {
                         : "保存失败：" + r.optString("error", "");
                 if (r.optBoolean("ok")) handler.post(() -> authKeyInput.setText(""));
             } catch (Exception e) {
-                msg = "本机组网服务未启动：先启动，再保存组网配置";
+                msg = "本机组网服务还没就绪：等几秒后再点一次保存（输入内容已保留）";
             }
             String m = msg;
             handler.post(() -> Toast.makeText(this, m, Toast.LENGTH_LONG).show());
@@ -342,7 +411,7 @@ abstract class SettingsModule extends NetModule {
             handler.post(() -> {
                 statusReceived = true;
                 if (needActivation) {
-                    statusView.setText("未配置组网：请在管理员选项填自己 Tailscale 机密");
+                    statusView.setText("未配置组网：请在管理员选项粘贴自己 Tailscale 机密或 HC2: 授权码");
                 } else if (failed) {
                     statusView.setText("连接失败，请检查网络后重试");
                 } else if (!status.isEmpty()) {
