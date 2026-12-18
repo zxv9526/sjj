@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -34,6 +35,8 @@ type debianInstallState struct {
 	PreseedPath     string          `json:"preseed_path,omitempty"`
 	Checks          map[string]bool `json:"checks,omitempty"`
 	BlockingReasons []string        `json:"blocking_reasons,omitempty"`
+	TargetDisk      string          `json:"target_disk,omitempty"`
+	Username        string          `json:"username,omitempty"`
 	UpdatedAt       string          `json:"updated_at,omitempty"`
 }
 
@@ -194,10 +197,49 @@ func isValidSHA256Hex(s string) bool {
 	return err == nil
 }
 
-func buildDebianPreseed(mirrorHost string) string {
+func generatePassword() (string, error) {
+	const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	out := make([]byte, 16)
+	for i, v := range b {
+		out[i] = chars[int(v)%len(chars)]
+	}
+	return string(out), nil
+}
+
+// 从 detect 的 DiskStyle 解析磁盘编号列表，如 "0 GPT Bus=NVMe Boot=True 512GB"
+func detectDiskNumbers(parsed map[string]any) []string {
+	var nums []string
+	vals, _ := parsed["DiskStyle"].([]string)
+	for _, v := range vals {
+		f := strings.Fields(v)
+		if len(f) > 0 && f[0] != "unknown" {
+			nums = append(nums, f[0])
+		}
+	}
+	return nums
+}
+
+func isSafeTargetDisk(d string) bool {
+	if d == "" || len(d) > 40 {
+		return false
+	}
+	for _, c := range d {
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return strings.HasPrefix(d, "/dev/")
+}
+
+func buildDebianPreseed(mirrorHost, username, password, targetDisk string) string {
 	return fmt.Sprintf(`#_preseed_V1
 d-i debian-installer/locale string en_US.UTF-8
 d-i keyboard-configuration/xkb-keymap select us
+d-i hw-detect/load_firmware boolean true
 d-i netcfg/choose_interface select auto
 d-i netcfg/get_hostname string family-nas
 d-i netcfg/get_domain string local
@@ -207,6 +249,14 @@ d-i mirror/http/directory string /debian
 d-i mirror/http/proxy string
 d-i clock-setup/utc boolean true
 d-i time/zone string Asia/Shanghai
+d-i passwd/root-login boolean false
+d-i passwd/make-user boolean true
+d-i passwd/user-fullname string NAS User
+d-i passwd/username string %s
+d-i passwd/user-password password %s
+d-i passwd/user-password-again password %s
+d-i user-setup/allow-password-weak boolean true
+d-i partman-auto/disk string %s
 d-i partman-auto/method string regular
 d-i partman-auto/choose_recipe select atomic
 d-i partman-partitioning/confirm_write_new_label boolean true
@@ -216,8 +266,9 @@ d-i partman/confirm_nooverwrite boolean true
 tasksel tasksel/first multiselect standard, ssh-server
 d-i pkgsel/include string openssh-server curl ca-certificates
 d-i grub-installer/only_debian boolean true
+d-i grub-installer/bootdev string %s
 d-i finish-install/reboot_in_progress note
-`, mirrorHost)
+`, mirrorHost, username, password, password, targetDisk, targetDisk)
 }
 
 func downloadVerifiedFile(ctx context.Context, rawURL, expectSHA, dest string) error {
@@ -277,6 +328,7 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		MirrorHost   string `json:"mirror_host"`
 		InstructID   int    `json:"instruct_id"`
 		DryRun       bool   `json:"dry_run"`
+		TargetDisk   string `json:"target_disk"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "bad request: invalid json", http.StatusBadRequest)
@@ -331,7 +383,31 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	preseed := buildDebianPreseed(req.MirrorHost)
+	targetDisk := strings.TrimSpace(req.TargetDisk)
+	if targetDisk == "" {
+		nums := detectDiskNumbers(pre.Detected)
+		if len(nums) == 1 {
+			// 单盘自动：Linux 设备名需实机确认，默认 /dev/sda，NVMe 机器客服应传 target_disk
+			targetDisk = "/dev/sda"
+		} else if len(nums) > 1 {
+			writeJSON(w, map[string]any{"ok": false, "state": "blocked", "error": "检测到多块硬盘，请在 target_disk 指定目标盘（如 /dev/nvme0n1）", "disks": nums})
+			return
+		} else {
+			writeJSON(w, map[string]any{"ok": false, "state": "blocked", "error": "无法解析磁盘列表，请在 target_disk 指定目标盘"})
+			return
+		}
+	}
+	if !isSafeTargetDisk(targetDisk) {
+		http.Error(w, "bad request: invalid target_disk", http.StatusBadRequest)
+		return
+	}
+	username := "nas"
+	password, err := generatePassword()
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "生成密码失败"})
+		return
+	}
+	preseed := buildDebianPreseed(req.MirrorHost, username, password, targetDisk)
 	if req.DryRun {
 		setDebianState(debianInstallState{
 			State:      "dry_run_ok",
@@ -343,7 +419,8 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 			"ok":              true,
 			"state":           "dry_run_ok",
 			"precheck":        pre,
-			"preseed_preview": preseed,
+			"preseed_preview": strings.ReplaceAll(preseed, password, "***"),
+			"username":        username, "password": password, "target_disk": targetDisk,
 		})
 		return
 	}
@@ -391,6 +468,8 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		InitrdPath:  initrdPath,
 		PreseedPath: preseedPath,
 		Checks:      pre.Checks,
+		TargetDisk:  targetDisk,
+		Username:    username,
 		Message:     msg,
 	})
 	addOp("已完成 Debian 安装文件校验（待实机启用引导写入）")
@@ -398,7 +477,7 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		"ok":       true,
 		"state":    "staged",
 		"message":  msg,
-		"work_dir": workDir,
+		"work_dir": workDir, "username": username, "password": password, "target_disk": targetDisk,
 		"precheck": pre,
 	})
 }

@@ -124,6 +124,7 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 <button id="exitBtn" onclick="exitProgram()">退出程序</button></p>
 <p class="tip">暂停后客服无法远程操作这台电脑，恢复后才能继续。</p>
 <p class="tip" id="download"></p>
+<p class="tip" id="debian"></p>
 <div style="text-align:left"><p style="font-weight:bold">最近操作记录</p><ul id="ops" style="color:#555;font-size:14px;line-height:1.7;padding-left:20px"></ul></div>`)
 		fmt.Fprintf(w, `<p class="tip">版本 %s</p>
 <div id="mask" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99">
@@ -226,6 +227,10 @@ async function poll(){
       dl.innerText = '文件下载失败：'+(s.download.error||'');
     }
   }
+  const db=document.getElementById('debian');
+  if(db && s.debian && s.debian.state && s.debian.state!=='idle'){
+    db.innerText='系统安装进度：'+(s.debian.message||s.debian.state);
+  }
   if(wasActivation && !s.need_activation){ location.reload(); return; }
   const d=await (await fetch('/instruct')).json();
   if(d.id>shownId && !d.acked){
@@ -265,7 +270,7 @@ poll();
 	})
 	mux.HandleFunc("/uistatus", func(w http.ResponseWriter, r *http.Request) {
 		snap := snapshotUI()
-		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "remote_enabled": remoteIsEnabled(), "remote_busy": isRemoteBusy(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning, "download": downloadStatus(), "version": displayVersion()})
+		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "remote_enabled": remoteIsEnabled(), "remote_busy": isRemoteBusy(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning, "download": downloadStatus(), "debian": getDebianState(), "version": displayVersion()})
 	})
 	mux.HandleFunc("/reconnect", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
