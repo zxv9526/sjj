@@ -4,6 +4,10 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
+import android.database.Cursor;
+import android.graphics.BitmapFactory;
+import android.provider.OpenableColumns;
+import android.widget.ImageView;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -33,10 +37,14 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -91,6 +99,14 @@ public class MainActivity extends Activity {
     private long recordStartMs;
     private float recordDownY;
     private static final int REQ_RECORD_AUDIO = 2;
+    private static final int REQ_PICK_IMAGE = 3;
+    private static final int REQ_PICK_FILE = 4;
+    private static final int REQ_CALL_PERMS = 5;
+    private static final long MAX_MEDIA_BYTES = 100L * 1024 * 1024;
+    private AlertDialog callDialog;
+    private TextView callStatusView;
+    private long callStartMs;
+    private boolean callMuted, callSpeaker, callCameraOff;
 
     // 家庭页
     private TextView familyDeviceView;
@@ -266,6 +282,14 @@ public class MainActivity extends Activity {
         title.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         titleRow.addView(title);
+        TextView voiceCallBtn = text("📞", 20, GREEN, true);
+        voiceCallBtn.setPadding(dp(10), dp(12), dp(2), dp(12));
+        voiceCallBtn.setOnClickListener(v -> showCallPlaceholder(false));
+        titleRow.addView(voiceCallBtn);
+        TextView videoCallBtn = text("📹", 20, GREEN, true);
+        videoCallBtn.setPadding(dp(8), dp(12), dp(2), dp(12));
+        videoCallBtn.setOnClickListener(v -> showCallPlaceholder(true));
+        titleRow.addView(videoCallBtn);
         TextView searchBtn = text("🔍 搜索", 15, GREEN, true);
         searchBtn.setPadding(dp(12), dp(12), dp(20), dp(12));
         searchBtn.setOnClickListener(v -> {
@@ -320,6 +344,17 @@ public class MainActivity extends Activity {
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
         inputRow.setBackgroundColor(Color.WHITE);
         inputRow.setPadding(dp(12), dp(8), dp(12), dp(8));
+
+        Button plusBtn = new Button(this);
+        plusBtn.setText("＋");
+        plusBtn.setTextSize(22);
+        plusBtn.setTextColor(DARK);
+        plusBtn.setBackground(roundBg(BG, 8));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(52), dp(48));
+        plp.rightMargin = dp(8);
+        plusBtn.setLayoutParams(plp);
+        plusBtn.setOnClickListener(v -> showAttachMenu());
+        inputRow.addView(plusBtn);
 
         msgInput = new EditText(this);
         msgInput.setHint("长按录制语音聊天，点击输入文本");
@@ -588,7 +623,12 @@ public class MainActivity extends Activity {
                             TextView st = pendingStatus.remove(pi);
                             if (st != null) st.setText("已发送");
                         } else {
-                            addBubble(from, txt, mine, m.optLong("unix_ms"));
+                            String mediaId = m.optString("media_id");
+                            String kind = m.optString("kind");
+                            String mediaName = m.optString("media_name");
+                            Runnable click = mediaId.isEmpty() ? null
+                                    : () -> openRemoteMedia(mediaId, kind, mediaName);
+                            addBubble(from, txt, mine, m.optLong("unix_ms"), click);
                         }
                     }
                 });
@@ -764,12 +804,15 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "录音太短，长按久一点再松开", Toast.LENGTH_SHORT).show();
             return;
         }
-        // 服务端暂无语音接口：先发本地语音气泡，点击可回放。
-        TextView status = addBubble("我", "🎤 语音消息 " + sec + "″（点击播放）",
+        String label = "🎤 语音消息 " + sec + "″";
+        TextView status = addBubble("我", label + "（点击播放）",
                 true, System.currentTimeMillis(), () -> playVoice(f));
-        if (status != null) status.setText(serverBase().isEmpty()
-                ? "未连接，仅本机预览"
-                : "语音暂未同步到小主机，仅本机");
+        if (serverBase().isEmpty()) {
+            if (status != null) status.setText("未连接，仅本机预览");
+        } else {
+            uploadMedia("voice", f.getName(), f.length(), "audio/mp4", (int) sec,
+                    label, status, () -> new FileInputStream(f));
+        }
     }
 
     private void releaseRecorder() {
@@ -801,6 +844,295 @@ public class MainActivity extends Activity {
             if (player != null) { player.release(); player = null; }
             Toast.makeText(this, "语音播放失败", Toast.LENGTH_SHORT).show();
         }
+    }
+
+
+    // ---------- 媒体发送（图片/文件/语音）与通话占位 ----------
+
+    private interface StreamSupplier { InputStream open() throws Exception; }
+
+    private void showAttachMenu() {
+        new AlertDialog.Builder(this).setTitle("发送")
+                .setItems(new String[]{"🖼 发送图片", "📎 发送文件",
+                        "📞 语音通话", "📹 视频通话"}, (d, which) -> {
+                    if (which == 0) pickMedia(true);
+                    else if (which == 1) pickMedia(false);
+                    else showCallPlaceholder(which == 3);
+                }).show();
+    }
+
+    private void pickMedia(boolean image) {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(image ? "image/*" : "*/*");
+        try {
+            startActivityForResult(i, image ? REQ_PICK_IMAGE : REQ_PICK_FILE);
+        } catch (Exception e) {
+            Toast.makeText(this, "打不开文件选择器", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int result, Intent data) {
+        super.onActivityResult(req, result, data);
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (req != REQ_PICK_IMAGE && req != REQ_PICK_FILE) return;
+        Uri uri = data.getData();
+        String name = "file", mime = getContentResolver().getType(uri);
+        long size = -1;
+        try (Cursor c = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE},
+                null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                name = c.getString(0);
+                if (!c.isNull(1)) size = c.getLong(1);
+            }
+        } catch (Exception ignored) { }
+        if (name == null || name.isEmpty()) name = "file";
+        if (size > MAX_MEDIA_BYTES) {
+            Toast.makeText(this, "文件太大（最多100MB）", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String kind = req == REQ_PICK_IMAGE ? "image"
+                : (mime != null && mime.startsWith("video/") ? "video" : "file");
+        String icon = "image".equals(kind) ? "🖼 图片 " : "video".equals(kind)
+                ? "🎬 视频 " : "📎 文件 ";
+        String label = icon + name;
+        final String fname = name;
+        Runnable click = "image".equals(kind) ? () -> previewImage(uri) : null;
+        TextView status = addBubble("我", label, true,
+                System.currentTimeMillis(), click);
+        if (serverBase().isEmpty()) {
+            if (status != null) status.setText("未连接，仅本机预览");
+            return;
+        }
+        uploadMedia(kind, fname, size, mime == null ? "application/octet-stream" : mime,
+                0, label, status, () -> getContentResolver().openInputStream(uri));
+    }
+
+    private void uploadMedia(String kind, String name, long size, String mime,
+                             int durationSec, String label, TextView status,
+                             StreamSupplier supplier) {
+        String base = serverBase();
+        if (status != null) {
+            status.setText("上传中…");
+            status.setTextColor(GRAY);
+            status.setOnClickListener(null);
+        }
+        pendingTexts.add(label);
+        pendingStatus.add(status);
+        io.execute(() -> {
+            boolean ok = false;
+            try {
+                String url = base + "/api/media?kind=" + kind
+                        + "&duration_sec=" + durationSec + "&from="
+                        + URLEncoder.encode(pref(KEY_NAME), "UTF-8");
+                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setConnectTimeout(5000);
+                c.setReadTimeout(120000);
+                c.setRequestProperty("Content-Type", mime);
+                c.setRequestProperty("X-File-Name",
+                        URLEncoder.encode(name, "UTF-8"));
+                authHeaders(c);
+                if (size > 0) c.setFixedLengthStreamingMode(size);
+                else c.setChunkedStreamingMode(8192);
+                long sent = 0; int lastPct = -1;
+                try (InputStream in = supplier.open();
+                     OutputStream out = c.getOutputStream()) {
+                    byte[] buf = new byte[8192]; int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        sent += n;
+                        if (size > 0 && status != null) {
+                            int pct = (int) (sent * 100 / size);
+                            if (pct != lastPct) {
+                                lastPct = pct;
+                                handler.post(() -> status.setText("上传中 " + pct + "%"));
+                            }
+                        }
+                    }
+                }
+                int code = c.getResponseCode();
+                if (code >= 200 && code < 300) ok = true;
+                c.disconnect();
+            } catch (Exception ignored) { }
+            final boolean success = ok;
+            handler.post(() -> {
+                if (success) {
+                    setChatConn(true, "已连接家庭服务器");
+                    pollMessages(); // 轮询会把状态置为已发送并去重
+                } else {
+                    int pi = pendingTexts.indexOf(label);
+                    if (pi >= 0) { pendingTexts.remove(pi); pendingStatus.remove(pi); }
+                    if (status != null) {
+                        status.setText("上传失败，点这里重发");
+                        status.setTextColor(Color.parseColor("#B00020"));
+                        status.setOnClickListener(v -> uploadMedia(kind, name, size,
+                                mime, durationSec, label, status, supplier));
+                    }
+                }
+            });
+        });
+    }
+
+    private void previewImage(Uri uri) {
+        try {
+            ImageView iv = new ImageView(this);
+            iv.setImageURI(uri);
+            iv.setAdjustViewBounds(true);
+            new AlertDialog.Builder(this).setView(iv)
+                    .setPositiveButton("关闭", null).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "图片打不开", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** 点击家人发的媒体：下载到缓存后播放/预览。 */
+    private void openRemoteMedia(String mediaId, String kind, String mediaName) {
+        String base = serverBase();
+        if (base.isEmpty()) return;
+        Toast.makeText(this, "正在下载…", Toast.LENGTH_SHORT).show();
+        io.execute(() -> {
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(
+                        base + "/api/media/" + mediaId).openConnection();
+                c.setConnectTimeout(5000); c.setReadTimeout(120000);
+                authHeaders(c);
+                if (c.getResponseCode() != 200) throw new Exception("http");
+                File dir = new File(getCacheDir(), "media");
+                if (!dir.exists()) dir.mkdirs();
+                String safe = mediaName == null || mediaName.isEmpty()
+                        ? mediaId : mediaName.replaceAll("[\\\\/:*?\"<>|]", "_");
+                File f = new File(dir, mediaId.substring(0, 8) + "_" + safe);
+                try (InputStream in = c.getInputStream();
+                     OutputStream out = new FileOutputStream(f)) {
+                    byte[] buf = new byte[8192]; int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                c.disconnect();
+                handler.post(() -> {
+                    if ("voice".equals(kind)) playVoice(f);
+                    else if ("image".equals(kind)) {
+                        ImageView iv = new ImageView(this);
+                        iv.setImageBitmap(BitmapFactory.decodeFile(f.getAbsolutePath()));
+                        iv.setAdjustViewBounds(true);
+                        new AlertDialog.Builder(this).setView(iv)
+                                .setPositiveButton("关闭", null).show();
+                    } else {
+                        Toast.makeText(this, "已下载到本机缓存：" + safe,
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            } catch (Exception e) {
+                handler.post(() -> Toast.makeText(this,
+                        "下载失败，请确认小主机在线", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    /** 语音/视频通话界面占位：WebRTC 信令与媒体通道后续接入。 */
+    private void showCallPlaceholder(boolean video) {
+        java.util.List<String> perms = new java.util.ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED)
+            perms.add(Manifest.permission.RECORD_AUDIO);
+        if (video && checkSelfPermission(Manifest.permission.CAMERA)
+                != PackageManager.PERMISSION_GRANTED)
+            perms.add(Manifest.permission.CAMERA);
+        if (!perms.isEmpty()) {
+            requestPermissions(perms.toArray(new String[0]), REQ_CALL_PERMS);
+            Toast.makeText(this, "请允许权限后再拨打", Toast.LENGTH_LONG).show();
+            return;
+        }
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.setPadding(dp(24), dp(28), dp(24), dp(16));
+        col.setBackgroundColor(Color.parseColor("#1F2937"));
+        TextView av = avatarView("家", 88);
+        av.setTextSize(36);
+        col.addView(av);
+        TextView title = text(video ? "视频通话" : "语音通话", 22, Color.WHITE, true);
+        title.setPadding(0, dp(16), 0, 0);
+        col.addView(title);
+        if (video) {
+            TextView preview = text("📹 摄像头预览\n（WebRTC 接入后显示）", 15,
+                    Color.parseColor("#D1D5DB"), false);
+            preview.setGravity(Gravity.CENTER);
+            preview.setBackground(roundBg(Color.parseColor("#374151"), 12));
+            preview.setPadding(dp(40), dp(36), dp(40), dp(36));
+            LinearLayout.LayoutParams vlp = matchWrap(16);
+            preview.setLayoutParams(vlp);
+            col.addView(preview);
+        }
+        callStatusView = text("正在呼叫家人…", 15,
+                Color.parseColor("#D1D5DB"), false);
+        callStatusView.setPadding(0, dp(10), 0, 0);
+        col.addView(callStatusView);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+        row.setPadding(0, dp(22), 0, 0);
+        callMuted = callSpeaker = callCameraOff = false;
+        Button muteBtn = callBtn("🎤 静音");
+        muteBtn.setOnClickListener(v -> {
+            callMuted = !callMuted;
+            muteBtn.setText(callMuted ? "🔇 已静音" : "🎤 静音");
+        });
+        row.addView(muteBtn);
+        Button spkBtn = callBtn("🔊 扬声器");
+        spkBtn.setOnClickListener(v -> {
+            callSpeaker = !callSpeaker;
+            spkBtn.setText(callSpeaker ? "🔊 扬声器开" : "🔊 扬声器");
+        });
+        row.addView(spkBtn);
+        if (video) {
+            Button camBtn = callBtn("📹 摄像头");
+            camBtn.setOnClickListener(v -> {
+                callCameraOff = !callCameraOff;
+                camBtn.setText(callCameraOff ? "🚫 已关闭" : "📹 摄像头");
+            });
+            row.addView(camBtn);
+        }
+        col.addView(row);
+        Button hangBtn = button("挂断", Color.parseColor("#DC2626"), Color.WHITE);
+        hangBtn.setOnClickListener(v -> endCallPlaceholder());
+        col.addView(hangBtn);
+        callDialog = new AlertDialog.Builder(this).setView(col)
+                .setCancelable(false).create();
+        callDialog.show();
+        callStartMs = System.currentTimeMillis();
+        handler.postDelayed(this::tickCallPlaceholder, 1000);
+    }
+
+    private Button callBtn(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(14);
+        b.setTextColor(Color.WHITE);
+        b.setBackground(roundBg(Color.parseColor("#374151"), 24));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(48));
+        lp.leftMargin = dp(6); lp.rightMargin = dp(6);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void tickCallPlaceholder() {
+        if (callDialog == null || !callDialog.isShowing()) return;
+        long sec = (System.currentTimeMillis() - callStartMs) / 1000;
+        if (callStatusView != null) callStatusView.setText(sec < 2
+                ? "正在呼叫家人…"
+                : "通话界面占位 " + String.format(Locale.CHINA, "%02d:%02d",
+                        sec / 60, sec % 60) + "（WebRTC 后续接入）");
+        handler.postDelayed(this::tickCallPlaceholder, 1000);
+    }
+
+    private void endCallPlaceholder() {
+        if (callDialog != null) { callDialog.dismiss(); callDialog = null; }
+        addSystemMsg("通话已结束（界面占位，WebRTC 后续接入）");
     }
 
     private void sendMessage() {
@@ -1358,6 +1690,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (callDialog != null) { callDialog.dismiss(); callDialog = null; }
         if (recording) finishRecording(true);
         if (player != null) { player.release(); player = null; }
         io.shutdownNow();

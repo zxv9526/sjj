@@ -214,6 +214,8 @@ func main() {
 		mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
 		mux.HandleFunc("/api/messages", handleChatMessages)
 		mux.HandleFunc("/api/members", handleChatMembers)
+		mux.HandleFunc("/api/media", handleChatMedia)
+		mux.HandleFunc("/api/media/", handleChatMediaGet)
 		err = http.Serve(ln, mux)
 		setActiveTsnet(nil)
 		srv.Close()

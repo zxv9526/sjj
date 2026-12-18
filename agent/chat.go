@@ -6,15 +6,21 @@ package main
 //   GET  /api/members   成员列表（成员令牌或配对令牌）
 //   POST /api/messages  发消息（成员令牌 X-Family-Token 或配对令牌）
 //   GET  /api/messages?since=<id>  拉取 since 之后的消息
+//   POST /api/media?kind=image|voice|video|file&duration_sec=N  上传媒体（成员/配对令牌，multipart file 或原始 body+X-File-Name），自动生成一条媒体消息
+//   GET  /api/media/{id}  下载媒体（成员/配对令牌，支持 Range）
 // 数据存状态目录 chat.json；限长限量防滥用。
 
 import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -29,14 +35,32 @@ const (
 	maxChatMessages  = 5000
 	maxChatMembers   = 50
 	maxChatNameRunes = 32
+	maxMediaBytes    = 100 << 20 // 单文件上限 100MB（视频）；图片/语音更严，见 mediaLimit
 )
 
 type chatMessage struct {
-	ID     int64  `json:"id"`
-	From   string `json:"from"`
-	Text   string `json:"text"`
-	Time   string `json:"time"` // RFC3339
-	UnixMs int64  `json:"unix_ms"`
+	ID          int64  `json:"id"`
+	From        string `json:"from"`
+	Text        string `json:"text"`
+	Time        string `json:"time"` // RFC3339
+	UnixMs      int64  `json:"unix_ms"`
+	Kind        string `json:"kind,omitempty"` // text(空)/image/voice/video/file
+	MediaID     string `json:"media_id,omitempty"`
+	MediaName   string `json:"media_name,omitempty"`
+	MediaType   string `json:"media_type,omitempty"`
+	MediaSize   int64  `json:"media_size,omitempty"`
+	DurationSec int    `json:"duration_sec,omitempty"`
+}
+
+type mediaMeta struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	ContentType string `json:"content_type"`
+	Kind        string `json:"kind"`
+	Size        int64  `json:"size"`
+	From        string `json:"from"`
+	DurationSec int    `json:"duration_sec,omitempty"`
+	Created     string `json:"created"`
 }
 
 type chatMember struct {
@@ -233,6 +257,231 @@ func handleChatMessages(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// ---------- 媒体上传/下载 ----------
+
+func mediaDir() string { return filepath.Join(chatStateDir, "media") }
+
+// 允许的扩展名 -> 类别。拒绝可执行文件；图片/语音/视频/常见文档压缩包。
+var mediaExtKind = map[string]string{
+	".jpg": "image", ".jpeg": "image", ".png": "image", ".gif": "image",
+	".webp": "image", ".heic": "image", ".bmp": "image",
+	".m4a": "voice", ".aac": "voice", ".mp3": "voice", ".wav": "voice",
+	".ogg": "voice", ".opus": "voice", ".amr": "voice", ".flac": "voice",
+	".mp4": "video", ".mov": "video", ".webm": "video", ".mkv": "video", ".3gp": "video",
+	".pdf": "file", ".txt": "file", ".md": "file", ".doc": "file", ".docx": "file",
+	".xls": "file", ".xlsx": "file", ".ppt": "file", ".pptx": "file",
+	".zip": "file", ".rar": "file", ".7z": "file", ".csv": "file", ".json": "file",
+}
+
+func mediaLimit(kind string) int64 {
+	switch kind {
+	case "image":
+		return 20 << 20
+	case "voice":
+		return 10 << 20
+	case "video":
+		return 100 << 20
+	default:
+		return 50 << 20
+	}
+}
+
+func sanitizeMediaName(name string) string {
+	name = filepath.Base(strings.TrimSpace(name))
+	name = strings.ReplaceAll(name, "\x00", "")
+	if name == "" || name == "." || name == "/" {
+		return "file"
+	}
+	if r := []rune(name); len(r) > 120 {
+		ext := filepath.Ext(name)
+		name = string(r[:120-len([]rune(ext))]) + ext
+	}
+	return name
+}
+
+func handleChatMedia(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	sender, ok := chatAuth(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxMediaBytes+(1<<20))
+	var src io.Reader
+	var name, declaredType string
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		f, hdr, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, "bad request: multipart file required", http.StatusBadRequest)
+			return
+		}
+		defer f.Close()
+		src, name, declaredType = f, hdr.Filename, hdr.Header.Get("Content-Type")
+	} else {
+		src = r.Body
+		name = r.Header.Get("X-File-Name")
+		if dec, err := url.PathUnescape(name); err == nil {
+			name = dec // APK 对中文文件名做 URL 编码后放请求头
+		}
+		if name == "" {
+			name = r.URL.Query().Get("name")
+		}
+		declaredType = r.Header.Get("Content-Type")
+	}
+	name = sanitizeMediaName(name)
+	ext := strings.ToLower(filepath.Ext(name))
+	kindByExt, allowed := mediaExtKind[ext]
+	if !allowed {
+		http.Error(w, "bad request: file type not allowed", http.StatusBadRequest)
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
+	if kind == "" {
+		kind = kindByExt
+	}
+	// kind 必须与扩展名类别一致（file 可承载音视频当普通文件发）
+	if kind != kindByExt && kind != "file" {
+		http.Error(w, "bad request: kind does not match file type", http.StatusBadRequest)
+		return
+	}
+	duration, _ := strconv.Atoi(r.URL.Query().Get("duration_sec"))
+	if duration < 0 || duration > 3600 {
+		duration = 0
+	}
+	if err := os.MkdirAll(mediaDir(), 0o700); err != nil {
+		http.Error(w, "server error", http.StatusInternalServerError)
+		return
+	}
+	id := randToken() // 32 hex
+	tmpPath := filepath.Join(mediaDir(), id+".tmp")
+	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		http.Error(w, "server error", http.StatusInternalServerError)
+		return
+	}
+	limit := mediaLimit(kind)
+	size, copyErr := io.Copy(out, io.LimitReader(src, limit+1))
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil || size == 0 || size > limit {
+		_ = os.Remove(tmpPath)
+		if size > limit {
+			http.Error(w, fmt.Sprintf("file too large: max %d MB for %s", limit>>20, kind),
+				http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "bad request: empty or unreadable file", http.StatusBadRequest)
+		}
+		return
+	}
+	// 内容嗅探：图片/音视频声明与实际明显不符时拒绝（m4a 等常嗅探为 octet-stream，放行）
+	if hf, err := os.Open(tmpPath); err == nil {
+		head := make([]byte, 512)
+		n, _ := io.ReadFull(hf, head)
+		_ = hf.Close()
+		sniffed := http.DetectContentType(head[:n])
+		if (kind == "image" && !strings.HasPrefix(sniffed, "image/")) ||
+			(kind == "video" && !strings.HasPrefix(sniffed, "video/") &&
+				sniffed != "application/octet-stream") {
+			_ = os.Remove(tmpPath)
+			http.Error(w, "bad request: content does not match file type", http.StatusBadRequest)
+			return
+		}
+	}
+	ctype := mime.TypeByExtension(ext)
+	if ctype == "" {
+		ctype = declaredType
+	}
+	if ctype == "" {
+		ctype = "application/octet-stream"
+	}
+	finalPath := filepath.Join(mediaDir(), id+ext)
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		http.Error(w, "server error", http.StatusInternalServerError)
+		return
+	}
+	from := sender
+	if from == "" {
+		from = strings.TrimSpace(r.URL.Query().Get("from"))
+		if from == "" || utf8.RuneCountInString(from) > maxChatNameRunes {
+			from = "机主"
+		}
+	}
+	meta := mediaMeta{ID: id, Name: name, ContentType: ctype, Kind: kind, Size: size,
+		From: from, DurationSec: duration, Created: time.Now().Format(time.RFC3339)}
+	if b, err := json.Marshal(meta); err == nil {
+		_ = os.WriteFile(filepath.Join(mediaDir(), id+".json"), b, 0o600)
+	}
+	label := map[string]string{"image": "🖼 图片", "voice": "🎤 语音消息",
+		"video": "🎬 视频", "file": "📎 文件"}[kind]
+	if kind == "voice" && duration > 0 {
+		label = fmt.Sprintf("🎤 语音消息 %d″", duration)
+	} else if kind != "voice" {
+		label += " " + name
+	}
+	now := time.Now()
+	chatMu.Lock()
+	st := loadChatLocked()
+	msg := chatMessage{ID: st.NextID, From: from, Text: label,
+		Time: now.Format(time.RFC3339), UnixMs: now.UnixMilli(), Kind: kind,
+		MediaID: id, MediaName: name, MediaType: ctype, MediaSize: size,
+		DurationSec: duration}
+	st.NextID++
+	st.Messages = append(st.Messages, msg)
+	saveChatLocked(st)
+	chatMu.Unlock()
+	addOp("家庭媒体上传：" + kind + " " + name)
+	writeJSON(w, map[string]any{"ok": true, "media": meta, "message": msg,
+		"url": "/api/media/" + id})
+}
+
+func handleChatMediaGet(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if _, ok := chatAuth(r); !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/api/media/")
+	if len(id) != 32 {
+		http.NotFound(w, r)
+		return
+	}
+	for _, c := range id {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	var meta mediaMeta
+	if b, err := os.ReadFile(filepath.Join(mediaDir(), id+".json")); err != nil ||
+		json.Unmarshal(b, &meta) != nil {
+		http.NotFound(w, r)
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(meta.Name))
+	f, err := os.Open(filepath.Join(mediaDir(), id+ext))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", meta.ContentType)
+	w.Header().Set("Content-Disposition",
+		"inline; filename*=UTF-8''"+strings.ReplaceAll(meta.Name, "'", "%27"))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, meta.Name, fi.ModTime(), f) // 支持 Range，视频/语音可拖动
+}
+
 var chatLANOnce sync.Once
 
 // startChatLAN 在 :8766 提供聊天接口，覆盖本机（127.0.0.1:8766，APK 本机 agent）
@@ -246,6 +495,8 @@ func startChatLAN() {
 		})
 		mux.HandleFunc("/api/messages", handleChatMessages)
 		mux.HandleFunc("/api/members", handleChatMembers)
+		mux.HandleFunc("/api/media", handleChatMedia)
+		mux.HandleFunc("/api/media/", handleChatMediaGet)
 		ln, err := net.Listen("tcp", ":8766")
 		if err != nil {
 			log.Printf("chat LAN listen :8766 failed: %v", err)
