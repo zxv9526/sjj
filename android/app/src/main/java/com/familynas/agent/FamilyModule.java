@@ -140,7 +140,7 @@ abstract class FamilyModule extends ChatModule {
         }
         io.execute(() -> {
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(base + "/api/members").openConnection();
+                HttpURLConnection c = openConn(base + "/api/members");
                 c.setRequestMethod("POST"); c.setDoOutput(true);
                 c.setConnectTimeout(3000); c.setReadTimeout(3000);
                 c.setRequestProperty("Content-Type", "application/json; charset=utf-8");

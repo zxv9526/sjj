@@ -76,7 +76,12 @@ abstract class NetModule extends FilesModule {
             discoverBtn.setText("正在查找小主机…");
         }
         io.execute(() -> {
-            java.util.Map<String, JSONObject> found = udpDiscoverHosts();
+            java.util.Map<String, JSONObject> found = new java.util.LinkedHashMap<>();
+            JSONObject local = fetchDiscover("127.0.0.1");
+            if (local != null && !local.optString("hostname").equals(agentHostname)) {
+                found.put("127.0.0.1", local); // 同机 Termux 后端
+            }
+            if (found.isEmpty()) found = udpDiscoverHosts();
             if (found.isEmpty()) {
                 handler.post(() -> {
                     if (discoverBtn != null)
@@ -382,8 +387,7 @@ abstract class NetModule extends FilesModule {
             String msg;
             boolean ok = false;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(
-                        target + "/api/admin/config").openConnection();
+HttpURLConnection c = openConn(target + "/api/admin/config");
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setConnectTimeout(5000);

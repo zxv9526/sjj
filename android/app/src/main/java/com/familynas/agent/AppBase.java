@@ -243,6 +243,40 @@ abstract class AppBase extends Activity {
         return a;
     }
 
+
+    /** 组网地址（100.64/10、*.ts.net、MagicDNS 短名）必须经本机 agent 代理，
+        手机系统流量不会自动走用户态 tsnet，直连必然失败。 */
+    protected boolean isTailnetHost(String host) {
+        if (host == null) return false;
+        host = host.toLowerCase(Locale.ROOT);
+        if (host.endsWith(".ts.net") || !host.contains(".")) return true;
+        String[] parts = host.split("\\.");
+        if (parts.length == 4) {
+            try {
+                int a = Integer.parseInt(parts[0]);
+                int b = Integer.parseInt(parts[1]);
+                return a == 100 && b >= 64 && b <= 127;
+            } catch (NumberFormatException ignored) { }
+        }
+        return host.startsWith("fd7a:115c:a1e0:");
+    }
+
+    /** 打开连接：组网地址走 127.0.0.1:18091 代理且端口纠正为 tailnet 聊天口 8765。 */
+    protected HttpURLConnection openConn(String url) throws Exception {
+        URL u = new URL(url);
+        if (isTailnetHost(u.getHost()) && !"127.0.0.1".equals(u.getHost())
+                && !"localhost".equals(u.getHost())) {
+            int port = u.getPort();
+            if (port == -1 || port == 8766) port = 8765;
+            String fixed = u.getProtocol() + "://" + u.getHost() + ":" + port
+                    + u.getFile();
+            java.net.Proxy proxy = new java.net.Proxy(java.net.Proxy.Type.HTTP,
+                    new java.net.InetSocketAddress("127.0.0.1", 18091));
+            return (HttpURLConnection) new URL(fixed).openConnection(proxy);
+        }
+        return (HttpURLConnection) u.openConnection();
+    }
+
     protected String serverBase() {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         String s = p.getString(KEY_SERVER, "").trim();
@@ -263,7 +297,7 @@ abstract class AppBase extends Activity {
             // 仅输入裸 IP / 主机名且未带端口时，默认补 :8766 聊天端口
             String auth = s.substring("http://".length());
             if (!auth.contains("/") && !auth.contains(":")) {
-                s = s + ":8766";
+                s = s + (isTailnetHost(auth) ? ":8765" : ":8766");
             }
         }
         return s;
@@ -277,8 +311,8 @@ abstract class AppBase extends Activity {
     }
 
     protected String httpGet(String url) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(3000); c.setReadTimeout(3000);
+        HttpURLConnection c = openConn(url);
+        c.setConnectTimeout(8000); c.setReadTimeout(8000);
         authHeaders(c);
         int code = c.getResponseCode();
         java.io.InputStream in = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
@@ -291,9 +325,9 @@ abstract class AppBase extends Activity {
     /** 轮询拉取新消息并显示（每 3 秒）。 */
     protected boolean httpOk(String url) {
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-            c.setConnectTimeout(2000);
-            c.setReadTimeout(2000);
+            HttpURLConnection c = openConn(url);
+            c.setConnectTimeout(6000);
+            c.setReadTimeout(6000);
             int code = c.getResponseCode();
             c.disconnect();
             return code == 200;

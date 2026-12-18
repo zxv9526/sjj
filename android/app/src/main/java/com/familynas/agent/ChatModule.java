@@ -418,7 +418,7 @@ abstract class ChatModule extends CallModule {
             boolean ok = httpOk(base + "/health") || httpOk(base + "/api/messages");
             handler.post(() -> setChatConn(ok, ok
                     ? "已连接家庭服务器"
-                    : "未连接家庭服务器，请确认小主机已开机"));
+                    : "连不上小主机（" + base + "），确认小主机在线、组网服务已启动"));
         });
     }
 
@@ -473,8 +473,8 @@ abstract class ChatModule extends CallModule {
     /** 发送到小主机聊天服务（HTTP 占位协议，服务端就绪后对齐字段）。 */
     protected boolean postMessage(String base, String body) {
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(
-                    base + "/api/messages").openConnection();
+            HttpURLConnection c = openConn(
+                    base + "/api/messages");
             c.setRequestMethod("POST");
             c.setConnectTimeout(3000);
             c.setReadTimeout(3000);

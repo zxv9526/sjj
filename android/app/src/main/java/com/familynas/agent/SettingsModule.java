@@ -121,7 +121,7 @@ abstract class SettingsModule extends NetModule {
         root.addView(joinBtn);
         TextView addrTip = text("点“自动查找小主机”可自动填入地址（手机要和小主机连同一 WiFi）；"
                 + "也可手动填小主机局域网地址，如 http://小主机局域网IP:8766，"
-                + "本机 agent 运行时填 http://127.0.0.1:8766。聊天服务由小主机 agent 自带，不用另装。",
+                + "同机 Termux 后端填 http://127.0.0.1:8766；组网对端填 http://100.x.x.x:8765（组网成功后会自动填）。聊天服务由小主机 agent 自带，不用另装。",
                 14, GRAY, false);
         addrTip.setPadding(0, dp(12), 0, 0);
         root.addView(addrTip);
@@ -435,6 +435,7 @@ abstract class SettingsModule extends NetModule {
                 }
                 if (!hostname.isEmpty()) agentHostname = hostname;
                 refreshButtons();
+                maybeAutoPickPeer(o);
             });
         } catch (Exception ignored) {
             // agent 未启动或端口未就绪；若已点启动则做超时/秒退检测
@@ -442,6 +443,31 @@ abstract class SettingsModule extends NetModule {
         } finally {
             if (c != null) c.disconnect();
         }
+    }
+
+    /** 组网成功后自动选在线对端作家庭服务器（地址为空时），免手动填 100.x。 */
+    protected void maybeAutoPickPeer(JSONObject status) {
+        if (!serverBase().isEmpty()) return;
+        try {
+            org.json.JSONArray list = status.optJSONObject("peers") == null ? null
+                    : status.optJSONObject("peers").optJSONArray("list");
+            if (list == null) return;
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject peer = list.optJSONObject(i);
+                if (peer == null || !peer.optBoolean("online")) continue;
+                org.json.JSONArray ips = peer.optJSONArray("ips");
+                if (ips == null || ips.length() == 0) continue;
+                String addr = "http://" + ips.optString(0) + ":8765";
+                serverInput.setText(addr);
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString(KEY_SERVER, addr).apply();
+                Toast.makeText(this, "已自动连接小主机 "
+                        + peer.optString("hostname") + "（" + addr + "）",
+                        Toast.LENGTH_LONG).show();
+                checkChatConnection();
+                return;
+            }
+        } catch (Exception ignored) { }
     }
 
     /** 启动后 15 秒仍无 /uistatus，或进程已退出，显示明确错误。 */

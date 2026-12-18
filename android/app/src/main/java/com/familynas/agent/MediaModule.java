@@ -275,7 +275,7 @@ abstract class MediaModule extends AppBase {
                 String url = base + "/api/media?kind=" + kind
                         + "&duration_sec=" + durationSec + "&from="
                         + URLEncoder.encode(mySenderName(), "UTF-8");
-                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                HttpURLConnection c = openConn(url);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setConnectTimeout(5000);
@@ -344,8 +344,8 @@ abstract class MediaModule extends AppBase {
         Toast.makeText(this, "正在下载…", Toast.LENGTH_SHORT).show();
         io.execute(() -> {
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(
-                        base + "/api/media/" + mediaId).openConnection();
+                HttpURLConnection c = openConn(
+                        base + "/api/media/" + mediaId);
                 c.setConnectTimeout(5000); c.setReadTimeout(120000);
                 authHeaders(c);
                 if (c.getResponseCode() != 200) throw new Exception("http");

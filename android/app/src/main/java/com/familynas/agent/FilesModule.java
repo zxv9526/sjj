@@ -524,7 +524,7 @@ abstract class FilesModule extends FamilyModule {
             try {
                 String url = base + "/api/files/upload?path="
                         + URLEncoder.encode(dir, "UTF-8");
-                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                HttpURLConnection c = openConn(url);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setConnectTimeout(5000);
@@ -590,7 +590,7 @@ abstract class FilesModule extends FamilyModule {
                         ? base + "/api/media/" + mediaId
                         : base + "/api/files/download?path="
                                 + URLEncoder.encode(path, "UTF-8");
-                HttpURLConnection c = (HttpURLConnection) new URL(dlUrl).openConnection();
+                HttpURLConnection c = openConn(dlUrl);
                 c.setConnectTimeout(5000);
                 c.setReadTimeout(600000);
                 authHeaders(c);
@@ -751,8 +751,7 @@ abstract class FilesModule extends FamilyModule {
         io.execute(() -> {
             String err = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(base + apiPath)
-                        .openConnection();
+                HttpURLConnection c = openConn(base + apiPath);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setConnectTimeout(5000);

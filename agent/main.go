@@ -154,7 +154,8 @@ func main() {
 		setUINeedActivation(true, "等待管理员配置 Tailscale 机密（设置→管理员选项）")
 	}
 	go startChatLAN() // 端口被占时内部重试，不能阻塞主流程            // 局域网/本机聊天接口 :8766（令牌鉴权），与 tailnet :8765 并行
-	go startDiscovery(*hostname) // UDP 广播发现 :8767，管理员手机找机器/下发配置用
+	go startDiscovery(*hostname)
+	go startTailnetProxy() // 本机 tailnet 代理，APK 经它连组网对端 // UDP 广播发现 :8767，管理员手机找机器/下发配置用
 	startUI()                 // 本地 UI 全平台启动（APK 轮询 127.0.0.1:18080/uistatus）；自动开浏览器只限 Windows，见 ui.go
 	for needActivation {
 		cfg := <-activationCh
@@ -207,6 +208,7 @@ func main() {
 		fmt.Println("pairing token:", token)
 		fmt.Println("Give the hostname and token to your operator. Keep this window open.")
 		setUIConnected(strings.Join(ips, ", "))
+		go refreshPeers()
 
 		ln, err := srv.Listen("tcp", ":8765")
 		if err != nil {
