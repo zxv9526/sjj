@@ -9,6 +9,13 @@ package main
 //   POST /api/media?kind=image|voice|video|file&duration_sec=N  上传媒体（成员/配对令牌，multipart file 或原始 body+X-File-Name），自动生成一条媒体消息
 //   GET  /api/media/{id}  下载媒体（成员/配对令牌，支持 Range）
 // 数据存状态目录 chat.json；限长限量防滥用。
+//
+// 局域网 :8766 额外暴露发现与管理员下发（tailnet :8765 不暴露）：
+//   GET  /api/discover      无鉴权识别信息（同 UDP 发现回复，无机密），供子网扫描兜底
+//   GET  /api/admin/config  管理员下发状态（需 X-Agent-Token），不回显机密明文
+//   POST /api/admin/config  管理员下发组网机密 {auth_key, control_url}；
+//                           带正确令牌任意时可改，无令牌仅限未配置机器
+//                           启动 2 小时内由私有 IP 首次配置一次（见 discovery.go）
 
 import (
 	"crypto/rand"
@@ -482,17 +489,146 @@ func handleChatMediaGet(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, meta.Name, fi.ModTime(), f) // 支持 Range，视频/语音可拖动
 }
 
+// ---------- 局域网发现 + 管理员下发（仅 :8766） ----------
+
+// handleDiscover 返回与 UDP 广播发现相同的识别 JSON（无 token/authkey），
+// 供路由器隔离、广播不通时管理员手机逐 IP 子网扫描探测。
+func handleDiscover(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, buildDiscoveryInfo(""))
+}
+
+// adminConfigMu 串行化下发配置：无令牌首次配置的“查窗口+保存”必须原子，
+// 否则两个并发请求可能都通过检查、后者覆盖前者。
+var adminConfigMu sync.Mutex
+
+var (
+	lanAdminRejectMu   sync.Mutex
+	lanAdminRejectLast time.Time
+)
+
+// logLANAdminReject 拒绝日志限频（每分钟至多一条），防局域网刷爆日志文件。
+func logLANAdminReject(srcIP net.IP) {
+	lanAdminRejectMu.Lock()
+	defer lanAdminRejectMu.Unlock()
+	if time.Since(lanAdminRejectLast) < time.Minute {
+		return
+	}
+	lanAdminRejectLast = time.Now()
+	log.Printf("lan admin config rejected: first-config window closed (from %s)", srcIP)
+}
+
+// handleLANAdminConfig 管理员经局域网下发客户自己的组网机密。
+// 鉴权：正确 X-Agent-Token 任意时可改；无令牌仅限首次配置窗口
+// （未配置 + 启动 2 小时内 + 私有 IP 来源，成功一次后关闭）。
+// 带了错误令牌直接拒绝，不降级到无令牌通道。来源 IP 只认 RemoteAddr，
+// 不看 X-Forwarded-For 等转发头，防伪造私有来源。
+func handleLANAdminConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if !tokenOK(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		out := adminStatus() // 只有打码机密，不回显明文
+		out["ok"] = true
+		out["hostname"] = discoveryHostname()
+		out["service"] = discoveryServiceName
+		out["version"] = displayVersion()
+		writeJSON(w, out)
+	case http.MethodPost:
+		adminConfigMu.Lock()
+		defer adminConfigMu.Unlock()
+
+		srcIP := remoteAddrIP(r.RemoteAddr)
+		viaToken := tokenOK(r)
+		if !viaToken {
+			if r.Header.Get("X-Agent-Token") != "" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if !firstConfigAllowed(time.Now(), agentStartTime,
+				agentConfigured(), firstConfigUsed(), srcIP) {
+				logLANAdminReject(srcIP)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+		}
+		var req struct {
+			AuthKey    string `json:"auth_key"`
+			ControlURL string `json:"control_url"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req) != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "参数不正确"})
+			return
+		}
+		req.AuthKey = strings.TrimSpace(req.AuthKey)
+		req.ControlURL = strings.TrimSpace(req.ControlURL)
+		// saveAdminConfig 对 tskey- 前缀不验长度，下发入口先显式校验；
+		// 无令牌首次配置必须带机密，令牌通道允许留空只改控制面（保留已存机密）。
+		if req.AuthKey == "" && !viaToken {
+			writeJSON(w, map[string]any{"ok": false, "error": "首次配置必须提供 auth_key"})
+			return
+		}
+		// tskey- 先验长度再走 validateAuthKey，避免短串落到 HC2 解析刷日志。
+		validKey := req.AuthKey == "" ||
+			(strings.HasPrefix(req.AuthKey, "tskey-") && len(req.AuthKey) >= 20) ||
+			(!strings.HasPrefix(req.AuthKey, "tskey-") && validateAuthKey(req.AuthKey))
+		if !validKey {
+			writeJSON(w, map[string]any{"ok": false, "error": "机密不正确，请粘贴你自己 Tailscale 后台生成的 auth key（tskey-auth- 开头）"})
+			return
+		}
+		if !validateControlURL(req.ControlURL) {
+			writeJSON(w, map[string]any{"ok": false, "error": "控制面地址不正确，应为 https:// 开头或留空"})
+			return
+		}
+		needRestart := !snapshotUI().NeedActivation
+		if errMsg := saveAdminConfig(req.AuthKey, req.ControlURL); errMsg != "" {
+			writeJSON(w, map[string]any{"ok": false, "error": errMsg})
+			return
+		}
+		// 任一通道配置成功都永久关闭无令牌窗口（本进程内）。
+		markFirstConfigUsed()
+		mode := "令牌"
+		if !viaToken {
+			mode = "无令牌首次配置"
+		}
+		log.Printf("lan admin config saved via %s (from %s)", mode, srcIP)
+		addOp("管理员通过局域网下发了组网配置（" + mode + "，来源 " + srcIP.String() + "）")
+		writeJSON(w, map[string]any{
+			"ok": true, "hostname": discoveryHostname(),
+			"configured": true, "need_activation": false,
+			"first_config": !viaToken, "restart_required": needRestart,
+			"admin": adminStatus(),
+		})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
 var chatLANOnce sync.Once
 
 // startChatLAN 在 :8766 提供聊天接口，覆盖本机（127.0.0.1:8766，APK 本机 agent）
-// 与局域网（小主机局域网IP:8766，家人手机直连）。只暴露聊天与最小健康检查，
-// 不暴露 /exec 等远程控制接口；聊天接口仍需成员/配对令牌鉴权。
+// 与局域网（小主机局域网IP:8766，家人手机直连）。只暴露聊天、发现/健康检查
+// 与管理员下发配置，不暴露 /exec 等远程控制接口；聊天接口仍需成员/配对令牌
+// 鉴权，/health 与 /api/discover 只回识别信息（无机密）供扫描认机器。
 func startChatLAN() {
 	chatLANOnce.Do(func() {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-			writeJSON(w, map[string]any{"ok": true})
+			info := buildDiscoveryInfo("")
+			writeJSON(w, map[string]any{
+				"ok": true, "service": info.Service, "hostname": info.Hostname,
+				"version": info.Version, "os": info.OS, "arch": info.Arch,
+				"chat_port": info.ChatPort, "discovery_port": info.DiscoveryPort,
+				"configured": info.Configured, "need_activation": info.NeedActivation,
+			})
 		})
+		mux.HandleFunc("/api/discover", handleDiscover)
+		mux.HandleFunc("/api/admin/config", handleLANAdminConfig)
 		mux.HandleFunc("/api/messages", handleChatMessages)
 		mux.HandleFunc("/api/members", handleChatMembers)
 		mux.HandleFunc("/api/media", handleChatMedia)

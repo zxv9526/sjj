@@ -4,14 +4,17 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -370,7 +373,187 @@ func resolveTargetDisk(requested string, disks []diskInfo) (string, string) {
 	return targetDisk, ""
 }
 
-func buildDebianPreseed(mirrorHost, username, password, targetDisk string) string {
+// debianAgentOptions 描述刷好 Debian 后 agent 的自动回连方式。
+// CarryOver=true（默认）时把当前 hostname/token/tailscale.json 预置进
+// 目标系统状态目录，Debian 开机后 agent 用客户自己的 Tailscale 以同一
+// hostname 回连、配对令牌不变；false 时不把任何机密写进 preseed，
+// 新系统开机后需重新配置组网并生成新配对码。
+type debianAgentOptions struct {
+	URL       string // Linux agent 二进制下载地址，空 = 开机后手动安装
+	SHA256    string // agent 二进制的 64 位 hex SHA256（URL 非空时必填）
+	CarryOver bool
+	Hostname  string          // 仅 CarryOver 时使用
+	Token     string          // 仅 CarryOver 时使用
+	Config    tailscaleConfig // 仅 CarryOver 时使用（auth_key/control_url/remote_assist）
+}
+
+func b64(s string) string {
+	if s == "" {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString([]byte(s))
+}
+
+// buildFirstbootScript 生成目标系统首次开机执行的脚本。所有可变值
+// （含机密）都以 base64 嵌入，避免 shell 转义问题；脚本文件在目标
+// 系统上为 0700（root），机密不出现在日志中。脚本幂等：成功后写
+// .firstboot-done 标记，之后开机直接退出、不再下载；失败退出非零，
+// 由 systemd Restart=on-failure 与下次开机重试。
+func buildFirstbootScript(opts debianAgentOptions) string {
+	carry := "0"
+	hostname, tok, cfgJSON := "", "", ""
+	if opts.CarryOver {
+		carry = "1"
+		hostname, tok = opts.Hostname, opts.Token
+		if b, err := json.Marshal(opts.Config); err == nil {
+			cfgJSON = string(b)
+		}
+	}
+	script := `#!/bin/sh
+# family-nas first boot: install agent binary and restore carried-over
+# identity/config so the agent reconnects on the customer's own tailnet
+# with the same hostname and pairing token. Idempotent; safe to re-run.
+# Embedded values are base64; this file must stay 0700 (root only).
+set -eu
+STATE_DIR=/var/lib/family-nas-agent
+DONE_MARKER="$STATE_DIR/.firstboot-done"
+AGENT_BIN=/usr/local/bin/family-nas-agent
+AGENT_URL_B64='__AGENT_URL_B64__'
+AGENT_SHA256='__AGENT_SHA256__'
+CARRY_OVER=__CARRY_OVER__
+HOSTNAME_B64='__HOSTNAME_B64__'
+TOKEN_B64='__TOKEN_B64__'
+TAILSCALE_JSON_B64='__TAILSCALE_JSON_B64__'
+
+log() { echo "family-nas-firstboot: $*"; }
+decode() { printf %s "$1" | base64 -d; }
+write_secret_file() {
+	# $1 = path, $2 = base64 content; empty content leaves file untouched.
+	[ -n "$2" ] || return 0
+	tmp="$1.tmp.$$"
+	umask 077
+	decode "$2" > "$tmp"
+	chmod 0600 "$tmp"
+	mv -f "$tmp" "$1"
+}
+
+mkdir -p "$STATE_DIR"
+chmod 0700 "$STATE_DIR"
+if [ -f "$DONE_MARKER" ]; then
+	log "already done, nothing to do"
+	exit 0
+fi
+
+# Restore identity/config first, so it survives even if the download
+# below fails and has to be retried (or the agent is installed manually).
+if [ "$CARRY_OVER" = "1" ]; then
+	write_secret_file "$STATE_DIR/hostname" "$HOSTNAME_B64"
+	write_secret_file "$STATE_DIR/token" "$TOKEN_B64"
+	write_secret_file "$STATE_DIR/tailscale.json" "$TAILSCALE_JSON_B64"
+	log "restored hostname/token/tailscale.json into $STATE_DIR (0600)"
+else
+	log "carry-over disabled; agent will generate a new hostname/token and needs Tailscale config on first run"
+fi
+
+if [ -z "$AGENT_URL_B64" ]; then
+	log "no agent_url was provided at install time; config is in place but the agent binary must be installed manually to $AGENT_BIN (see deploy/family-nas-agent.service), then: systemctl enable --now family-nas-agent"
+	touch "$STATE_DIR/.firstboot-manual-agent"
+	chmod 0600 "$STATE_DIR/.firstboot-manual-agent"
+	touch "$DONE_MARKER"
+	chmod 0600 "$DONE_MARKER"
+	exit 0
+fi
+
+AGENT_URL=$(decode "$AGENT_URL_B64")
+tmp=$(mktemp /usr/local/bin/.family-nas-agent.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+log "downloading agent binary"
+curl -fL --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 600 -o "$tmp" "$AGENT_URL"
+echo "$AGENT_SHA256  $tmp" | sha256sum -c - > /dev/null
+chmod 0755 "$tmp"
+mv -f "$tmp" "$AGENT_BIN"
+trap - EXIT
+log "agent binary installed and sha256 verified"
+
+cat > /etc/systemd/system/family-nas-agent.service <<'UNIT_EOF'
+[Unit]
+Description=Family NAS agent
+After=network-online.target
+Wants=network-online.target
+[Service]
+StateDirectory=family-nas-agent
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/family-nas-agent -state /var/lib/family-nas-agent
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+chmod 0644 /etc/systemd/system/family-nas-agent.service
+systemctl daemon-reload
+systemctl enable family-nas-agent.service
+systemctl restart family-nas-agent.service
+touch "$DONE_MARKER"
+chmod 0600 "$DONE_MARKER"
+log "done; family-nas-agent enabled and started"
+`
+	r := strings.NewReplacer(
+		"__AGENT_URL_B64__", b64(opts.URL),
+		"__AGENT_SHA256__", strings.ToLower(strings.TrimSpace(opts.SHA256)),
+		"__CARRY_OVER__", carry,
+		"__HOSTNAME_B64__", b64(hostname),
+		"__TOKEN_B64__", b64(tok),
+		"__TAILSCALE_JSON_B64__", b64(cfgJSON),
+	)
+	return r.Replace(script)
+}
+
+const firstbootUnit = `[Unit]
+Description=Family NAS first-boot agent install
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=!/var/lib/family-nas-agent/.firstboot-done
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/family-nas-firstboot.sh
+Restart=on-failure
+RestartSec=30
+[Install]
+WantedBy=multi-user.target
+`
+
+var longBase64Re = regexp.MustCompile(`[A-Za-z0-9+/=]{80,}`)
+
+// maskPreseedPreview 生成可回显的 preseed 预览：密码、token、auth key
+// 明文一律打码，late_command 里的长 base64 块（firstboot 脚本/单元，
+// 内含机密的 base64 编码）整段打码，防止解码还原。
+func maskPreseedPreview(preseed string, secrets ...string) string {
+	out := preseed
+	for _, s := range secrets {
+		if s != "" {
+			out = strings.ReplaceAll(out, s, "***")
+		}
+	}
+	return longBase64Re.ReplaceAllString(out, "***")
+}
+
+func buildDebianPreseed(mirrorHost, username, password, targetDisk string, agentOpts debianAgentOptions) string {
+	// firstboot 脚本与 systemd 单元以 base64 嵌入 late_command，在目标
+	// 系统内解码落盘（目标系统 coreutils 必有 base64），避免 preseed
+	// 里的 shell 转义；整行长度为数 KB，d-i sh 可承受。脚本含机密
+	// （carry-over 时），落盘 umask 077 + chmod 0700，仅 root 可读。
+	scriptB64 := b64(buildFirstbootScript(agentOpts))
+	unitB64 := b64(firstbootUnit)
+	lateCommand := "in-target systemctl enable ssh" +
+		"; in-target mkdir -p /srv/nas /srv/immich/library /srv/immich/postgres /srv/chat /usr/local/sbin /etc/systemd/system /var/lib/family-nas-agent" +
+		"; in-target chmod 0700 /var/lib/family-nas-agent" +
+		"; in-target chown -R 1000:1000 /srv/nas /srv/chat" +
+		"; in-target sh -c 'echo family-nas > /etc/family-nas-marker'" +
+		"; in-target sh -c 'umask 077; printf %s " + scriptB64 + " | base64 -d > /usr/local/sbin/family-nas-firstboot.sh'" +
+		"; in-target chmod 0700 /usr/local/sbin/family-nas-firstboot.sh" +
+		"; in-target sh -c 'printf %s " + unitB64 + " | base64 -d > /etc/systemd/system/family-nas-firstboot.service'" +
+		"; in-target chmod 0644 /etc/systemd/system/family-nas-firstboot.service" +
+		"; in-target systemctl enable family-nas-firstboot.service"
 	return fmt.Sprintf(`#_preseed_V1
 d-i debian-installer/language string en
 d-i debian-installer/country string CN
@@ -411,9 +594,9 @@ tasksel tasksel/first multiselect standard, ssh-server
 d-i pkgsel/include string openssh-server sudo curl ca-certificates
 d-i grub-installer/only_debian boolean true
 d-i grub-installer/bootdev string %s
-d-i preseed/late_command string in-target systemctl enable ssh; in-target mkdir -p /srv/nas /srv/immich/library /srv/immich/postgres /srv/chat; in-target chown -R 1000:1000 /srv/nas /srv/chat; in-target sh -c 'echo family-nas > /etc/family-nas-marker'
+d-i preseed/late_command string %s
 d-i finish-install/reboot_in_progress note
-`, mirrorHost, username, password, password, targetDisk, targetDisk)
+`, mirrorHost, username, password, password, targetDisk, targetDisk, lateCommand)
 }
 
 type debianProgressWriter struct {
@@ -527,6 +710,13 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		InstructID   int    `json:"instruct_id"`
 		DryRun       bool   `json:"dry_run"`
 		TargetDisk   string `json:"target_disk"`
+		// AgentURL 为刷好 Debian 后首次开机下载的 Linux agent 二进制地址；
+		// 空表示开机后手动安装（firstboot 只预置配置并写 marker）。
+		AgentURL    string `json:"agent_url"`
+		AgentSHA256 string `json:"agent_sha256"`
+		// CarryOverConfig 默认 true：把当前 hostname/token/tailscale.json
+		// 带到新系统，agent 以同一 hostname、同一配对令牌回连。
+		CarryOverConfig *bool `json:"carry_over_config"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "bad request: invalid json", http.StatusBadRequest)
@@ -557,6 +747,23 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("bad request: valid 64-hex kernel_sha256 and initrd_sha256 required (see https://%s/debian/dists/bookworm/main/installer-amd64/current/images/SHA256SUMS)", req.MirrorHost), http.StatusBadRequest)
 		return
 	}
+	req.AgentURL = strings.TrimSpace(req.AgentURL)
+	req.AgentSHA256 = strings.ToLower(strings.TrimSpace(req.AgentSHA256))
+	if req.AgentURL != "" {
+		u, err := url.Parse(req.AgentURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			http.Error(w, "bad request: agent_url must be an http/https URL without embedded credentials", http.StatusBadRequest)
+			return
+		}
+		if !isValidSHA256Hex(req.AgentSHA256) {
+			http.Error(w, "bad request: valid 64-hex agent_sha256 required when agent_url is set", http.StatusBadRequest)
+			return
+		}
+	} else if req.AgentSHA256 != "" {
+		http.Error(w, "bad request: agent_sha256 requires agent_url", http.StatusBadRequest)
+		return
+	}
+	carryOver := req.CarryOverConfig == nil || *req.CarryOverConfig
 	if !guardRemote(w, "准备安装 Debian 系统") {
 		return
 	}
@@ -610,7 +817,19 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": false, "error": "生成密码失败"})
 		return
 	}
-	preseed := buildDebianPreseed(req.MirrorHost, username, password, targetDisk)
+	// 机密（auth key/token）只进 preseed 文件（0600）与目标系统状态
+	// 目录（0600），不进日志、不进响应明文；预览经 maskPreseedPreview
+	// 打码（含 base64 块整段打码）。
+	cfg := currentConfig()
+	agentOpts := debianAgentOptions{
+		URL:       req.AgentURL,
+		SHA256:    req.AgentSHA256,
+		CarryOver: carryOver,
+		Hostname:  snapshotUI().Hostname,
+		Token:     token,
+		Config:    cfg,
+	}
+	preseed := buildDebianPreseed(req.MirrorHost, username, password, targetDisk, agentOpts)
 	if req.DryRun {
 		setDebianState(debianInstallState{
 			State:      "dry_run_ok",
@@ -621,15 +840,20 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 			Username:   username,
 		})
 		writeJSON(w, map[string]any{
-			"ok":              true,
-			"state":           "dry_run_ok",
-			"precheck":        pre,
-			"preseed_preview": strings.ReplaceAll(preseed, password, "***"),
-			"kernel_url":      req.KernelURL,
-			"initrd_url":      req.InitrdURL,
-			"username":        username,
-			"password":        password,
-			"target_disk":     targetDisk,
+			"ok":                true,
+			"state":             "dry_run_ok",
+			"precheck":          pre,
+			"preseed_preview":   maskPreseedPreview(preseed, password, token, cfg.AuthKey),
+			"kernel_url":        req.KernelURL,
+			"initrd_url":        req.InitrdURL,
+			"agent_url":         req.AgentURL,
+			"carry_over":        carryOver,
+			"carry_over_config": carryOver,
+			// 只回显是否带了组网机密，不回显 auth key/token 明文。
+			"carry_over_has_auth_key": carryOver && cfg.AuthKey != "",
+			"username":                username,
+			"password":                password,
+			"target_disk":             targetDisk,
 		})
 		return
 	}
@@ -747,15 +971,18 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 	})
 	addOp("已完成 Debian 安装文件校验（待实机启用引导写入）")
 	writeJSON(w, map[string]any{
-		"ok":          true,
-		"state":       "staged",
-		"message":     msg,
-		"work_dir":    workDir,
-		"kernel_url":  req.KernelURL,
-		"initrd_url":  req.InitrdURL,
-		"username":    username,
-		"password":    password,
-		"target_disk": targetDisk,
-		"precheck":    pre,
+		"ok":                true,
+		"state":             "staged",
+		"message":           msg,
+		"work_dir":          workDir,
+		"kernel_url":        req.KernelURL,
+		"initrd_url":        req.InitrdURL,
+		"agent_url":         req.AgentURL,
+		"carry_over":        carryOver,
+		"carry_over_config": carryOver,
+		"username":          username,
+		"password":          password,
+		"target_disk":       targetDisk,
+		"precheck":          pre,
 	})
 }

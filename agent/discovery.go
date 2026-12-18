@@ -1,0 +1,377 @@
+package main
+
+// 局域网发现 + 管理员下发的前置状态。
+//
+// 发现方式以 UDP 广播为主：管理员/家人手机向 255.255.255.255:8767
+// （或子网广播地址）发魔数 "FAMILY_NAS_DISCOVER v1"（可带 nonce），
+// agent 单播回复一份不含任何机密的 JSON（绝不含配对令牌 token、
+// Tailscale auth key），手机据此拿到 hostname / chat_port / 是否已配置。
+//
+// 不引入新依赖、不用 mDNS：纯标准库手写 mDNS 应答要处理组播加入、
+// DNS 报文编解码与多网卡应答，收益有限；广播在家庭路由器上足够。
+// 若路由器开了 AP 隔离 / 广播被拦，广播与 mDNS 都会失效，此时靠
+// 子网扫描兜底：对同网段逐个 IP 探测 TCP :8766 的 GET /api/discover
+// （或 /health），返回同样的识别 JSON。两个入口共用 buildDiscoveryInfo。
+//
+// 管理员下发（chat.go 的 /api/admin/config）鉴权分两档：
+//   - 带正确 X-Agent-Token：任意时候可改配置；
+//   - 无令牌：仅当 agent 尚未配置 auth key、进程启动 2 小时内、
+//     且来源为私有 IP（或本机回环）时，允许首次配置一次，
+//     配置成功后窗口立即关闭。已配置过的机器永远不走无令牌通道。
+
+import (
+	"encoding/json"
+	"log"
+	"net"
+	"os"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	discoveryServiceName = "family-nas"
+	discoveryMagic       = "FAMILY_NAS_DISCOVER v1"
+	chatLANPort          = 8766
+	discoveryUDPPort     = 8767
+
+	// 请求包长上限：魔数 22 字节 + 可选 nonce，128 字节绰绰有余；
+	// 超长包直接丢弃，避免被当放大/反射流量利用。
+	maxDiscoveryRequestBytes = 128
+	maxDiscoveryNonceLen     = 64
+
+	// 限速防放大：回复（约 200+ 字节）比请求大，伪造源 IP 可被用来
+	// 反射打第三方。只回单播 + 同 IP 每秒限次 + 全局限次三重限制。
+	discoveryPerIPPerSec  = 5
+	discoveryGlobalPerSec = 100
+
+	// 无令牌首次配置窗口：进程启动后 2 小时内。
+	firstConfigWindow = 2 * time.Hour
+)
+
+// agentStartTime 在包初始化时记录，近似进程启动时刻（main 之前毫秒级）。
+var agentStartTime = time.Now()
+
+var (
+	discStateMu           sync.Mutex
+	discHostname          string
+	discInitialConfigured bool // 启动时已有机密（文件/环境/激活文件/tsnet 状态）
+	discFirstConfigUsed   bool // 无令牌首次配置已成功用过一次
+)
+
+// noteInitialConfigured 由 main 在暴露局域网接口前调用：auth key 可能来自
+// 环境变量/命令行/激活文件而不落在 tailscale.json 里，只看配置文件会把
+// 已配置的机器误判为可无令牌首次配置，必须把启动时的真实状态记下来。
+func noteInitialConfigured(configured bool) {
+	discStateMu.Lock()
+	discInitialConfigured = configured
+	discStateMu.Unlock()
+}
+
+// agentConfigured 判断 agent 是否已经有组网机密（任一来源）。
+func agentConfigured() bool {
+	if currentConfig().AuthKey != "" {
+		return true
+	}
+	discStateMu.Lock()
+	defer discStateMu.Unlock()
+	return discInitialConfigured || discFirstConfigUsed
+}
+
+func markFirstConfigUsed() {
+	discStateMu.Lock()
+	discFirstConfigUsed = true
+	discStateMu.Unlock()
+}
+
+func firstConfigUsed() bool {
+	discStateMu.Lock()
+	defer discStateMu.Unlock()
+	return discFirstConfigUsed
+}
+
+func discoveryHostname() string {
+	discStateMu.Lock()
+	h := discHostname
+	discStateMu.Unlock()
+	if h != "" {
+		return h
+	}
+	if h = snapshotUI().Hostname; h != "" {
+		return h
+	}
+	h, _ = os.Hostname()
+	return h
+}
+
+// discoveryInfo 是发现回复的全部字段：只有识别信息，绝不含 token/authkey。
+type discoveryInfo struct {
+	Service        string   `json:"service"`
+	Version        string   `json:"version"`
+	Hostname       string   `json:"hostname"`
+	OS             string   `json:"os"`
+	Arch           string   `json:"arch"`
+	ChatPort       int      `json:"chat_port"`
+	DiscoveryPort  int      `json:"discovery_port"`
+	Configured     bool     `json:"configured"`
+	NeedActivation bool     `json:"need_activation"`
+	LANIPs         []string `json:"lan_ips"`
+	Nonce          string   `json:"nonce,omitempty"`
+}
+
+func buildDiscoveryInfo(nonce string) discoveryInfo {
+	configured := agentConfigured()
+	return discoveryInfo{
+		Service:        discoveryServiceName,
+		Version:        displayVersion(),
+		Hostname:       discoveryHostname(),
+		OS:             runtime.GOOS,
+		Arch:           runtime.GOARCH,
+		ChatPort:       chatLANPort,
+		DiscoveryPort:  discoveryUDPPort,
+		Configured:     configured,
+		NeedActivation: !configured,
+		LANIPs:         cachedLANIPs(),
+		Nonce:          nonce,
+	}
+}
+
+// lanIPs 列本机私有 IPv4（10/8、172.16/12、192.168/16）。
+// 不含回环、链路本地与 100.64/10（Tailscale CGNAT 段不是局域网地址，
+// IsPrivate 本就不含它），避免把组网地址当局域网地址报出去。
+func lanIPs() []string {
+	out := []string{}
+	seen := map[string]bool{}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return out
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			ip4 := ip.To4()
+			if ip4 == nil || !ip4.IsPrivate() {
+				continue
+			}
+			s := ip4.String()
+			if !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return string(net.ParseIP(out[i]).To4()) < string(net.ParseIP(out[j]).To4())
+	})
+	return out
+}
+
+var (
+	lanIPsMu    sync.Mutex
+	lanIPsCache []string
+	lanIPsAt    time.Time
+)
+
+// cachedLANIPs 缓存网卡枚举结果 15 秒：发现请求可达每秒上百次，
+// 每次枚举网卡既慢又无必要；IP 变化后最多 15 秒刷新。
+func cachedLANIPs() []string {
+	lanIPsMu.Lock()
+	defer lanIPsMu.Unlock()
+	if lanIPsCache == nil || time.Since(lanIPsAt) > 15*time.Second {
+		lanIPsCache = lanIPs()
+		lanIPsAt = time.Now()
+	}
+	// 返回副本，调用方改动不污染缓存。
+	return append([]string{}, lanIPsCache...)
+}
+
+// parseDiscoveryRequest 解析发现请求：魔数本身，或魔数 + 空格 + nonce
+// （nonce 也可写成 nonce=xxx）。nonce 只允许 [A-Za-z0-9_-]{1,64}，
+// 会原样回显在回复里供发送方对号，其余格式一律丢弃。
+func parseDiscoveryRequest(b []byte) (nonce string, ok bool) {
+	if len(b) == 0 || len(b) > maxDiscoveryRequestBytes {
+		return "", false
+	}
+	s := strings.TrimSpace(string(b))
+	if s == discoveryMagic {
+		return "", true
+	}
+	rest, found := strings.CutPrefix(s, discoveryMagic+" ")
+	if !found {
+		return "", false
+	}
+	nonce = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rest), "nonce="))
+	if nonce == "" || len(nonce) > maxDiscoveryNonceLen {
+		return "", false
+	}
+	for _, c := range nonce {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return "", false
+		}
+	}
+	return nonce, true
+}
+
+// ---------- 限速（固定 1 秒窗口） ----------
+
+type rateWindow struct {
+	start time.Time
+	count int
+}
+
+func (w *rateWindow) allow(now time.Time, limit int) bool {
+	if now.Sub(w.start) >= time.Second {
+		w.start, w.count = now, 0
+	}
+	if w.count >= limit {
+		return false
+	}
+	w.count++
+	return true
+}
+
+type discoveryRateLimiter struct {
+	mu     sync.Mutex
+	perIP  map[string]*rateWindow
+	global rateWindow
+}
+
+func newDiscoveryRateLimiter() *discoveryRateLimiter {
+	return &discoveryRateLimiter{perIP: map[string]*rateWindow{}}
+}
+
+func (l *discoveryRateLimiter) allow(ip string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// 防伪造源 IP 把 map 撑爆：过大时先清过期窗口，仍过大则拒绝新 IP。
+	if len(l.perIP) > 4096 {
+		for k, w := range l.perIP {
+			if now.Sub(w.start) >= time.Second {
+				delete(l.perIP, k)
+			}
+		}
+	}
+	w, exists := l.perIP[ip]
+	if !exists {
+		if len(l.perIP) > 8192 {
+			return false
+		}
+		w = &rateWindow{}
+		l.perIP[ip] = w
+	}
+	if !w.allow(now, discoveryPerIPPerSec) {
+		return false
+	}
+	return l.global.allow(now, discoveryGlobalPerSec)
+}
+
+// ---------- UDP 广播发现服务 ----------
+
+var discoveryOnce sync.Once
+
+// startDiscovery 启动 UDP :8767 广播发现。监听失败只记日志不阻塞主流程
+// （端口被占时仍可靠子网扫描 /api/discover 兜底）。
+func startDiscovery(hostname string) {
+	discoveryOnce.Do(func() {
+		discStateMu.Lock()
+		discHostname = hostname
+		discStateMu.Unlock()
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: discoveryUDPPort})
+		if err != nil {
+			log.Printf("discovery listen udp :%d failed: %v", discoveryUDPPort, err)
+			return
+		}
+		_ = conn.SetReadBuffer(64 << 10)
+		log.Printf("discovery listening on udp :%d", discoveryUDPPort)
+		go serveDiscovery(conn)
+	})
+}
+
+func serveDiscovery(conn *net.UDPConn) {
+	limiter := newDiscoveryRateLimiter()
+	buf := make([]byte, 512) // 大于请求上限，用于识别并丢弃超长包
+	consecutiveErrs := 0
+	for {
+		n, src, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			// Windows 上向已关闭端口回包后，下一次读可能报
+			// WSAECONNRESET，这类瞬时错误不能让发现服务退出。
+			consecutiveErrs++
+			if consecutiveErrs > 100 {
+				log.Printf("discovery serve stopped: %v", err)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		consecutiveErrs = 0
+		if src == nil || src.IP == nil || src.Port == 0 ||
+			src.IP.IsMulticast() || src.IP.IsUnspecified() ||
+			src.IP.Equal(net.IPv4bcast) {
+			continue
+		}
+		nonce, ok := parseDiscoveryRequest(buf[:n])
+		if !ok {
+			continue
+		}
+		if !limiter.allow(src.IP.String(), time.Now()) {
+			continue
+		}
+		reply, err := json.Marshal(buildDiscoveryInfo(nonce))
+		if err != nil {
+			continue
+		}
+		// 只单播回请求方，绝不广播回复（防放大、也避免全网段收到）。
+		_, _ = conn.WriteToUDP(reply, src)
+	}
+}
+
+// ---------- 无令牌首次配置窗口 ----------
+
+// isPrivateSourceIP 判断来源是否为局域网私有 IP；本机回环一并放行
+// （本机进程本就能访问 127.0.0.1:18080 本地管理员页，不构成新增暴露）。
+// 100.64/10（Tailscale）不算私有，组网对端无令牌不能首次配置。
+func isPrivateSourceIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	return ip.IsPrivate() || ip.IsLoopback()
+}
+
+// remoteAddrIP 从 RemoteAddr 取来源 IP。只认 TCP 连接的真实对端，
+// 不看 X-Forwarded-For 等转发头，防伪造私有来源。
+func remoteAddrIP(remoteAddr string) net.IP {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	return net.ParseIP(strings.Trim(host, "[]"))
+}
+
+// firstConfigAllowed 是无令牌首次配置的全部条件（纯函数，便于测试）：
+// 未配置、未用过、进程启动 2 小时内、来源为私有 IP，缺一不可。
+func firstConfigAllowed(now, start time.Time, configured, used bool, ip net.IP) bool {
+	if configured || used {
+		return false
+	}
+	if now.Before(start) || !now.Before(start.Add(firstConfigWindow)) {
+		return false
+	}
+	return isPrivateSourceIP(ip)
+}

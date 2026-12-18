@@ -51,20 +51,35 @@
        "initrd_sha256": "<来自同镜像站 images/SHA256SUMS 的 64 位哈希>",
        "target_disk": "/dev/nvme0n1",
        "instruct_id": 3,
-       "dry_run": false
+       "dry_run": false,
+       "agent_url": "https://example.com/releases/family-nas-agent-linux-amd64",
+       "agent_sha256": "<Linux agent 二进制的 64 位哈希>",
+       "carry_over_config": true
      }
      ```
+     - `agent_url` / `agent_sha256`：刷好 Debian 后首次开机下载的 Linux agent 二进制地址与校验哈希。`agent_url` 非空时必须是 http/https（不接受内嵌账号密码的 URL）且 `agent_sha256` 必须为 64 位 hex，否则 400；`agent_url` 为空表示开机后手动装 agent（firstboot 只预置配置与 marker 并写日志说明），此时不接受单独传 `agent_sha256`。
+     - `carry_over_config`：默认 `true`。把当前 hostname、配对 token 与 `tailscale.json`（客户自己的 `auth_key`/`control_url`/`remote_assist`）预置进新系统状态目录，Debian 开机后 agent 以同一 hostname、同一配对令牌、用客户自己的 Tailscale 回连。传 `false` 时不把任何机密写进 preseed，新系统需重新配置组网并生成新配对码。
+     - `dry_run: true` 响应含 `agent_url`、`carry_over`/`carry_over_config` 与 `carry_over_has_auth_key`（只回显是否带了机密）；`preseed_preview` 中密码、token、auth key 明文与 late_command 的长 base64 块（内含机密编码）一律打码，响应不回显 auth key/token 明文。
    - 执行步骤：
      1. 再次运行前置安全校验；不满足直接拒绝并更新状态。
      2. 校验 `instruct_id` 对应的 `danger: true` 弹窗已由客户确认（`acked == true`）。
      3. 按 `detect` 的 `DiskStyle` 总线类型（`NVMe` -> `/dev/nvme0n1`，`SATA/ATA` -> `/dev/sda`；多盘或 `USB` 盘必须由客服显式传入 `target_disk` 并校验证匹配，防装错盘）。
-     4. 生成 `preseed.cfg`（锁定语言/地区避免交互卡住、启用 `hw-detect/load_firmware` 与 `apt-setup/non-free-firmware`、创建随机强密码 `nas` 用户并禁用 root 密码登录、清理旧 LVM/MD 后按 `target_disk` 整盘分区、预装 `openssh-server sudo curl ca-certificates`）。
+     4. 生成 `preseed.cfg`（锁定语言/地区避免交互卡住、启用 `hw-detect/load_firmware` 与 `apt-setup/non-free-firmware`、创建随机强密码 `nas` 用户并禁用 root 密码登录、清理旧 LVM/MD 后按 `target_disk` 整盘分区、预装 `openssh-server sudo curl ca-certificates`）。`late_command` 除开 ssh、建 `/srv/*` 目录外，还把 firstboot 脚本与 systemd oneshot 单元以 base64 嵌入、在目标系统内解码落盘（见第 3 节回连流程）；preseed 文件权限 0600，机密只进该文件与目标系统状态目录，不进日志/响应。
      5. 下载内核/initrd 到工作目录并严格校验 SHA256（缺哈希拒绝），实时同步进度到 `/install/debian/status` 与客户界面，支持客户“暂停远程控制”立即中断。
      6. `dry_run: true` 时仅生成预览并返回，不下载不写盘；正式模式当前停在 `staged` 暂存校验完成状态，待 Windows 测试机实测后再启用 cpio 追加、ESP 写入与一次性 BCD/重启。
 3. `GET /install/debian/status`
    - 返回当前刷机阶段（`idle` / `checking` / `downloading` / `preparing_esp` / `awaiting_confirm` / `rebooting` / `error`）及详细日志摘要，并同步到 `/uistatus` 让客户页面实时可见。
 
-## 3. 失败恢复与 U 盘救援方案
+## 3. Debian 侧 agent 回连流程（配置延续）
+
+1. **preseed 落盘**：`late_command` 在目标系统写入 `/usr/local/sbin/family-nas-firstboot.sh`（0700，root；carry-over 时内含 hostname/token/`tailscale.json` 的 base64 编码）与 `/etc/systemd/system/family-nas-firstboot.service`（oneshot，`WantedBy=multi-user.target`，已 `systemctl enable`），并建 `/var/lib/family-nas-agent`（0700）。脚本与单元以 base64 嵌入 preseed、在目标系统内用 coreutils `base64 -d` 解码，避免 preseed 里的 shell 转义；整行数 KB。
+2. **首次开机**：firstboot 先把 carry-over 的 `hostname`/`token`/`tailscale.json` 写进 `/var/lib/family-nas-agent/`（0600），再按 `agent_url` 用 curl 下载 agent 到 `/usr/local/bin/family-nas-agent` 并校验 `agent_sha256`，写 `/etc/systemd/system/family-nas-agent.service`（`StateDirectory=family-nas-agent`、`StateDirectoryMode=0700`、`ExecStart` 带 `-state /var/lib/family-nas-agent` 且**不带 `-hostname`**，以便读持久 hostname 文件、`Restart=always`），`daemon-reload` 后 enable 并 restart。
+3. **回连**：agent 读状态目录的 `tailscale.json` 用客户自己的 auth key/control 入网，读 `hostname` 文件以刷机前同一 hostname 出现，读 `token` 文件配对令牌不变，客服无需重新配对。前提：客户机密须为 **Reusable**（tsnet 节点状态不延续，Debian 侧是新节点注册；一次性 key 会导致回连失败，需重新下发）；Tailscale 后台若留有旧同名设备，新设备名可能被加后缀，删旧设备即可。carry-over 只延续已保存到 `tailscale.json` 的配置，经环境变量/激活文件注入而未保存的 auth key 不会带过去（`carry_over_has_auth_key=false` 时注意）。
+4. **幂等与重试**：脚本可重复执行；成功后写 `/var/lib/family-nas-agent/.firstboot-done`，之后开机直接退出、不再下载（单元另有 `ConditionPathExists` 跳过）。下载/校验/启动失败时脚本非零退出，oneshot 单元 `Restart=on-failure`（30 秒）重试，下次开机也会再试；配置在下载前已落盘，失败不丢身份。
+5. **无 `agent_url`**：脚本只写 carry-over 配置与 `.firstboot-manual-agent` marker，日志说明需手动把 agent 装到 `/usr/local/bin/family-nas-agent` 并按 `deploy/family-nas-agent.service` 启用服务，然后写 done 标记退出，不反复重试。
+6. **机密边界**：auth key/token 只出现在 preseed 文件（0600）、目标系统 firstboot 脚本（0700）与状态目录文件（0600）中；日志只记动作不记机密与完整下载 URL，接口响应与 `preseed_preview` 打码（见第 2 节）。
+
+## 4. 失败恢复与 U 盘救援方案
 
 - **情况 A：下载/校验/准备引导阶段失败**：尚未改动 ESP 或未触发重启，Windows 原系统完全无损，清理临时文件后即可重试。
 - **情况 B：重启后未进入 Debian 安装器（回退或卡在引导菜单）**：
@@ -75,6 +90,6 @@
     2. 插上小主机并按开机快捷键从 U 盘引导完成基础安装；
     3. 按 `deploy/family-nas-agent.service` 恢复 `family-nas-agent-linux` 回连，或人工远程完成余下配置。
 
-## 4. 验收前约定
+## 5. 验收前约定
 
 - 在没有真实 Windows 小主机测试环境前，可先实现 `/install/debian/check` 与 `dry_run: true` 逻辑；涉及 `mountvol /S`、`bcdedit` 写入和 `shutdown /r` 的实机切换步骤，必须在测试小主机实测通过后才对外启用。

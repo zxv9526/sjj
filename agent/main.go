@@ -131,13 +131,17 @@ func main() {
 	defer cleanupSingleInstance()
 	token = loadOrCreateToken(*stateDir)
 	initChat(*stateDir)
-	startChatLAN() // 局域网/本机聊天接口 :8766（令牌鉴权），与 tailnet :8765 并行
+	// 先定身份与配置状态再暴露局域网接口，避免发现回复/首次配置窗口
+	// 在状态未就绪时把已配置机器误报为未配置。
 	setUIIdentity(*hostname, token)
 	needActivation := *authKey == "" && !hasTsnetState(*stateDir)
+	noteInitialConfigured(!needActivation)
 	if needActivation {
 		setUINeedActivation(true, "等待管理员配置 Tailscale 机密（设置→管理员选项）")
 	}
-	startUI() // 本地 UI 全平台启动（APK 轮询 127.0.0.1:18080/uistatus）；自动开浏览器只限 Windows，见 ui.go
+	startChatLAN()            // 局域网/本机聊天接口 :8766（令牌鉴权），与 tailnet :8765 并行
+	startDiscovery(*hostname) // UDP 广播发现 :8767，管理员手机找机器/下发配置用
+	startUI()                 // 本地 UI 全平台启动（APK 轮询 127.0.0.1:18080/uistatus）；自动开浏览器只限 Windows，见 ui.go
 	for needActivation {
 		cfg := <-activationCh
 		*authKey, *controlURL = cfg.AuthKey, cfg.ControlURL
