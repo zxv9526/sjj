@@ -1,0 +1,31 @@
+# 在 GitHub Codespaces 里跑 Windows 10，测试仓库构建出的 exe。
+# 用法见同目录 README.md。首次启动会下载 Windows 镜像并自动安装，需等十几分钟。
+services:
+  windows:
+    image: dockurr/windows
+    container_name: windows
+    environment:
+      # 轻量选 Windows 10（dockurr 的取值是 "10"，不是 "win10"）
+      VERSION: "10"
+      RAM_SIZE: "4G"
+      CPU_CORES: "2"
+      DISK_SIZE: "32G"
+    devices:
+      - /dev/kvm
+      - /dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    ports:
+      # 8006：浏览器网页桌面（noVNC，无密码，Codespaces 端口务必保持 Private）
+      - "8006:8006"
+      # 3389：RDP 远程桌面
+      - "3389:3389/tcp"
+      - "3389:3389/udp"
+    volumes:
+      # Windows 系统盘数据，删掉此目录等于重装系统
+      - ./storage:/storage
+      # 共享目录：把 Actions 构建产物里的 exe 放进 codespaces-windows/shared/，
+      # 在 Windows 桌面会出现 Shared 文件夹（也是 Z: 盘），双击即可测试。
+      - ./shared:/shared
+    restart: "no"
+    stop_grace_period: 2m
