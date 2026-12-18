@@ -1,0 +1,86 @@
+家庭 NAS / 私聊小主机（含 phone-root）项目代码审查与完善建议
+====================================================================
+
+说明：本建议基于全仓源码梳理生成，重点关注构建发布、安全风险、跨平台运行及对照 PLAN.md / phone-root/README.md 的落地差距。
+
+
+一、关于“能否用开发服务器通过 Tailscale 连接”
+--------------------------------------------------------------------
+结论：不能（也不适合在该环境运行）。
+原因：
+1. 容器与网络限制：AI Studio 开发服务器运行在受限的无状态容器中，仅开放出站 HTTP(S) 与 3000 端口的 HTTP 入口，没有完整的 TUN/WireGuard 虚拟网卡权限；容器休眠后磁盘数据会被清空，无法持久化 tsnet 的 tailscaled.state 节点状态与配对 token。
+2. 硬件与工具链缺失：容器内既没有 Go 编译环境与 Android SDK，也无法访问客户的本地 Windows/Linux 硬件环境或 USB 连接的手机（adb/fastboot）。
+3. 正确使用方式：tsnet agent 应运行在客户机（Windows/Linux）端，客服/Muse 控制端通过自身的 Tailscale/Headscale 节点访问客户机 8765 端口。
+
+
+二、高优先级 Bug（直接影响构建与发包）
+--------------------------------------------------------------------
+1. GitHub Actions 工作流配置重复且 phone-root-agent.exe 构建错误
+   - 现状：仓库同时存在 .github/workflows/build.yml（实际触发）和 github/workflows/build.yml（少了前导点、不生效的副本）。
+   - 问题：.github/workflows/build.yml 第 19 行直接执行 `cp ../family-nas-agent.exe ../phone-root-agent.exe`，并没有编译 phone-root/agent 目录。这会导致发布出去的 phone-root-agent.exe 实际上是家庭 NAS 程序，缺少 /phone/detect、/phone/status 接口以及 adb/fastboot 检查逻辑。
+   - 建议：修正 .github/workflows/build.yml，从 phone-root/agent 独立编译 phone-root-agent.exe，并删除无效的 github/workflows/build.yml。
+
+2. tools/make_customer_exe.py 与 phone-root 的激活码标记不匹配
+   - 现状：agent/main.go 第 302 行查找 `\nFAMILY_NAS_ACTIVATION:`；phone-root/agent/main.go 第 304 行查找 `\nPHONE_ROOT_ACTIVATION:`。
+   - 问题：tools/make_customer_exe.py 第 18 行写死了 `marker = b"\nFAMILY_NAS_ACTIVATION:"`，导致该脚本无法为 phone-root-agent.exe 成功注入 HC2 激活码。
+   - 建议：在 make_customer_exe.py 中增加目标类型参数（如 nas / phone-root），分别写入对应 marker，或统一两侧的标记格式。
+
+3. go.mod 中的 Go 版本号异常
+   - 现状：agent/go.mod 与 phone-root/agent/go.mod 第 3 行声明为 `go 1.27.4`（配合未来日期的依赖版本）。
+   - 问题：在标准 CI 或本地构建环境下会因工具链版本不匹配而报错。
+   - 建议：核实并调整为实际稳定可用的 Go 版本与 tailscale.com 依赖版本。
+
+
+三、安全、认证与连接健壮性建议
+--------------------------------------------------------------------
+1. 移除公用安装包内嵌的 embeddedAuthKey
+   - 现状：.github/workflows/build.yml 通过 `-ldflags "-X main.embeddedAuthKey=${{ secrets.TS_AUTHKEY }}"` 把授权密钥直接编进可下载的 exe 二进制里。
+   - 风险：任何拿到 exe 的用户都可以通过反编译或字符串提取直接获取该 Key，从而随意将任意机器接入你的 Tailnet。
+   - 建议：取消公用内置 Key，统一改用“按订单签发、带有效期与最小 ACL Tag 权限的一次性 HC2 激活码”，通过 make_customer_exe.py 按客户嵌入或由用户在界面粘贴。
+
+2. 为 HC2 激活码补充 controlURL 字段，并增加连接失败后的重试/重填机制
+   - 现状：parseHC2 目前仅解析 `{"authKey": "..."}`。在 Windows 首次运行若输入激活码后 srv.Up(ctx) 超时或失败，主流程会进入 `select {}` 死等，界面无法退回重输激活码或点击重试。
+   - 建议：
+     (a) 在 HC2 JSON 中支持可选字段 controlURL，方便未来无需重编译 exe 即可切换自建 Headscale 控制面；
+     (b) 当 tsnet 连接失败时，允许用户在本地网页 UI 上重新粘贴新激活码或触发重试，而不是只能关闭程序重开。
+
+3. 补齐“客户随时关闭远程控制”开关与操作审计展示
+   - 现状：PLAN.md 明确要求“命令日志、客户可随时关闭远程”。目前仅在后端打了 log.Printf 日志，客户无法在界面上看到远程执行过什么操作，也没有一键暂停/断开远程连接的开关。
+   - 建议：在 ui.go 界面增加“暂停/断开远程访问”按钮，并展示脱敏后的最近操作摘要与连接状态。
+
+4. 本地 Web UI（127.0.0.1:18080）的交互与安全细节
+   - 现状：客户复制配对码后，页面上的主按钮一直显示为禁用的“确认安装（等待客服检测）”；另外 /activate 与 /instruct/ack 缺少同源/CSRF 校验。
+   - 建议：让界面状态与实际流程阶段（等待连接 → 等待检测 → 检测完成 → 等待弹窗确认）联动，并在本地 POST 接口增加基础来源校验与防误触机制。
+
+
+四、功能落地差距（对照 PLAN.md 与 phone-root/README.md）
+--------------------------------------------------------------------
+1. Windows 管理员权限（UAC）与硬件检测脚本完善（agent/detect.go）
+   - 现状：Confirm-SecureBootUEFI、Get-BitLockerVolume 以及后续修改 BCD 启动项都需要管理员权限。目前程序未申请 UAC 提权，且脚本第一行使用 `$ErrorActionPreference='SilentlyContinue'`，权限不足时会静默返回空或 unknown，容易误导后续刷机判断。
+   - 建议：
+     (a) 为 Windows exe 嵌入管理员权限 manifest（或启动时检测权限并在界面明确提示“请右键以管理员身份运行”）；
+     (b) 将检测输出由纯文本 KEY=VALUE 改为结构化 JSON，避免设备名称含空格/换行引起解析异常；
+     (c) 补充关键刷机前检测项：系统盘剩余空间（是否够下载 Debian 镜像）、当前联网方式是有线还是 Wi-Fi（关系到 preseed 自动联网）、是否开启快速启动/休眠、ESP 分区大小与精准磁盘编号。
+
+2. android/ 目录目前仅为空壳
+   - 现状：android/app/src/main/java/com/familynas/agent/MainActivity.java 仅有 9 行静态 TextView 提示，未集成编译出的 family-nas-agent-android-arm64，也没有展示动态配对码与激活页面。
+   - 建议：如果目标用户不需要装 Termux 手动运行二进制，需要将 Go agent 打包进 APK（例如作为资产/库文件随前台 Service 启动），并在 Activity 中嵌入 WebView 或原生界面对接本地端口状态。
+
+3. phone-root 缺少固件校验、分区备份管理与进度接口（phone-root/agent/phone.go）
+   - 现状：目前仅有 /phone/status 与 /phone/detect，固件下载、SHA256 校验、backup/ 原厂镜像备份与刷机进度提示完全依赖通用 /exec 拼接命令，面对大文件下载易触及 10 分钟超时或 1MB 输出截断限制。
+   - 建议：增加专用的异步任务/下载进度与校验端点，并将进度同步到客户本地 UI。
+
+4. 部署文件（deploy/）需补全生产细节
+   - deploy/family-nas-agent.service：建议显式添加 `StateDirectory=family-nas-agent` 与 `-state /var/lib/family-nas-agent`，避免部分 Linux 环境下因 systemd 服务缺少 $HOME 导致状态目录落到根目录或不可写位置。
+   - deploy/docker-compose.yml：当前仅包含未锁定版本的 `dperson/samba` 与注释掉的 chat 示例，建议固定稳定镜像 tag，补充国内镜像加速或离线镜像导入脚本，并落地 Immich 及私聊服务端的具体编排与环境变量模板。
+
+
+五、工程结构与仓库清理建议
+--------------------------------------------------------------------
+1. 合并两套 agent 的重复代码
+   - 现状：agent/ 与 phone-root/agent/ 中的 main.go、ui.go、instruct.go 存在约 80% 完全相同的代码，后续维护极易漏改一边。
+   - 建议：重构为单一 Go module（抽取共享核心包，例如 internal/agentcore），仅保留两个独立入口与各自的专用检测/刷机扩展接口。
+
+2. 清理冗余文件
+   - 删除错误的 `github/workflows/build.yml` 目录（保留 `.github/workflows/build.yml`）。
+   - 删除根目录与 Go/Android 项目无关的 `bun.lock`。
