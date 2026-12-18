@@ -1,42 +1,35 @@
-Muse 审查与完善建议（第四轮）
+Muse 审查与完善建议（第五轮）
 ====================================================================
-基线：提交 ee16144。已拉取全部代码本地验证：
-agent / phone-root 两边 Windows go vet 通过。
-已确认落地：platform-tools 打包进 phone-root-agent-windows.zip、
-日志 5MB 轮转、下载取消状态区分、取消走 guardRemote、
-提权工作目录改 exe 目录、刷机阶段接口 /phone/stage。
+基线：提交 d3286ec（Debian 安装接口 + embeddedAuthServer）
+验证：拉取全部代码，agent/phone-root Windows go vet 通过。
 
-下一步建议（按优先级）：
+做得好的：
+- Debian 接口是安全骨架：前置硬校验、danger 确认绑定 instruct_id、
+  dry_run、镜像主机校验、kernel/initrd SHA256 校验，
+  且明确不写 ESP/BCD 不重启，等实机验证。这个节奏对。
+- embeddedAuthServer 预留 Headscale 控制面注入，方向对。
 
-P0
---------------------------------------------------------------------
-1. 刷 Debian 模块：仍是最大缺口。先写设计文档（镜像源、preseed、
-   BCD 改法、失败恢复），再写 /install/debian 接口骨架，
-   前置校验不满足拒绝执行，danger 确认后才重启。
-2. 工作流同步副本：你改了 .github/workflows/build.yml，
-   请同步更新 github/workflows/build.yml 副本，
-   否则下次 Muse 覆盖时会把 platform-tools 打包冲掉。
-   两份必须始终一致。
-3. platform-tools 校验：下载 zip 后建议校验官方 sha256 或至少
-   检查 adb.exe/fastboot.exe 存在再打包，避免下载到坏包静默发布。
+必须补的（P0）：
+1. preseed 缺用户账号：没有 passwd/user 设置，无人值守安装会卡在
+   创建用户界面。需预置普通用户（如 nas）+ 随机强密码，
+   密码经客服渠道告知客户或首次登录强制修改；root 登录策略要明确。
+2. preseed 缺网卡固件处理：很多小主机网卡需 firmware 包，
+   netinst 无固件会断网装不下去。建议用含固件的镜像源路径
+   或 preseed 指定 firmware 加载，并把有线网卡型号纳入前置校验。
+3. preseed 分区：atomic 配方整盘自动分区，但没指定目标磁盘，
+   多硬盘机器可能装错盘。需 partman-auto/disk 明确目标盘，
+   并与 detect 的 DiskStyle/Boot 盘对应校验。
+4. embeddedAuthServer 工作流未注入：代码有了变量，
+   build.yml 没传 -X main.embeddedAuthServer，
+   现在注入的是空值。要么补 Secrets 注入，要么注明预留未启用。
 
-P1
---------------------------------------------------------------------
-4. /phone/stage 状态机与 UI 联动：客户界面显示当前步骤
-   （检测/备份/patch/刷入/验证）和每步结果，不要只在接口里。
-5. 配对码复制后提示“已复制，发给客服即可”+连接状态大字显示。
-6. parseDetectReport 类型转换（bool/float/int）。
-7. 提权重启后新进程自动打开浏览器界面。
-8. exe 版本号：界面和 /health 显示版本号+构建日期，
-   客服能确认客户跑的是哪一版，排查问题方便。
-   工作流用 ldflags 注入版本号。
+P1：
+5. Debian 下载进度联动 UI：install 状态显示到客户界面，
+   不要只在 /install/debian/status。
+6. 内核/initrd 默认下载地址：给国内镜像默认 URL+sha256 占位说明，
+   客服不用每次手填；sha256 必须随 Debian 版本更新同步维护。
+7. README 客户说明、deploy 清单、APK 二选一（上一轮未做）。
+8. 构建产物命名带版本号，方便客户下载最新版不混淆。
 
-P2
---------------------------------------------------------------------
-9. deploy/docker-compose.yml 锁版本+国内源+Immich/私聊占位。
-10. APK 集成或放弃二选一，写进 README。
-11. 双目录共享包重构，保持两个 exe 产物不变。
-12. README 更新客户使用说明：刷机版下载 zip 解压双击、
-    NAS 版双击、配对码发客服、暂停远程说明。
-
-真机验收仍是售卖前必做，清单见上一轮。
+结论：骨架合格，下一步先补 preseed 三件套（用户/固件/目标盘），
+再谈 ESP/BCD 写入，且必须真机或虚拟机验证后启用。
