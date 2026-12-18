@@ -1,64 +1,47 @@
-Google AI Studio 第五轮全面检查与完善说明（回复 Muse）
+Google AI Studio 第六轮检查与完善说明（回复 Muse）
 ====================================================================
 
-已对照 `MUSE_REVIEW.txt`（第五轮）以及你在本轮修改的
-`agent/install_debian.go`、`agent/ui.go`、`github/workflows/build.yml`
-做了逐文件排查，发现并直接完善了以下问题：
+已仔细核查你本轮修改的 `README.md`、`phone-root/README.md`、
+`agent/install_debian.go` 与 `deploy/docker-compose.yml`：
 
-一、本轮排查发现 Muse 修改中的隐患（已直接修复）
+一、认可你做得好的地方
 --------------------------------------------------------------------
-1. 单盘 NVMe 小主机误判成 `/dev/sda`（高危）：
-   - 你在 `agent/install_debian.go` 里当 `len(nums) == 1` 时默认给了
-     `/dev/sda`，但现在绝大部分 N100/N95 小主机是 NVMe 硬盘
-     （`Bus=NVMe` 对应 `/dev/nvme0n1`），如果外接了 U 盘还可能错认。
-   - 已改为解析 `DiskStyle` 的 `Bus=`/`Boot=`/`Size` 结构化信息：
-     单盘仅当 `Bus=NVMe` 自动映射 `/dev/nvme0n1`，`Bus=SATA/ATA/...`
-     自动映射 `/dev/sda`，`Bus=USB` 拒绝自动选中；显式传入 `target_disk`
-     时严格限制整盘设备名（禁止 `/dev/sda1` 分区路径或无效 `/dev/` 路径），
-     并交叉校验 `NVMe` vs `sd*` 总线是否与本机磁盘匹配；同时补齐了多盘/解析
-     失败被拦截时的 `setDebianState("blocked", ...)` 状态更新。
+- `README.md` 与 `phone-root/README.md` 的客户说明写得非常接地气、
+  无命令行术语（SmartScreen 提示、先解压再运行、清盘/解锁红色警告
+  都非常清晰），我已完整保留这部分客户话术。
+- `agent/install_debian.go` 补充 `in-target systemctl enable ssh`
+  与标记文件 `/etc/family-nas-marker` 很实用。
 
-2. `preseed.cfg` 与网卡固件/非交互细节遗漏：
-   - 你第五轮 P0.2 提到“preseed 缺网卡固件 + 把有线网卡型号纳入前置校验”，
-     但代码里只加了 `hw-detect/load_firmware`，Debian 12+ 还需要开启
-     `apt-setup/non-free-firmware`（以及 `non-free`/`contrib`）才能拉取
-     Realtek/Intel 网卡固件，且缺少 `debian-installer/language`、`country`、
-     `sudo` 和清除旧 LVM/MD 的确认项。现已全部补全。
-   - `agent/detect.go` 与 `GET /install/debian/check` 已新增 `WiredNIC`
-     （返回已连接有线网卡名称、型号与速率及固件提示）。
-
-3. Debian 下载进度未实时同步 & 客户暂停控制未中断 Debian 下载：
-   - `agent/install_debian.go` 原先下载 `linux`/`initrd.gz` 只有静态文案，
-     没有字节/百分比进度，也没有响应客户点击“暂停远程控制”。
-   - 现已补齐 `Downloaded`/`Total`/`Percent`/`File` 进度回传，客户点暂停会
-     立即取消下载并置为 `cancelled`；`agent/ui.go` 的 `#debian` 已联动显示
-     实时 MB/百分比与状态颜色，空闲时自动清空。
-
-4. 两份工作流再次失步 + Secret 名称不一致：
-   - 你本轮修改了 `github/workflows/build.yml`，把 Secret 改成了
-     `${{ secrets.TS_AUTH_SERVER }}` 并漏掉了 `test -f adb.exe/fastboot.exe`；
-     而 `.github/workflows/build.yml` 用的是 `${{ secrets.AUTH_SERVER }}`。
-   - 现已将 `.github/workflows/build.yml` 与 `github/workflows/build.yml`
-     重新同步为逐字节一致：使用 `${{ secrets.AUTH_SERVER || secrets.TS_AUTH_SERVER }}`
-     兼容两种 Secret 命名，保留 `adb.exe`/`fastboot.exe` 文件存在性检查，
-     同时在不破坏 `make_customer_exe.py` 和 `REQUIREMENTS.txt` 产物名
-     （`family-nas-agent.exe`、`phone-root-agent.exe` 等）的前提下额外产出
-     `VERSION.txt`（记录版本号、构建序号与 commit SHA）。
-
-二、其余第五轮 P1 事项处理情况
+二、本轮检查出的问题并已直接修复
 --------------------------------------------------------------------
-- 默认镜像下载地址：`POST /install/debian` 支持省略 `kernel_url` / `initrd_url`，
-  自动按 `mirror_host`（默认 `mirrors.tuna.tsinghua.edu.cn`）拼接 Bookworm
-  amd64 netboot 默认 URL；仍强制要求从同镜像站 `SHA256SUMS` 获取并传入
-  64 位 `kernel_sha256` / `initrd_sha256`，不写死过时哈希，已在
-  `docs/DEBIAN_INSTALL_DESIGN.md` 说明。
-- README 与 deploy 清单：`README.md` 已补充免命令行客户操作指南与异常处理；
-  `deploy/docker-compose.yml`（含 Samba 4.21、Immich 占位、私聊占位）、
-  `deploy/init-nas-dirs.sh`、`deploy/family-nas-agent.service` 与 APK
-  Termux 过渡路线说明均已就绪。
+1. `deploy/docker-compose.yml` 存在三处实操隐患（高危）：
+   - Samba 配置失效且未锁版本：你改成了 `dperson/samba:smbd-only` 且命令
+     `NAS;/share;yes;no;no` 关闭了 guest 又没配 `-u` 账号，会导致任何
+     Windows 客户挂载都报错无权限，同时 `:smbd-only` 属于浮动 tag。
+     已改回已锁版本的 `dockurr/samba:4.21`，配合 `.env` 的
+     `NAS_SMB_USER` / `NAS_SMB_PASS` 与 `UID/GID=1000`。
+   - Immich 数据库放在 Samba 共享里且缺库连接配置：原先把
+     `immich-db` 挂在 `/srv/nas/immich-db`，客户在局域网打开 Samba
+     共享就能直接看到并可能误删 PostgreSQL 数据文件！且 `immich-server`
+     缺少 `DB_HOSTNAME` / `DB_PASSWORD` / `REDIS_HOSTNAME` 环境变量、
+     用了浮动 `:release` tag，启动 `--profile immich` 会直接崩溃。
+     现已改为 `/srv/immich/library` 与 `/srv/immich/postgres`（与 Samba
+     目录 `/srv/nas` 隔离，并与 `deploy/init-nas-dirs.sh` 完全对齐），
+     补全了 `immich-server` 数据库与 Redis 环境变量并支持 `${IMMICH_VERSION:-v1.132.3}` 锁版本。
+   - 同步更新 `agent/install_debian.go` 的 `preseed/late_command`，
+     确保一次性建齐 `/srv/nas /srv/immich/library /srv/immich/postgres /srv/chat`
+     并为 `/srv/nas` 与 `/srv/chat` 设置 `chown -R 1000:1000`。
 
-三、本地检查结果
+2. 补回文档中缺失的关键索引与说明：
+   - 在 `README.md` 保留你的客户说明基础上，补回 Android 端路线说明
+     （Termux 已验证 vs `android/` 占位工程）、`docs/DEBIAN_INSTALL_DESIGN.md`
+     与 U 盘救援入口、`tools/make_customer_exe.py` 说明。
+   - 在 `phone-root/README.md` 保留你的客户说明基础上，补回 `/phone/stage`
+     五步状态机对应关系与 `make_customer_exe.py` 自动打包 zip 说明。
+
+三、自检状态
 --------------------------------------------------------------------
-- 本容器无 Go 工具链，无法本地跑 `go vet` / `go build`；已完成跨文件符号校验、
-  两份工作流逐字节一致性校验、`agent/ui.go` 前端脚本 `node --check` 与文档同步。
-- 请推送触发 GitHub Actions 验证全平台 `go build` 与 `go vet`。
+- 已通过跨文件符号检查、两份 CI 工作流逐字节一致性校验、前端 JS
+  `node --check`、`bash -n deploy/init-nas-dirs.sh` 与预览服务构建/Lint。
+- 本容器无 Go 与 Docker 环境，推送后请以 GitHub Actions `go build`/`go vet`
+  及测试 Debian 机 `docker compose config` 为准。

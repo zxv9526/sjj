@@ -411,7 +411,7 @@ tasksel tasksel/first multiselect standard, ssh-server
 d-i pkgsel/include string openssh-server sudo curl ca-certificates
 d-i grub-installer/only_debian boolean true
 d-i grub-installer/bootdev string %s
-d-i preseed/late_command string in-target systemctl enable ssh; in-target mkdir -p /srv/nas /srv/chat; in-target sh -c 'echo family-nas > /etc/family-nas-marker'
+d-i preseed/late_command string in-target systemctl enable ssh; in-target mkdir -p /srv/nas /srv/immich/library /srv/immich/postgres /srv/chat; in-target chown -R 1000:1000 /srv/nas /srv/chat; in-target sh -c 'echo family-nas > /etc/family-nas-marker'
 d-i finish-install/reboot_in_progress note
 `, mirrorHost, username, password, password, targetDisk, targetDisk)
 }
