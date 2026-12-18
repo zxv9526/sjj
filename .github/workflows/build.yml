@@ -10,16 +10,12 @@ jobs:
       - name: Build agent binaries
         working-directory: agent
         run: |
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-s -w -X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent.exe .
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-s -w -X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent-linux .
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-s -w -X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../libagent.so .
-        env:
-          AUTH_SERVER_URL: ${{ vars.AUTH_SERVER_URL }}
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent.exe .
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent-linux .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent-android-arm64 .
       - name: Build phone-root exe
         working-directory: phone-root/agent
-        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-s -w -X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../../phone-root-agent.exe .
-        env:
-          AUTH_SERVER_URL: ${{ vars.AUTH_SERVER_URL }}
+        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../../phone-root-agent.exe .
       - name: Bundle phone-root with platform-tools
         run: |
           mkdir -p phone-root-bundle/tools
@@ -33,32 +29,38 @@ jobs:
         with:
           name: agent-binaries
           path: |
-            family-nas-agent.exe
-            family-nas-agent-linux
-            libagent.so
+            family-nas-agent*
             phone-root-agent.exe
             phone-root-agent-windows.zip
   apk:
-    needs: binaries
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: {name: agent-binaries, path: artifacts}
-      - name: Place agent binary into jniLibs
+      - uses: actions/setup-go@v5
+        with: {go-version-file: agent/go.mod}
+      - name: Build agent .so (arm64)
+        working-directory: agent
         run: |
-          mkdir -p android/app/src/main/jniLibs/arm64-v8a
-          cp artifacts/libagent.so android/app/src/main/jniLibs/arm64-v8a/libagent.so
-          ls -la android/app/src/main/jniLibs/arm64-v8a/
+          mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -buildmode=c-shared -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../android/app/src/main/jniLibs/arm64-v8a/libagent.so .
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '17'}
+      - name: Accept SDK licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973"
+      # x86_64 .so for emulators: cross-compile with NDK clang (cgo).
+      # Best-effort: if it fails the arm64 APK still builds.
+      - name: Build agent .so (x86_64, best-effort)
+        working-directory: agent
+        run: |
+          mkdir -p ../android/app/src/main/jniLibs/x86_64
+          export CC="$ANDROID_HOME/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang"
+          GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail -buildmode=c-shared -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../android/app/src/main/jniLibs/x86_64/libagent.so . || echo "x86_64 .so build failed, continuing with arm64 only"
       - uses: gradle/actions/setup-gradle@v4
-      - name: Build debug APK
+        with: {gradle-version: '8.9'}
+      - name: Build APK
         working-directory: android
         run: gradle assembleDebug --no-daemon
-        env:
-          AUTH_SERVER_URL: ${{ vars.AUTH_SERVER_URL }}
       - uses: actions/upload-artifact@v4
-        with:
-          name: app-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+        with: {name: agent-apk, path: 'android/app/build/outputs/apk/debug/*.apk'}
