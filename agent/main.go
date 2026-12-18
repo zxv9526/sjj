@@ -133,7 +133,9 @@ func main() {
 	initChat(*stateDir)
 	// 先定身份与配置状态再暴露局域网接口，避免发现回复/首次配置窗口
 	// 在状态未就绪时把已配置机器误报为未配置。
+	initSetupCode(*stateDir)
 	setUIIdentity(*hostname, token)
+	go watchConfigFile()
 	needActivation := *authKey == "" && !hasTsnetState(*stateDir)
 	noteInitialConfigured(!needActivation)
 	if needActivation {
@@ -173,7 +175,9 @@ func main() {
 				return
 			}
 			setUIFailed("连接失败，请检查网线或 Wi-Fi 是否联网，然后点下面的“重新连接”。错误：" + err.Error())
-			waitForRetry()
+			if !consumeConfigReload() {
+				waitForRetry()
+			}
 			continue
 		}
 		ips := []string{}
@@ -196,7 +200,9 @@ func main() {
 				return
 			}
 			setUIFailed("启动失败，请点下面的“重新连接”，或退出程序后重新打开。错误：" + err.Error())
-			waitForRetry()
+			if !consumeConfigReload() {
+				waitForRetry()
+			}
 			continue
 		}
 		mux := http.NewServeMux()
@@ -225,7 +231,9 @@ func main() {
 		}
 		log.Printf("serve failed: %v", err)
 		setUIFailed("连接中断，请点下面的“重新连接”。错误：" + err.Error())
-		waitForRetry()
+		if !consumeConfigReload() {
+			waitForRetry()
+		}
 	}
 }
 

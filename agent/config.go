@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // 客户自配组网：我们不提供 Tailscale 账号/网络。客户自己注册
@@ -21,10 +23,54 @@ type tailscaleConfig struct {
 }
 
 var (
-	cfgMu      sync.Mutex
-	cfgDir     string
-	cfgCurrent tailscaleConfig
+	cfgMu               sync.Mutex
+	cfgDir              string
+	cfgCurrent          tailscaleConfig
+	cfgModTime          time.Time
+	configReloadPending int32
 )
+
+func consumeConfigReload() bool { return atomic.SwapInt32(&configReloadPending, 0) == 1 }
+func triggerConfigReload() {
+	atomic.StoreInt32(&configReloadPending, 1)
+	closeActiveTsnet()
+}
+
+// watchConfigFile 外部改 tailscale.json 后自动重读并重连，不必重启进程。
+func watchConfigFile() {
+	for {
+		time.Sleep(5 * time.Second)
+		old := currentConfig()
+		if reloadTailscaleConfig() {
+			now := currentConfig()
+			if now.AuthKey != old.AuthKey || now.ControlURL != old.ControlURL {
+				triggerConfigReload()
+			}
+		}
+	}
+}
+func reloadTailscaleConfig() bool {
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	if cfgDir == "" {
+		return false
+	}
+	st, err := os.Stat(configPath())
+	if err != nil || !st.ModTime().After(cfgModTime) {
+		return false
+	}
+	b, err := os.ReadFile(configPath())
+	if err != nil {
+		return false
+	}
+	var c tailscaleConfig
+	if json.Unmarshal(b, &c) != nil {
+		return false
+	}
+	cfgCurrent = c
+	cfgModTime = st.ModTime()
+	return true
+}
 
 func configPath() string { return filepath.Join(cfgDir, "tailscale.json") }
 
@@ -35,6 +81,9 @@ func loadTailscaleConfig(stateDir string) tailscaleConfig {
 	cfgCurrent = tailscaleConfig{}
 	if b, err := os.ReadFile(configPath()); err == nil {
 		json.Unmarshal(b, &cfgCurrent)
+		if st, err := os.Stat(configPath()); err == nil {
+			cfgModTime = st.ModTime()
+		}
 	}
 	if cfgCurrent.RemoteAssist != nil && !*cfgCurrent.RemoteAssist {
 		setRemoteEnabled(false)
@@ -61,10 +110,14 @@ func saveTailscaleConfig(c tailscaleConfig) error {
 		return err
 	}
 	cfgCurrent = c
+	if st, err := os.Stat(configPath()); err == nil {
+		cfgModTime = st.ModTime()
+	}
 	return nil
 }
 
 func currentConfig() tailscaleConfig {
+	reloadTailscaleConfig()
 	cfgMu.Lock()
 	defer cfgMu.Unlock()
 	return cfgCurrent

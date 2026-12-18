@@ -580,9 +580,14 @@ func handleLANAdminConfig(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			AuthKey    string `json:"auth_key"`
 			ControlURL string `json:"control_url"`
+			SetupCode  string `json:"setup_code"`
 		}
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req) != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": "参数不正确"})
+			return
+		}
+		if !viaToken && !verifySetupCode(req.SetupCode) {
+			writeJSON(w, map[string]any{"ok": false, "error": "首次配置码不正确或尝试次数过多，请看小主机界面上的8位配置码"})
 			return
 		}
 		req.AuthKey = strings.TrimSpace(req.AuthKey)
@@ -605,7 +610,7 @@ func handleLANAdminConfig(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]any{"ok": false, "error": "控制面地址不正确，应为 https:// 开头或留空"})
 			return
 		}
-		needRestart := !snapshotUI().NeedActivation
+		needRestart := false // saveAdminConfig 会自动重连重读
 		if errMsg := saveAdminConfig(req.AuthKey, req.ControlURL); errMsg != "" {
 			writeJSON(w, map[string]any{"ok": false, "error": errMsg})
 			return

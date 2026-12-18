@@ -17,6 +17,7 @@ var (
 	instructConfirm string
 	instructAcked   bool
 	instructDanger  bool
+	instructBinding string
 )
 
 func handleInstruct(w http.ResponseWriter, r *http.Request) {
@@ -29,6 +30,7 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 		Body    string `json:"body"`
 		Confirm string `json:"confirm"`
 		Danger  bool   `json:"danger"`
+		Binding string `json:"binding"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || req.Body == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
@@ -45,7 +47,11 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 	}
 	instructMu.Lock()
 	instructID++
-	instructTitle, instructBody, instructConfirm, instructDanger = req.Title, req.Body, req.Confirm, req.Danger
+	if req.Danger && req.Binding == "" {
+		http.Error(w, "bad request: danger requires binding", http.StatusBadRequest)
+		return
+	}
+	instructTitle, instructBody, instructConfirm, instructDanger, instructBinding = req.Title, req.Body, req.Confirm, req.Danger, req.Binding
 	instructAcked = false
 	instructConsumed = false
 	instructCreatedAt = time.Now()
@@ -106,11 +112,11 @@ func ackInstruct() (string, bool) {
 }
 
 // consumeDangerConfirmation 原子校验并消费一次 danger 确认，成功后不可复用。
-func consumeDangerConfirmation(id int) bool {
+func consumeDangerConfirmation(id int, binding string) bool {
 	instructMu.Lock()
 	defer instructMu.Unlock()
 	now := time.Now()
-	if id <= 0 || id != instructID || !instructDanger || !instructAckedLocked(now) {
+	if id <= 0 || id != instructID || !instructDanger || binding == "" || binding != instructBinding || !instructAckedLocked(now) {
 		return false
 	}
 	instructConsumed = true
@@ -124,6 +130,6 @@ func instructStatusFields() map[string]any {
 	return map[string]any{
 		"id": instructID, "acked": instructAckedLocked(now),
 		"danger": instructDanger, "consumed": instructConsumed,
-		"expired": instructExpiredLocked(now),
+		"expired": instructExpiredLocked(now), "binding": instructBinding,
 	}
 }

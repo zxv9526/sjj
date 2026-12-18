@@ -171,6 +171,7 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 		fmt.Fprintf(w, `<div class="warn" id="adminWarn" style="display:%s"><span id="adminWarnText">%s</span><p style="margin:10px 0 0"><button onclick="relaunchAdmin(this)" style="background:#b00020;color:#fff;border:0;font-size:16px;padding:10px 22px">一键以管理员身份重启</button></p></div>`,
 			map[bool]string{true: "block", false: "none"}[snap.AdminWarning != ""], html.EscapeString(snap.AdminWarning))
 		if snap.NeedActivation {
+			fmt.Fprintf(w, `<p>首次配置码（在手机管理员选项填写）：</p><div class="code">%s</div>`, html.EscapeString(currentSetupCode()))
 			fmt.Fprint(w, `<p>还没配置组网。请先自己注册 Tailscale，在下面管理员选项里填你自己的机密（auth key）。</p>
 <p class="tip">我们不提供组网账号：网络是你自己的，客服只能在你开启远程协助时连接。</p>`)
 		} else if snap.Token != "" {
@@ -494,7 +495,7 @@ poll();
 			writeJSON(w, map[string]any{"ok": false, "error": "参数不正确"})
 			return
 		}
-		needRestart := !snapshotUI().NeedActivation
+		needRestart := false
 		if errMsg := saveAdminConfig(req.AuthKey, req.ControlURL); errMsg != "" {
 			writeJSON(w, map[string]any{"ok": false, "error": errMsg})
 			return
@@ -596,6 +597,9 @@ func saveAdminConfig(input, control string) string {
 		case retryCh <- struct{}{}:
 		default:
 		}
+	} else {
+		// 已连接时改配置：关闭旧 tsnet，main 循环重读配置自动重连。
+		triggerConfigReload()
 	}
 	return ""
 }

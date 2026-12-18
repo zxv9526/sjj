@@ -20,10 +20,15 @@ package main
 //     配置成功后窗口立即关闭。已配置过的机器永远不走无令牌通道。
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"log"
+	"math/big"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -59,7 +64,41 @@ var (
 	discHostname          string
 	discInitialConfigured bool // 启动时已有机密（文件/环境/激活文件/tsnet 状态）
 	discFirstConfigUsed   bool // 无令牌首次配置已成功用过一次
+	setupCode             string
+	setupAttempts         int
 )
+
+// initSetupCode 生成/读取首次配置码：只显示在小主机本地界面，局域网下发必须填写，防同网陌生人抢先配置。
+func initSetupCode(stateDir string) string {
+	discStateMu.Lock()
+	defer discStateMu.Unlock()
+	path := filepath.Join(stateDir, "setup-code.txt")
+	if b, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(b))) == 8 {
+		setupCode = strings.TrimSpace(string(b))
+		return setupCode
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(100000000))
+	if err != nil {
+		return ""
+	}
+	setupCode = fmt.Sprintf("%08d", n.Int64())
+	_ = os.MkdirAll(stateDir, 0o700)
+	_ = os.WriteFile(path, []byte(setupCode), 0o600)
+	return setupCode
+}
+func currentSetupCode() string { discStateMu.Lock(); defer discStateMu.Unlock(); return setupCode }
+func verifySetupCode(code string) bool {
+	discStateMu.Lock()
+	defer discStateMu.Unlock()
+	if setupCode == "" || setupAttempts >= 5 {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(code)), []byte(setupCode)) == 1 {
+		return true
+	}
+	setupAttempts++
+	return false
+}
 
 // noteInitialConfigured 由 main 在暴露局域网接口前调用：auth key 可能来自
 // 环境变量/命令行/激活文件而不落在 tailscale.json 里，只看配置文件会把

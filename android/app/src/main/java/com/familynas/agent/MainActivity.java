@@ -87,6 +87,7 @@ public class MainActivity extends Activity {
     private EditText authKeyInput;
     private EditText controlInput;
     private EditText ownerTokenInput;
+    private EditText setupCodeInput;
     private Button discoverBtn;
     private Button pushAdminBtn;
     private boolean discovering;
@@ -644,7 +645,7 @@ public class MainActivity extends Activity {
         authHeaders(c);
         int code = c.getResponseCode();
         java.io.InputStream in = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
-        String body = in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        String body = in == null ? "" : new String(readAllBytesCompat(in), StandardCharsets.UTF_8);
         c.disconnect();
         if (code < 200 || code >= 300) throw new Exception("http " + code);
         return body;
@@ -787,7 +788,7 @@ public class MainActivity extends Activity {
                 int code = c.getResponseCode();
                 InputStream respIn = code < 300 ? c.getInputStream() : c.getErrorStream();
                 String body = respIn == null ? "" : new String(
-                        respIn.readAllBytes(), StandardCharsets.UTF_8);
+                        readAllBytesCompat(respIn), StandardCharsets.UTF_8);
                 c.disconnect();
                 if (code < 200 || code >= 300) throw new Exception(body);
                 String ft = new JSONObject(body).optString("family_token");
@@ -1749,7 +1750,7 @@ public class MainActivity extends Activity {
         controlInput.setText(pref("ts_control_url"));
         root.addView(controlInput);
         ownerTokenInput = new EditText(this);
-        ownerTokenInput.setHint("机主令牌（下发到小主机时用，首次配置可留空）");
+        ownerTokenInput.setHint("机主令牌（已配置过改配置时用）");
         ownerTokenInput.setInputType(0x00000081); // textPassword
         ownerTokenInput.setTextSize(16); ownerTokenInput.setSingleLine(true);
         ownerTokenInput.setBackground(roundBg(Color.WHITE, 8));
@@ -1757,8 +1758,16 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams ownerLp = matchWrap(12);
         ownerTokenInput.setLayoutParams(ownerLp);
         root.addView(ownerTokenInput);
+        setupCodeInput = new EditText(this);
+        setupCodeInput.setHint("首次配置码（小主机界面上的8位数字，首次下发必填）");
+        setupCodeInput.setInputType(2); // number
+        setupCodeInput.setTextSize(16); setupCodeInput.setSingleLine(true);
+        setupCodeInput.setBackground(roundBg(Color.WHITE, 8));
+        setupCodeInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        setupCodeInput.setLayoutParams(matchWrap(12));
+        root.addView(setupCodeInput);
         TextView ownerTip = text("机主令牌只在小主机已配置过、要改配置时才需要；"
-                + "小主机首次配置（开机 2 小时内、同一局域网）可留空直接下发。",
+                + "小主机首次配置需填小主机界面上的8位首次配置码（开机 2 小时内、同一局域网）。",
                 14, GRAY, false);
         ownerTip.setPadding(0, dp(8), 0, 0);
         root.addView(ownerTip);
@@ -1838,7 +1847,7 @@ public class MainActivity extends Activity {
             int code = c.getResponseCode();
             InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
             String resp = in == null ? "" : new String(
-                    in.readAllBytes(), StandardCharsets.UTF_8);
+                    readAllBytesCompat(in), StandardCharsets.UTF_8);
             return new JSONObject(resp);
         } finally {
             c.disconnect();
@@ -1858,9 +1867,20 @@ public class MainActivity extends Activity {
 
     // ---------- 局域网发现小主机 ----------
 
+    /** minSdk 26 兼容读取（InputStream.readAllBytes 需 API 33），限 4MB 防爆内存。 */
+    private static byte[] readAllBytesCompat(java.io.InputStream in) throws java.io.IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192]; int n;
+        while ((n = in.read(buf)) != -1) {
+            out.write(buf, 0, n);
+            if (out.size() > 4 * 1024 * 1024) throw new java.io.IOException("response too large");
+        }
+        return out.toByteArray();
+    }
+
     /**
      * 自动查找小主机：先 UDP 广播（8767）收集约 2 秒，无结果再扫描本机 /24 网段的
-     * :8766/api/discover。找到 1 台自动填入并保存，多台弹选择框，0 台提示检查 WiFi。
+     * :8766/api/discover。找到后弹确认框，用户核对确认才保存，0 台提示检查 WiFi。
      */
     private void discoverHosts() {
         if (discovering) return;
@@ -1897,7 +1917,14 @@ public class MainActivity extends Activity {
         }
         java.util.List<String> ips = new java.util.ArrayList<>(found.keySet());
         if (ips.size() == 1) {
-            applyDiscovered(ips.get(0), found.get(ips.get(0)));
+            JSONObject o = found.get(ips.get(0));
+            String host = o.optString("hostname").trim();
+            new AlertDialog.Builder(this).setTitle("确认使用这台小主机？")
+                .setMessage((host.isEmpty() ? "小主机" : host) + "（" + ips.get(0) + ":" + discoverPort(o) + "）· "
+                    + ((o.optBoolean("configured") && !o.optBoolean("need_activation")) ? "已配置" : "未配置")
+                    + "\n请核对名称/IP 是你自己的小主机，确认后才保存地址。")
+                .setNegativeButton("不是这台", null)
+                .setPositiveButton("确认使用", (d,w) -> applyDiscovered(ips.get(0), o)).show();
             return;
         }
         String[] labels = new String[ips.size()];
@@ -2069,7 +2096,7 @@ public class MainActivity extends Activity {
                 c.disconnect();
                 return null;
             }
-            String body = new String(c.getInputStream().readAllBytes(),
+            String body = new String(readAllBytesCompat(c.getInputStream()),
                     StandardCharsets.UTF_8);
             c.disconnect();
             JSONObject o = new JSONObject(body);
@@ -2131,6 +2158,13 @@ public class MainActivity extends Activity {
      * 机主令牌填了才带 X-Agent-Token（首次配置可留空）。
      */
     private void pushAdminConfigToHost() {
+        String base0 = normalizeServerUrl(serverInput.getText().toString());
+        new AlertDialog.Builder(this).setTitle("确认下发到这台小主机？")
+            .setMessage("目标：" + (base0.isEmpty() ? "未填地址" : base0) + "\n请核对这是你自己的小主机，确认后再下发组网机密。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确认下发", (d,w) -> doPushAdminConfigToHost()).show();
+    }
+    private void doPushAdminConfigToHost() {
         String base = normalizeServerUrl(serverInput.getText().toString());
         if (base.isEmpty()) {
             Toast.makeText(this, "请先填家庭服务器地址，或点“自动查找小主机”",
@@ -2140,6 +2174,7 @@ public class MainActivity extends Activity {
         String key = authKeyInput.getText().toString().trim();
         String control = controlInput.getText().toString().trim();
         String ownerToken = ownerTokenInput.getText().toString().trim();
+        String setupCode = setupCodeInput == null ? "" : setupCodeInput.getText().toString().trim();
         if (key.isEmpty()) {
             Toast.makeText(this, "请先填 Tailscale 机密，再下发到小主机",
                     Toast.LENGTH_LONG).show();
@@ -2170,14 +2205,14 @@ public class MainActivity extends Activity {
                     c.setRequestProperty("X-Agent-Token", ownerToken);
                 }
                 JSONObject body = new JSONObject()
-                        .put("auth_key", key).put("control_url", control);
+                        .put("auth_key", key).put("control_url", control).put("setup_code", setupCode);
                 try (OutputStream out = c.getOutputStream()) {
                     out.write(body.toString().getBytes(StandardCharsets.UTF_8));
                 }
                 int code = c.getResponseCode();
                 InputStream in = code >= 200 && code < 300
                         ? c.getInputStream() : c.getErrorStream();
-                String resp = in == null ? "" : new String(in.readAllBytes(),
+                String resp = in == null ? "" : new String(readAllBytesCompat(in),
                         StandardCharsets.UTF_8);
                 c.disconnect();
                 JSONObject r = null;
@@ -2188,7 +2223,7 @@ public class MainActivity extends Activity {
                 ok = code >= 200 && code < 300 && r != null && r.optBoolean("ok");
                 if (ok) {
                     msg = r.optBoolean("restart_required")
-                            ? "已下发到小主机，需重启小主机后生效"
+                            ? "已下发到小主机，正在自动重连"
                             : "已下发到小主机，小主机将连接组网…";
                 } else {
                     String err = r == null ? "" : r.optString("error", "").trim();
@@ -2216,7 +2251,7 @@ public class MainActivity extends Activity {
                             .putString(KEY_SERVER, target)
                             .putString("ts_control_url", control).apply();
                     authKeyInput.setText("");
-                    ownerTokenInput.setText("");
+                    ownerTokenInput.setText(""); if (setupCodeInput != null) setupCodeInput.setText("");
                     checkChatConnection();
                 }
                 Toast.makeText(this, m, Toast.LENGTH_LONG).show();

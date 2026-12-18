@@ -24,7 +24,7 @@ services:
     environment:
       NAME: "NAS"
       USER: "${NAS_SMB_USER:-nas}"
-      PASS: "${NAS_SMB_PASS:-ChangeMeBeforeStart123}"
+      PASS: "${NAS_SMB_PASS:?请先在 deploy/.env 设置 NAS_SMB_PASS 强密码}"
       UID: "1000"
       GID: "1000"
     ports: ["139:139", "445:445"]
@@ -41,7 +41,7 @@ services:
       DB_HOSTNAME: immich-db
       DB_USERNAME: postgres
       DB_DATABASE_NAME: immich
-      DB_PASSWORD: ${IMMICH_DB_PASSWORD:?请在 .env 设置 IMMICH_DB_PASSWORD}
+      DB_PASSWORD: "${IMMICH_DB_PASSWORD:?请先在 deploy/.env 设置 IMMICH_DB_PASSWORD 强密码}"
       REDIS_HOSTNAME: immich-redis
     volumes:
       - /srv/immich/library:/usr/src/app/upload
@@ -62,7 +62,7 @@ services:
     container_name: immich-db
     restart: unless-stopped
     environment:
-      POSTGRES_PASSWORD: ${IMMICH_DB_PASSWORD:?请在 .env 设置 IMMICH_DB_PASSWORD}
+      POSTGRES_PASSWORD: "${IMMICH_DB_PASSWORD:?请先在 deploy/.env 设置 IMMICH_DB_PASSWORD 强密码}"
       POSTGRES_USER: postgres
       POSTGRES_DB: immich
     volumes:

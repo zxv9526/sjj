@@ -769,15 +769,6 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	defer beginRemoteOp()()
 
-	// danger 确认一次一用：此处原子消费，过期/已用/未确认都拒绝（含 dry_run）。
-	if !consumeDangerConfirmation(req.InstructID) {
-		writeJSON(w, map[string]any{
-			"ok":    false,
-			"error": "必须先推送 danger=true 清盘确认弹窗并等待客户在有效期内点击确认后才能继续（确认一次一用，过期或已使用需重新确认）",
-		})
-		return
-	}
-
 	setDebianState(debianInstallState{State: "checking", MirrorHost: req.MirrorHost, Message: "正在执行安装前置安全校验"})
 	pre := evaluateDebianPrecheck(r.Context())
 	if !pre.Ready {
@@ -807,6 +798,13 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 			Message:         diskErr,
 		})
 		writeJSON(w, map[string]any{"ok": false, "state": "blocked", "error": diskErr, "disks": pre.Disks})
+		return
+	}
+
+	// danger 绑定具体操作参数，确认后换盘/换镜像/干跑转真刷都必须重新确认。
+	binding := fmt.Sprintf("debian|target=%s|mirror=%s|kernel_sha=%s|initrd_sha=%s|agent_sha=%s|dry_run=%v", targetDisk, req.MirrorHost, strings.ToLower(req.KernelSHA256), strings.ToLower(req.InitrdSHA256), req.AgentSHA256, req.DryRun)
+	if !consumeDangerConfirmation(req.InstructID, binding) {
+		writeJSON(w, map[string]any{"ok": false, "error": "danger确认与本次安装参数不匹配或已过期/已使用，请按 binding 重新推送确认弹窗", "binding": binding})
 		return
 	}
 
@@ -971,12 +969,12 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 	})
 	addOp("已完成 Debian 安装文件校验（待实机启用引导写入）")
 	writeJSON(w, map[string]any{
-		"ok":                true,
-		"state":             "staged",
-		"message":           msg,
-		"work_dir":          workDir,
-		"kernel_url":        req.KernelURL,
-		"initrd_url":        req.InitrdURL,
+		"ok":                      true,
+		"state":                   "staged",
+		"message":                 msg,
+		"work_dir":                workDir,
+		"kernel_url":              req.KernelURL,
+		"initrd_url":              req.InitrdURL,
 		"agent_url":               req.AgentURL,
 		"carry_over":              carryOver,
 		"carry_over_config":       carryOver,
@@ -984,6 +982,6 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		"username":                username,
 		"password":                password,
 		"target_disk":             targetDisk,
-		"precheck":          pre,
+		"precheck":                pre,
 	})
 }
