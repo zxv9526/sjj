@@ -170,10 +170,10 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 		fmt.Fprintf(w, `<div class="warn" id="adminWarn" style="display:%s"><span id="adminWarnText">%s</span><p style="margin:10px 0 0"><button onclick="relaunchAdmin(this)" style="background:#b00020;color:#fff;border:0;font-size:16px;padding:10px 22px">一键以管理员身份重启</button></p></div>`,
 			map[bool]string{true: "block", false: "none"}[snap.AdminWarning != ""], html.EscapeString(snap.AdminWarning))
 		if snap.NeedActivation {
-			fmt.Fprint(w, `<p>把客服给你的激活码粘贴到下面，然后点连接：</p>
-<form method="post" action="/activate"><textarea name="code" placeholder="HC2:..."></textarea>
+			fmt.Fprint(w, `<p>把你的 Tailscale 机密（tskey-auth-...）或客服激活码粘贴到下面，然后点连接：</p>
+<form method="post" action="/activate"><textarea name="code" placeholder="tskey-auth-... 或 HC2:..."></textarea>
 <p><button type="submit">连接</button></p></form>
-<p class="tip">激活码只能用一次。连接成功后页面会显示配对码，把配对码发给客服即可，全程不用敲命令。</p>`)
+<p class="tip">连接成功后页面会显示配对码，把配对码发给客服即可，全程不用敲命令。</p>`)
 		} else if snap.Token != "" {
 			fmt.Fprintf(w, `<p>把下面的配对码发给客服：</p><div class="code" id="code">%s<br>%s</div>
 <p><button onclick="copyCode(this)">复制配对码</button></p>
@@ -435,8 +435,8 @@ poll();
 			return
 		}
 		code := strings.TrimSpace(r.FormValue("code"))
-		if code == "" || parseHC2(code) == "" {
-			setUINeedActivation(true, "激活码不正确，请检查后重新粘贴")
+		if k, _ := parseAuthInputFull(code); k == "" {
+			setUINeedActivation(true, "机密或激活码不正确，请检查后重新粘贴")
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}

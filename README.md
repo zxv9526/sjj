@@ -51,8 +51,8 @@
 - 刷机中断或无法进入系统：开机按主板启动热键（`F12` / `F11` / `F8` / `ESC`）选回 Windows Boot Manager，或参考 `docs/DEBIAN_INSTALL_DESIGN.md` 用 U 盘引导救援
 
 ## Android 端路线说明
-- **当前已验证方案**：使用工作流产出的 `family-nas-agent-android-arm64` 二进制在 Termux 下运行（已在真机验证）。
-- **APK 壳说明**：`android/` 目录目前仅保留基础 Gradle 占位工程（暂未将 `family-nas-agent-android-arm64` 打包进 `jniLibs` + 前台 Service + WebView）；在正式集成前，Android 端以 Termux 二进制方案为主。
+- **APK 安装包（推荐）**：工作流 `agent-apk` 产物已将 `libnasagent.so`（`arm64-v8a` 与 `x86_64`）打包进 `android/` 工程，内置前台服务 `AgentService` 与原生界面（聊天、家庭成员、文件占位、设置、局域网自动发现小主机与下发组网配置）。
+- **Termux 二进制方案**：`agent-binaries` 中的 `family-nas-agent-android-arm64` 也可继续直接在 Termux 下运行（已在真机验证），适合不装 APK 的场景。
 
 ## 目录说明
 - `agent/` NAS 版代理（Windows/安卓/Linux 同一份 Go 代码）

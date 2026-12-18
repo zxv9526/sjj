@@ -152,6 +152,9 @@ func main() {
 	}
 	// 连接/监听失败不死等：界面提供“重新连接”和“退出程序”，客户点重新连接后重试。
 	for {
+		if c := currentConfig(); c.AuthKey != "" {
+			*authKey, *controlURL = c.AuthKey, c.ControlURL
+		}
 		srv := &tsnet.Server{
 			Hostname:   *hostname,
 			AuthKey:    *authKey,

@@ -153,10 +153,18 @@ public class MainActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newCachedThreadPool();
     private boolean polling;
+    private boolean pollingMessages;
     // 启动超时检测：点启动后若一直拿不到 /uistatus，报错而不是永远“正在启动…”
     private long startRequestedAt;
     private boolean statusReceived;
     private static final long START_TIMEOUT_MS = 15000;
+
+    private final Runnable msgPollRunnable = new Runnable() {
+        @Override public void run() {
+            pollMessages();
+            handler.postDelayed(this, 3000);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle b) {
@@ -171,9 +179,7 @@ public class MainActivity extends Activity {
         showPage(0);
         addSystemMsg("欢迎来到家庭聊天。连接小主机后，家人发的消息会出现在这里。");
         checkChatConnection();
-        handler.postDelayed(new Runnable() {
-            @Override public void run() { pollMessages(); handler.postDelayed(this, 3000); }
-        }, 1000);
+        handler.postDelayed(msgPollRunnable, 1000);
     }
 
     // ---------- 基础控件 ----------
@@ -564,7 +570,7 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(mine ? Gravity.END : Gravity.START);
         row.setPadding(0, dp(10), 0, 0);
-        TextView av = avatarView(mine ? pref(KEY_NAME).isEmpty() ? "我" : pref(KEY_NAME) : name, 40);
+        TextView av = avatarView(mine ? mySenderName() : name, 40);
         if (mine) {
             row.addView(col);
             LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(40), dp(40));
@@ -605,6 +611,26 @@ public class MainActivity extends Activity {
         return getSharedPreferences(PREFS, MODE_PRIVATE).getString(k, "").trim();
     }
 
+    private String mySenderName() {
+        String n = pref(KEY_NAME);
+        return n.isEmpty() ? "机主" : n;
+    }
+
+    private String normalizeServerUrl(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        if (s.isEmpty()) return "";
+        if (!s.startsWith("http://") && !s.startsWith("https://")) {
+            s = "http://" + s;
+            // 仅输入裸 IP / 主机名且未带端口时，默认补 :8766 聊天端口
+            String auth = s.substring("http://".length());
+            if (!auth.contains("/") && !auth.contains(":")) {
+                s = s + ":8766";
+            }
+        }
+        return s;
+    }
+
     private void authHeaders(HttpURLConnection c) {
         String ft = pref(KEY_FAMILY_TOKEN);
         if (!ft.isEmpty()) c.setRequestProperty("X-Family-Token", ft);
@@ -627,16 +653,22 @@ public class MainActivity extends Activity {
     /** 轮询拉取新消息并显示（每 3 秒）。 */
     private void pollMessages() {
         String base = serverBase();
-        if (base.isEmpty()) return;
+        if (base.isEmpty() || pollingMessages || io.isShutdown()) return;
+        pollingMessages = true;
+        final long reqSince = lastMsgId;
+        final String expectedBase = base;
         io.execute(() -> {
             try {
-                JSONObject o = new JSONObject(httpGet(base + "/api/messages?since=" + lastMsgId));
+                JSONObject o = new JSONObject(httpGet(expectedBase + "/api/messages?since=" + reqSince));
                 org.json.JSONArray arr = o.optJSONArray("messages");
                 handler.post(() -> {
+                    pollingMessages = false;
+                    if (!expectedBase.equals(serverBase())) return;
                     setChatConn(true, "已连接家庭服务器");
                     if (o.optBoolean("has_more")) handler.postDelayed(
                             MainActivity.this::pollMessages, 300);
                     if (arr == null) return;
+                    String me = mySenderName();
                     for (int i = 0; i < arr.length(); i++) {
                         JSONObject m = arr.optJSONObject(i);
                         if (m == null) continue;
@@ -645,7 +677,7 @@ public class MainActivity extends Activity {
                         lastMsgId = id;
                         String from = m.optString("from");
                         String txt = m.optString("text");
-                        boolean mine = from.equals(pref(KEY_NAME));
+                        boolean mine = from.equals(me);
                         int pi = mine ? pendingTexts.indexOf(txt) : -1;
                         if (pi >= 0) {
                             pendingTexts.remove(pi);
@@ -662,7 +694,10 @@ public class MainActivity extends Activity {
                     }
                 });
             } catch (Exception e) {
-                handler.post(() -> setChatConn(false, "未连接家庭服务器，请确认小主机已开机"));
+                handler.post(() -> {
+                    pollingMessages = false;
+                    setChatConn(false, "未连接家庭服务器，请确认小主机已开机");
+                });
             }
         });
     }
@@ -750,8 +785,9 @@ public class MainActivity extends Activity {
                     out.write(o.toString().getBytes(StandardCharsets.UTF_8));
                 }
                 int code = c.getResponseCode();
-                String body = new String((code < 300 ? c.getInputStream() : c.getErrorStream())
-                        .readAllBytes(), StandardCharsets.UTF_8);
+                InputStream respIn = code < 300 ? c.getInputStream() : c.getErrorStream();
+                String body = respIn == null ? "" : new String(
+                        respIn.readAllBytes(), StandardCharsets.UTF_8);
                 c.disconnect();
                 if (code < 200 || code >= 300) throw new Exception(body);
                 String ft = new JSONObject(body).optString("family_token");
@@ -954,6 +990,18 @@ public class MainActivity extends Activity {
             }
         } catch (Exception ignored) { }
         if (name == null || name.isEmpty()) name = "file";
+        if (!name.contains(".")) {
+            if (req == REQ_PICK_IMAGE) {
+                if ("image/png".equals(mime)) name += ".png";
+                else if ("image/webp".equals(mime)) name += ".webp";
+                else if ("image/gif".equals(mime)) name += ".gif";
+                else name += ".jpg";
+            } else if (mime != null) {
+                String ext = android.webkit.MimeTypeMap.getSingleton()
+                        .getExtensionFromMimeType(mime);
+                if (ext != null && !ext.isEmpty()) name += "." + ext;
+            }
+        }
         if (size > MAX_MEDIA_BYTES) {
             Toast.makeText(this, "文件太大（最多100MB）", Toast.LENGTH_LONG).show();
             return;
@@ -991,7 +1039,7 @@ public class MainActivity extends Activity {
             try {
                 String url = base + "/api/media?kind=" + kind
                         + "&duration_sec=" + durationSec + "&from="
-                        + URLEncoder.encode(pref(KEY_NAME), "UTF-8");
+                        + URLEncoder.encode(mySenderName(), "UTF-8");
                 HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
@@ -999,7 +1047,7 @@ public class MainActivity extends Activity {
                 c.setReadTimeout(120000);
                 c.setRequestProperty("Content-Type", mime);
                 c.setRequestProperty("X-File-Name",
-                        URLEncoder.encode(name, "UTF-8"));
+                        URLEncoder.encode(name, "UTF-8").replace("+", "%20"));
                 authHeaders(c);
                 if (size > 0) c.setFixedLengthStreamingMode(size);
                 else c.setChunkedStreamingMode(8192);
@@ -1070,7 +1118,8 @@ public class MainActivity extends Activity {
                 if (!dir.exists()) dir.mkdirs();
                 String safe = mediaName == null || mediaName.isEmpty()
                         ? mediaId : mediaName.replaceAll("[\\\\/:*?\"<>|]", "_");
-                File f = new File(dir, mediaId.substring(0, 8) + "_" + safe);
+                String prefix = mediaId.length() >= 8 ? mediaId.substring(0, 8) : mediaId;
+                File f = new File(dir, prefix + "_" + safe);
                 try (InputStream in = c.getInputStream();
                      OutputStream out = new FileOutputStream(f)) {
                     byte[] buf = new byte[8192]; int n;
@@ -1080,8 +1129,24 @@ public class MainActivity extends Activity {
                 handler.post(() -> {
                     if ("voice".equals(kind)) playVoice(f);
                     else if ("image".equals(kind)) {
+                        BitmapFactory.Options opts = new BitmapFactory.Options();
+                        opts.inJustDecodeBounds = true;
+                        BitmapFactory.decodeFile(f.getAbsolutePath(), opts);
+                        int sample = 1;
+                        while (opts.outWidth / sample > 2048 || opts.outHeight / sample > 2048) {
+                            sample *= 2;
+                        }
+                        opts.inJustDecodeBounds = false;
+                        opts.inSampleSize = sample;
+                        android.graphics.Bitmap bmp = BitmapFactory.decodeFile(
+                                f.getAbsolutePath(), opts);
+                        if (bmp == null) {
+                            Toast.makeText(this, "图片无法打开（格式不支持或已损坏）",
+                                    Toast.LENGTH_SHORT).show();
+                            return;
+                        }
                         ImageView iv = new ImageView(this);
-                        iv.setImageBitmap(BitmapFactory.decodeFile(f.getAbsolutePath()));
+                        iv.setImageBitmap(bmp);
                         iv.setAdjustViewBounds(true);
                         new AlertDialog.Builder(this).setView(iv)
                                 .setPositiveButton("关闭", null).show();
@@ -1341,7 +1406,7 @@ public class MainActivity extends Activity {
             c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             authHeaders(c);
             JSONObject o = new JSONObject();
-            o.put("from", pref(KEY_NAME).isEmpty() ? "me" : pref(KEY_NAME));
+            o.put("from", mySenderName());
             o.put("text", body);
             try (OutputStream out = c.getOutputStream()) {
                 out.write(o.toString().getBytes(StandardCharsets.UTF_8));
@@ -1762,28 +1827,29 @@ public class MainActivity extends Activity {
     private JSONObject postLocal(String path, JSONObject body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(
                 "http://127.0.0.1:18080" + path).openConnection();
-        c.setRequestMethod("POST");
-        c.setConnectTimeout(3000); c.setReadTimeout(3000);
-        c.setRequestProperty("Content-Type", "application/json");
-        c.setDoOutput(true);
-        try (OutputStream out = c.getOutputStream()) {
-            out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+        try {
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(3000); c.setReadTimeout(3000);
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setDoOutput(true);
+            try (OutputStream out = c.getOutputStream()) {
+                out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            int code = c.getResponseCode();
+            InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
+            String resp = in == null ? "" : new String(
+                    in.readAllBytes(), StandardCharsets.UTF_8);
+            return new JSONObject(resp);
+        } finally {
+            c.disconnect();
         }
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader r = new BufferedReader(
-                new InputStreamReader(c.getInputStream()))) {
-            String line;
-            while ((line = r.readLine()) != null) sb.append(line);
-        }
-        return new JSONObject(sb.toString());
     }
 
     private void saveServer() {
-        String s = serverInput.getText().toString().trim();
-        if (!s.isEmpty() && !s.startsWith("http://") && !s.startsWith("https://")) {
-            s = "http://" + s;
-            serverInput.setText(s);
-        }
+        String s = normalizeServerUrl(serverInput.getText().toString());
+        if (!s.isEmpty()) serverInput.setText(s);
+        String prev = serverBase();
+        if (!s.equals(prev)) lastMsgId = 0;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString(KEY_SERVER, s).apply();
         Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
@@ -1860,6 +1926,7 @@ public class MainActivity extends Activity {
     /** 把找到的小主机地址填入 serverInput 并保存，随后探测聊天连接。 */
     private void applyDiscovered(String ip, JSONObject o) {
         String addr = "http://" + ip + ":" + discoverPort(o);
+        if (!addr.equals(serverBase())) lastMsgId = 0;
         serverInput.setText(addr);
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString(KEY_SERVER, addr).apply();
@@ -2064,12 +2131,7 @@ public class MainActivity extends Activity {
      * 机主令牌填了才带 X-Agent-Token（首次配置可留空）。
      */
     private void pushAdminConfigToHost() {
-        String base = serverInput.getText().toString().trim();
-        if (!base.isEmpty() && !base.startsWith("http://")
-                && !base.startsWith("https://")) {
-            base = "http://" + base;
-        }
-        while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+        String base = normalizeServerUrl(serverInput.getText().toString());
         if (base.isEmpty()) {
             Toast.makeText(this, "请先填家庭服务器地址，或点“自动查找小主机”",
                     Toast.LENGTH_LONG).show();
@@ -2148,6 +2210,7 @@ public class MainActivity extends Activity {
                 }
                 if (success) {
                     // 下发用的地址与控制面一并保存，机密与机主令牌不留明文
+                    if (!target.equals(serverBase())) lastMsgId = 0;
                     serverInput.setText(target);
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                             .putString(KEY_SERVER, target)
@@ -2217,8 +2280,9 @@ public class MainActivity extends Activity {
     };
 
     private void fetchStatus() {
+        HttpURLConnection c = null;
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(
+            c = (HttpURLConnection) new URL(
                     "http://127.0.0.1:18080/uistatus").openConnection();
             c.setConnectTimeout(1500);
             c.setReadTimeout(1500);
@@ -2239,15 +2303,19 @@ public class MainActivity extends Activity {
                     statusView.setText("未配置组网：请在管理员选项填自己 Tailscale 机密");
                 } else if (failed) {
                     statusView.setText("连接失败，请检查网络后重试");
+                } else if (!status.isEmpty()) {
+                    statusView.setText(status);
                 } else if (!hostname.isEmpty()) {
-                    statusView.setText(status.isEmpty() ? "本机组网已连接" : status);
+                    statusView.setText("本机组网已连接");
                 }
                 if (!hostname.isEmpty()) agentHostname = hostname;
                 refreshButtons();
-                    });
+            });
         } catch (Exception ignored) {
             // agent 未启动或端口未就绪；若已点启动则做超时/秒退检测
             handler.post(this::checkStartTimeout);
+        } finally {
+            if (c != null) c.disconnect();
         }
     }
 
@@ -2289,6 +2357,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
         if (callDialog != null) { callDialog.dismiss(); callDialog = null; }
         if (recording) finishRecording(true);
         if (player != null) { player.release(); player = null; }

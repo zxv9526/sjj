@@ -23,6 +23,8 @@ jobs:
           curl -fsSL https://dl.google.com/android/repository/platform-tools-latest-windows.zip -o pt.zip
           unzip -q pt.zip -d pt_tmp
           cp -r pt_tmp/platform-tools/* phone-root-bundle/tools/
+          test -f phone-root-bundle/tools/adb.exe
+          test -f phone-root-bundle/tools/fastboot.exe
           (cd phone-root-bundle && zip -qr ../phone-root-agent-windows.zip .)
           rm -rf pt.zip pt_tmp phone-root-bundle
       - uses: actions/upload-artifact@v4
@@ -38,40 +40,29 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: {go-version-file: agent/go.mod}
-      - name: Build android agent
+      - name: Build android agent into jniLibs
         working-directory: agent
         run: |
-          mkdir -p ../android/app/src/main/assets
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../android/app/src/main/assets/agent .
+          mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../android/app/src/main/jniLibs/arm64-v8a/libnasagent.so .
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '17'}
       - name: Accept SDK licenses
         run: |
-          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-      # x86_64 agent for emulator / x86_64 phones (best-effort, needs NDK clang)
-      - name: Build x86_64 agent
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+      # android/amd64 必须 cgo 外部链接（CGO_ENABLED=0 会直接报错），用 NDK clang 构建 x86_64，
+      # 供 Revyl 等 x86_64 模拟器使用；真机走上面的 arm64-v8a。
+      - name: Build x86_64 android agent into jniLibs
         working-directory: agent
         run: |
-          mkdir -p ../android/app/src/main/assets
-          export CC=$(ls $ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/*/bin/x86_64-linux-android24-clang | head -1)
-          CGO_ENABLED=1 GOOS=android GOARCH=amd64 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../android/app/src/main/assets/agent-x86_64 . || true
+          mkdir -p ../android/app/src/main/jniLibs/x86_64
+          export CC=$ANDROID_HOME/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang
+          GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../android/app/src/main/jniLibs/x86_64/libnasagent.so .
       - uses: gradle/actions/setup-gradle@v4
-        with: {gradle-version: '8.9'}
+        with: {gradle-version: '8.7'}
       - name: Build APK
         working-directory: android
         run: gradle assembleDebug
-      - name: Rename APK to nasapp.apk
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk nasapp.apk
-      - name: Bundle APK into phone-root zip
-        run: |
-          mkdir -p bundle
-          unzip -q phone-root-agent-windows.zip -d bundle 2>/dev/null || true
-          cp nasapp.apk bundle/
-          (cd bundle && zip -qr ../phone-root-bundle.zip .)
-          rm -rf bundle
       - uses: actions/upload-artifact@v4
-        with:
-          name: phone-root-bundle
-          path: |
-            phone-root-bundle.zip
-            nasapp.apk
+        with: {name: agent-apk, path: 'android/app/build/outputs/apk/debug/*.apk'}

@@ -116,8 +116,6 @@ func main() {
 		if *controlURL == "" && cu != "" {
 			*controlURL = cu
 		}
-		if *authKey == "" {
-		}
 	}
 	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
 	setupLogFile(*stateDir)
@@ -127,13 +125,13 @@ func main() {
 	setUIIdentity(*hostname, token)
 	needActivation := *authKey == "" && !hasTsnetState(*stateDir)
 	if needActivation {
-		setUINeedActivation(true, "等待输入激活码")
+		setUINeedActivation(true, "等待输入 Tailscale 机密或激活码")
 	}
 	checkTools()
 	startUI() // 本地 UI 全平台启动（APK 轮询 127.0.0.1:18080/uistatus）；自动开浏览器只限 Windows，见 ui.go
 	for needActivation {
 		code := <-activationCh
-		k, cu := parseHC2Full(code)
+		k, cu := parseAuthInputFull(code)
 		*authKey = k
 		if *controlURL == "" && cu != "" {
 			*controlURL = cu
@@ -141,7 +139,7 @@ func main() {
 		if *authKey != "" {
 			break
 		}
-		setUINeedActivation(true, "激活码不正确，请检查后重新粘贴")
+		setUINeedActivation(true, "机密或激活码不正确，请检查后重新粘贴")
 	}
 	// 连接/监听失败不死等：界面提供“重新连接”和“退出程序”，客户点重新连接后重试。
 	for {
@@ -285,6 +283,17 @@ func parseHC2(code string) string {
 	return k
 }
 
+func parseAuthInputFull(code string) (string, string) {
+	s := strings.TrimSpace(code)
+	if strings.HasPrefix(s, "tskey-") {
+		if len(s) >= 20 {
+			return s, ""
+		}
+		return "", ""
+	}
+	return parseHC2Full(s)
+}
+
 func parseHC2Full(code string) (string, string) {
 	s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(code), "HC2:"))
 	raw, err := base64.RawURLEncoding.DecodeString(s)
@@ -351,7 +360,7 @@ func readActivationFileFull(stateDir string) (string, string) {
 		if b, err := os.ReadFile(p); err == nil {
 			code := strings.TrimSpace(string(b))
 			if code != "" {
-				return parseHC2Full(code)
+				return parseAuthInputFull(code)
 			}
 		}
 	}

@@ -718,7 +718,7 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		// 带到新系统，agent 以同一 hostname、同一配对令牌回连。
 		CarryOverConfig *bool `json:"carry_over_config"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		http.Error(w, "bad request: invalid json", http.StatusBadRequest)
 		return
 	}
@@ -977,12 +977,13 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		"work_dir":          workDir,
 		"kernel_url":        req.KernelURL,
 		"initrd_url":        req.InitrdURL,
-		"agent_url":         req.AgentURL,
-		"carry_over":        carryOver,
-		"carry_over_config": carryOver,
-		"username":          username,
-		"password":          password,
-		"target_disk":       targetDisk,
+		"agent_url":               req.AgentURL,
+		"carry_over":              carryOver,
+		"carry_over_config":       carryOver,
+		"carry_over_has_auth_key": carryOver && cfg.AuthKey != "",
+		"username":                username,
+		"password":                password,
+		"target_disk":             targetDisk,
 		"precheck":          pre,
 	})
 }

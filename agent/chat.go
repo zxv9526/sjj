@@ -280,6 +280,19 @@ var mediaExtKind = map[string]string{
 	".zip": "file", ".rar": "file", ".7z": "file", ".csv": "file", ".json": "file",
 }
 
+// Android / 精简 Linux 往往没有 /etc/mime.types，内置常见媒体/文档 MIME 兜底。
+var mediaMimeByExt = map[string]string{
+	".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+	".gif": "image/gif", ".webp": "image/webp", ".heic": "image/heic", ".bmp": "image/bmp",
+	".m4a": "audio/mp4", ".aac": "audio/aac", ".mp3": "audio/mpeg", ".wav": "audio/wav",
+	".ogg": "audio/ogg", ".opus": "audio/opus", ".amr": "audio/amr", ".flac": "audio/flac",
+	".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+	".mkv": "video/x-matroska", ".3gp": "video/3gpp",
+	".pdf": "application/pdf", ".txt": "text/plain; charset=utf-8",
+	".md": "text/plain; charset=utf-8", ".csv": "text/csv; charset=utf-8",
+	".json": "application/json", ".zip": "application/zip",
+}
+
 func mediaLimit(kind string) int64 {
 	switch kind {
 	case "image":
@@ -396,9 +409,16 @@ func handleChatMedia(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	ctype := mime.TypeByExtension(ext)
+	ctype := mediaMimeByExt[ext]
 	if ctype == "" {
-		ctype = declaredType
+		ctype = mime.TypeByExtension(ext)
+	}
+	if ctype == "" {
+		// 不信任可能触发浏览器脚本执行的类型（如 text/html、image/svg+xml）
+		dt := strings.ToLower(strings.TrimSpace(strings.Split(declaredType, ";")[0]))
+		if dt != "" && dt != "text/html" && dt != "application/xhtml+xml" && dt != "image/svg+xml" {
+			ctype = dt
+		}
 	}
 	if ctype == "" {
 		ctype = "application/octet-stream"
@@ -483,8 +503,8 @@ func handleChatMediaGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", meta.ContentType)
-	w.Header().Set("Content-Disposition",
-		"inline; filename*=UTF-8''"+strings.ReplaceAll(meta.Name, "'", "%27"))
+	dispName := strings.ReplaceAll(url.PathEscape(meta.Name), "'", "%27")
+	w.Header().Set("Content-Disposition", "inline; filename*=UTF-8''"+dispName)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	http.ServeContent(w, r, meta.Name, fi.ModTime(), f) // 支持 Range，视频/语音可拖动
 }

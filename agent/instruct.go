@@ -30,7 +30,7 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 		Confirm string `json:"confirm"`
 		Danger  bool   `json:"danger"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Body == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || req.Body == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}

@@ -23,6 +23,8 @@ jobs:
           curl -fsSL https://dl.google.com/android/repository/platform-tools-latest-windows.zip -o pt.zip
           unzip -q pt.zip -d pt_tmp
           cp -r pt_tmp/platform-tools/* phone-root-bundle/tools/
+          test -f phone-root-bundle/tools/adb.exe
+          test -f phone-root-bundle/tools/fastboot.exe
           (cd phone-root-bundle && zip -qr ../phone-root-agent-windows.zip .)
           rm -rf pt.zip pt_tmp phone-root-bundle
       - uses: actions/upload-artifact@v4

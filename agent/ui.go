@@ -231,8 +231,14 @@ async function saveAdmin(btn){
  btn.disabled=false;
 }
 async function toggleAssist(){
- const s=await (await fetch('/uistatus')).json();
- await fetch('/admin/remote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:!s.remote_enabled})});
+ const ab=document.getElementById('assistBtn');
+ if(ab) ab.disabled=true;
+ try{
+  const s=await (await fetch('/uistatus')).json();
+  const r=await (await fetch('/admin/remote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:!s.remote_enabled})})).json();
+  if(r && typeof r.remote_enabled==='boolean') applyRemote(r.remote_enabled);
+ }catch(e){}
+ if(ab) ab.disabled=false;
 }
 async function toggleRemote(){
  const rb=document.getElementById('remoteBtn');
@@ -429,6 +435,9 @@ poll();
 			return
 		}
 		enabled := toggleRemote()
+		cfg := currentConfig()
+		cfg.RemoteAssist = &enabled
+		_ = saveTailscaleConfig(cfg)
 		if enabled {
 			addOp("您已恢复远程控制")
 		} else {
@@ -574,10 +583,17 @@ func saveAdminConfig(input, control string) string {
 	if err := saveTailscaleConfig(cfg); err != nil {
 		return "保存失败：" + err.Error()
 	}
-	if snapshotUI().NeedActivation {
+	snap := snapshotUI()
+	if snap.NeedActivation {
 		setUINeedActivation(false, "正在连接，请稍候…")
 		select {
 		case activationCh <- cfg:
+		default:
+		}
+	} else if snap.Failed {
+		setUIRetry()
+		select {
+		case retryCh <- struct{}{}:
 		default:
 		}
 	}

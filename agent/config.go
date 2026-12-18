@@ -74,8 +74,8 @@ func currentConfig() tailscaleConfig {
 // 或旧 HC2 激活码（兼容已发客户）。不接受空/明显乱填。
 func validateAuthKey(k string) bool {
 	k = strings.TrimSpace(k)
-	if strings.HasPrefix(k, "tskey-") && len(k) >= 20 {
-		return true
+	if strings.HasPrefix(k, "tskey-") {
+		return len(k) >= 20
 	}
 	return parseHC2(k) != ""
 }

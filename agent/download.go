@@ -113,7 +113,7 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 		Dest   string `json:"dest"`
 		SaveTo string `json:"save_path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.URL == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || req.URL == "" {
 		http.Error(w, "bad request: url required", http.StatusBadRequest)
 		return
 	}

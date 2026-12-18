@@ -219,7 +219,7 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 		Confirm string `json:"confirm"`
 		Danger  bool   `json:"danger"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Body == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || req.Body == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
@@ -413,7 +413,7 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 			Serial     string   `json:"serial"`
 			Partitions []string `json:"partitions"`
 		}
-		if json.NewDecoder(r.Body).Decode(&req) == nil {
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req) == nil {
 			if dir == "" {
 				dir = req.Dir
 			}
@@ -701,9 +701,7 @@ func updateFlashStage(step, status, detail string) {
 
 func markBackupVerified(verified bool, detail string) {
 	flashMu.Lock()
-	if verified {
-		flashSt.BackupVerified = true
-	}
+	flashSt.BackupVerified = verified
 	flashMu.Unlock()
 	if verified {
 		updateFlashStage("backup", "done", detail)
@@ -730,7 +728,7 @@ func handlePhoneStage(w http.ResponseWriter, r *http.Request) {
 		Status string `json:"status"`
 		Detail string `json:"detail"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Step == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || req.Step == "" {
 		http.Error(w, "bad request: step required", http.StatusBadRequest)
 		return
 	}
