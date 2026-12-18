@@ -68,6 +68,13 @@ import java.util.concurrent.Executors;
  */
 /** 模块：AppBase。由 MainActivity 拆分，继承链见 README 维护说明。 */
 abstract class AppBase extends Activity {
+    protected abstract void pollMessages();
+    protected abstract android.widget.TextView addBubble(String a,String b,boolean c,long d,Runnable e);
+    protected abstract void showCallPlaceholder(boolean v);
+    protected abstract String mySenderName();
+    protected abstract void setChatConn(boolean ok,String msg);
+    protected abstract void addSystemMsg(String msg);
+    protected abstract void showPage(int idx);
     protected static final String PREFS = "family_nas";
     protected static final String KEY_SERVER = "chat_server";
     protected static final String KEY_NAME = "chat_name";

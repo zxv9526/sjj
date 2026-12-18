@@ -385,7 +385,7 @@ abstract class SettingsModule extends NetModule {
         @Override
         public void run() {
             if (!polling) return;
-            io.execute(MainActivity.this::fetchStatus);
+            io.execute(SettingsModule.this::fetchStatus);
             handler.postDelayed(this, 2000);
         }
     };

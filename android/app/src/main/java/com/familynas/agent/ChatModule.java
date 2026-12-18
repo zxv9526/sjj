@@ -371,7 +371,7 @@ abstract class ChatModule extends CallModule {
                     if (!expectedBase.equals(serverBase())) return;
                     setChatConn(true, "已连接家庭服务器");
                     if (o.optBoolean("has_more")) handler.postDelayed(
-                            MainActivity.this::pollMessages, 300);
+                            this::pollMessages, 300);
                     if (arr == null) return;
                     String me = mySenderName();
                     for (int i = 0; i < arr.length(); i++) {
