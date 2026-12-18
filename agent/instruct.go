@@ -15,6 +15,7 @@ var (
 	instructBody    string
 	instructConfirm string
 	instructAcked   bool
+	instructDanger  bool
 )
 
 func handleInstruct(w http.ResponseWriter, r *http.Request) {
@@ -26,6 +27,7 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 		Title   string `json:"title"`
 		Body    string `json:"body"`
 		Confirm string `json:"confirm"`
+		Danger  bool   `json:"danger"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Body == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
@@ -39,7 +41,7 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 	}
 	instructMu.Lock()
 	instructID++
-	instructTitle, instructBody, instructConfirm = req.Title, req.Body, req.Confirm
+	instructTitle, instructBody, instructConfirm, instructDanger = req.Title, req.Body, req.Confirm, req.Danger
 	instructAcked = false
 	id := instructID
 	instructMu.Unlock()

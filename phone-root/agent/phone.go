@@ -53,18 +53,48 @@ func runTool(tool string, args ...string) string {
 	return s
 }
 
+// parseDeviceList 解析 adb/fastboot devices 输出，过滤 daemon 提示行（* 开头）。
+func parseDeviceList(out string) []map[string]string {
+	list := []map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(strings.TrimSpace(line))
+		if len(f) < 2 || f[0] == "List" || strings.HasPrefix(f[0], "*") {
+			continue
+		}
+		list = append(list, map[string]string{"serial": f[0], "state": f[1]})
+	}
+	return list
+}
+
 func handlePhoneStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("X-Agent-Token") != token {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	adb, fb := findTool("adb"), findTool("fastboot")
-	writeJSON(w, map[string]any{
+	adbOut, fbOut := runTool(adb, "devices"), runTool(fb, "devices")
+	fbList := parseDeviceList(fbOut)
+	resp := map[string]any{
 		"adb_found": adb != "", "fastboot_found": fb != "",
-		"adb_devices":      runTool(adb, "devices"),
-		"fastboot_devices": runTool(fb, "devices"),
-		"version":          version,
-	})
+		"adb_devices": adbOut, "adb_device_list": parseDeviceList(adbOut),
+		"fastboot_devices": fbOut, "fastboot_device_list": fbList,
+		"version": version,
+	}
+	// 手机在 fastboot 模式时补关键信息，刷机前核对型号/解锁/槽位
+	if fb != "" && len(fbList) > 0 {
+		info := map[string]string{}
+		for _, k := range []string{"product", "unlocked", "current-slot"} {
+			out := runTool(fb, "getvar", k)
+			info[k] = out
+			for _, line := range strings.Split(out, "\n") {
+				if strings.HasPrefix(line, k+":") {
+					info[k] = strings.TrimSpace(strings.TrimPrefix(line, k+":"))
+				}
+			}
+		}
+		resp["fastboot_info"] = info
+	}
+	writeJSON(w, resp)
 }
 
 // 检测手机型号/版本/解锁状态，刷机前必须先跑这个
@@ -79,17 +109,27 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	devices := runTool(adb, "devices")
+	list := parseDeviceList(devices)
+	var ready []string
 	state := "none"
-	for _, line := range strings.Split(devices, "\n") {
-		f := strings.Fields(line)
-		if len(f) >= 2 && f[0] != "List" {
-			state = f[1] // device / unauthorized / offline
+	for _, dev := range list {
+		if dev["state"] == "device" {
+			ready = append(ready, dev["serial"])
+		} else if state == "none" {
+			state = dev["state"] // unauthorized / offline
 		}
 	}
-	if state != "device" {
-		writeJSON(w, map[string]any{"adb_state": state, "adb_devices": devices, "props": map[string]string{}})
+	if len(ready) > 1 {
+		// 多台手机同时连接：不猜，返回列表让客服确认只留一台
+		writeJSON(w, map[string]any{"adb_state": "multiple", "adb_devices": devices, "adb_device_list": list, "props": map[string]string{}})
 		return
 	}
+	if len(ready) == 0 {
+		writeJSON(w, map[string]any{"adb_state": state, "adb_devices": devices, "adb_device_list": list, "props": map[string]string{}})
+		return
+	}
+	serial := ready[0]
+	state = "device"
 	props := map[string]string{}
 	for _, k := range []string{
 		"ro.product.model", "ro.product.device", "ro.product.brand",
@@ -97,10 +137,12 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		"ro.build.display.id", "ro.build.fingerprint",
 		"ro.boot.flash.locked", "ro.boot.verifiedbootstate",
 		"ro.build.slot_suffix",
+		"ro.build.ab_update", "ro.build.version.incremental",
+		"sys.oem_unlock_allowed", "ro.boot.vbmeta.device_state",
 	} {
-		props[k] = runTool(adb, "shell", "getprop", k)
+		props[k] = runTool(adb, "-s", serial, "shell", "getprop", k)
 	}
-	writeJSON(w, map[string]any{"adb_state": state, "props": props, "adb_devices": devices})
+	writeJSON(w, map[string]any{"adb_state": state, "serial": serial, "props": props, "adb_devices": devices, "adb_device_list": list})
 }
 
 // 弹窗指令：Muse 远程推送，客户电脑界面弹出，客户点确认后 Muse 能查到
@@ -111,6 +153,7 @@ var (
 	instructBody    string
 	instructConfirm string
 	instructAcked   bool
+	instructDanger  bool
 )
 
 func handleInstruct(w http.ResponseWriter, r *http.Request) {
@@ -122,6 +165,7 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 		Title   string `json:"title"`
 		Body    string `json:"body"`
 		Confirm string `json:"confirm"`
+		Danger  bool   `json:"danger"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Body == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
@@ -135,7 +179,7 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 	}
 	instructMu.Lock()
 	instructID++
-	instructTitle, instructBody, instructConfirm = req.Title, req.Body, req.Confirm
+	instructTitle, instructBody, instructConfirm, instructDanger = req.Title, req.Body, req.Confirm, req.Danger
 	instructAcked = false
 	id := instructID
 	instructMu.Unlock()

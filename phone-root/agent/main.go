@@ -60,6 +60,7 @@ func main() {
 	}
 	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
 	setupLogFile(*stateDir)
+	acquireSingleInstance(*stateDir)
 	token = loadOrCreateToken(*stateDir)
 	uiHostname, uiToken = *hostname, token
 	needActivation := runtime.GOOS == "windows" && *authKey == "" && !hasTsnetState(*stateDir)
@@ -147,10 +148,19 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	if !remoteIsEnabled() {
+		addOp("客服尝试远程操作，已被您暂停")
+		writeJSON(w, map[string]any{"error": "remote control paused by customer"})
+		return
+	}
 	timeout := time.Duration(req.Timeout) * time.Second
-	if timeout <= 0 || timeout > 10*time.Minute {
+	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
+	if timeout > 30*time.Minute {
+		timeout = 30 * time.Minute
+	}
+	addOp("客服执行：" + firstLine(req.Cmd))
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 

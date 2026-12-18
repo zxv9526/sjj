@@ -3,7 +3,8 @@ Description=Family NAS agent
 After=network-online.target
 Wants=network-online.target
 [Service]
-ExecStart=/usr/local/bin/family-nas-agent -hostname %H
+StateDirectory=family-nas-agent
+ExecStart=/usr/local/bin/family-nas-agent -hostname %H -state /var/lib/family-nas-agent
 Restart=always
 RestartSec=5
 [Install]

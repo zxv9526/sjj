@@ -22,6 +22,24 @@ try { Get-BitLockerVolume | ForEach-Object { J BitLocker "$($_.MountPoint) $($_.
 J Model "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
 try { Get-Disk | ForEach-Object { J DiskStyle "$($_.Number) $($_.PartitionStyle) Boot=$($_.IsBoot) $([math]::Round($_.Size/1GB))GB" } } catch { J DiskStyle 'unknown' }
 J OS (Get-CimInstance Win32_OperatingSystem).Caption
+try { J IsAdmin ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { J IsAdmin 'unknown' }
+try {
+  $adapters = Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' }
+  $wifi = $adapters | Where-Object { $_.Name -match 'Wi-?Fi|WLAN' -or $_.InterfaceDescription -match 'Wireless|Wi-?Fi|802\.11' }
+  $wired = $adapters | Where-Object { $_ -notin $wifi }
+  J HasWiredEthernet ([bool]$wired)
+  J HasWiFi ([bool]$wifi)
+  J NetworkType $(if($wired -and $wifi){'Wired+WiFi'}elseif($wired){'Wired'}elseif($wifi){'WiFi'}else{'none'})
+} catch { J NetworkType 'unknown' }
+try {
+  $drive = Get-PSDrive ($env:SystemDrive.TrimEnd(':'))
+  J SystemDrive $env:SystemDrive
+  J SystemDriveFreeGB ([math]::Round($drive.Free/1GB,1))
+} catch { J SystemDriveFreeGB 'unknown' }
+try {
+  $hb = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name HiberbootEnabled).HiberbootEnabled
+  J FastStartup ([bool]$hb)
+} catch { J FastStartup 'unknown' }
 `
 
 const linuxDetect = `
@@ -32,6 +50,9 @@ lsblk -d -o NAME,SIZE,MODEL 2>/dev/null | tail -n +2 | while read l; do echo Dis
 ip -br link 2>/dev/null | while read l; do echo NIC=$l; done
 echo UEFI=$([ -d /sys/firmware/efi ] && echo true || echo false)
 echo OS=$(. /etc/os-release 2>/dev/null; echo $PRETTY_NAME)
+echo IsAdmin=$([ "$(id -u)" = 0 ] && echo true || echo false)
+echo SystemDriveFreeGB=$(df -BG / 2>/dev/null | awk 'NR==2{gsub("G","",$4); print $4}')
+echo FastStartup=n/a
 `
 
 func handleDetect(w http.ResponseWriter, r *http.Request) {
