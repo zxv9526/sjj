@@ -1,0 +1,401 @@
+package com.familynas.agent;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.database.Cursor;
+import android.graphics.BitmapFactory;
+import android.provider.OpenableColumns;
+import android.widget.ImageView;
+import android.content.ClipboardManager;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaPlayer;
+import android.media.MediaRecorder;
+import android.net.Uri;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * 底部导航四页：聊天 / 家庭 / 文件 / 设置（文件与家庭位置已互换）。
+ * 聊天服务跑在客户小主机上，服务器地址在设置页填写；
+ * 未连接时聊天页可本地发消息预览，连接后经 HTTP 发送到小主机。
+ */
+/** 模块：MediaModule。由 MainActivity 拆分，继承链见 README 维护说明。 */
+abstract class MediaModule extends AppBase {
+    protected void startRecording() {
+        if (recording) return;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},
+                    REQ_RECORD_AUDIO);
+            Toast.makeText(this, "请允许录音权限后，再长按录音", Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            File dir = new File(getCacheDir(), "voice");
+            if (!dir.exists()) dir.mkdirs();
+            recordFile = new File(dir, "voice_" + System.currentTimeMillis() + ".m4a");
+            recorder = new MediaRecorder();
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+            recorder.setAudioSamplingRate(16000);
+            recorder.setAudioEncodingBitRate(32000);
+            recorder.setAudioChannels(1);
+            recorder.setOutputFile(recordFile.getAbsolutePath());
+            recorder.prepare();
+            recorder.start();
+            recording = true;
+            recordCancelled = false;
+            recordStartMs = System.currentTimeMillis();
+            msgInput.setBackground(roundBg(Color.parseColor("#FDE8E8"), 8));
+            updateRecordingHint();
+            handler.postDelayed(this::tickRecording, 500);
+        } catch (Exception e) {
+            releaseRecorder();
+            Toast.makeText(this, "录音启动失败，请检查麦克风权限", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    protected void tickRecording() {
+        if (!recording) return;
+        updateRecordingHint();
+        handler.postDelayed(this::tickRecording, 500);
+    }
+
+    protected void updateRecordingHint() {
+        long sec = Math.max(0, (System.currentTimeMillis() - recordStartMs) / 1000);
+        msgInput.setHint(recordCancelled
+                ? "松开取消录音"
+                : "正在录音 " + sec + "″…松开发送，上滑取消");
+    }
+
+    protected void finishRecording(boolean cancel) {
+        if (!recording) return;
+        recording = false;
+        long sec = Math.max(0, Math.round(
+                (System.currentTimeMillis() - recordStartMs) / 1000f));
+        boolean stopped = false;
+        if (recorder != null) {
+            try { recorder.stop(); stopped = true; } catch (Exception ignored) { }
+        }
+        releaseRecorder();
+        msgInput.setBackground(roundBg(BG, 8));
+        msgInput.setHint("长按录制语音聊天，点击输入文本");
+        File f = recordFile;
+        recordFile = null;
+        if (cancel) {
+            if (f != null) f.delete();
+            Toast.makeText(this, "已取消录音", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!stopped || sec < 1 || f == null || !f.exists() || f.length() == 0) {
+            if (f != null) f.delete();
+            Toast.makeText(this, "录音太短，长按久一点再松开", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String label = "🎤 语音消息 " + sec + "″";
+        TextView status = addBubble("我", label + "（点击播放）",
+                true, System.currentTimeMillis(), () -> playVoice(f));
+        if (serverBase().isEmpty()) {
+            if (status != null) status.setText("未连接，仅本机预览");
+        } else {
+            uploadMedia("voice", f.getName(), f.length(), "audio/mp4", (int) sec,
+                    label, status, () -> new FileInputStream(f));
+        }
+    }
+
+    protected void releaseRecorder() {
+        if (recorder != null) {
+            try { recorder.reset(); } catch (Exception ignored) { }
+            try { recorder.release(); } catch (Exception ignored) { }
+            recorder = null;
+        }
+    }
+
+    protected void playVoice(File f) {
+        try {
+            if (player != null) {
+                player.stop();
+                player.release();
+                player = null;
+                return;
+            }
+            player = new MediaPlayer();
+            player.setDataSource(f.getAbsolutePath());
+            player.setOnCompletionListener(mp -> {
+                mp.release();
+                if (player == mp) player = null;
+            });
+            player.prepare();
+            player.start();
+            Toast.makeText(this, "正在播放，再点一次停止", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            if (player != null) { player.release(); player = null; }
+            Toast.makeText(this, "语音播放失败", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+
+    // ---------- 媒体发送（图片/文件/语音）与通话占位 ----------
+
+    protected interface StreamSupplier { InputStream open() throws Exception; }
+
+    protected void showAttachMenu() {
+        new AlertDialog.Builder(this).setTitle("发送")
+                .setItems(new String[]{"🖼 发送图片", "📎 发送文件",
+                        "📞 语音通话", "📹 视频通话"}, (d, which) -> {
+                    if (which == 0) pickMedia(true);
+                    else if (which == 1) pickMedia(false);
+                    else showCallPlaceholder(which == 3);
+                }).show();
+    }
+
+    protected void pickMedia(boolean image) {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(image ? "image/*" : "*/*");
+        try {
+            startActivityForResult(i, image ? REQ_PICK_IMAGE : REQ_PICK_FILE);
+        } catch (Exception e) {
+            Toast.makeText(this, "打不开文件选择器", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int result, Intent data) {
+        super.onActivityResult(req, result, data);
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (req != REQ_PICK_IMAGE && req != REQ_PICK_FILE) return;
+        Uri uri = data.getData();
+        String name = "file", mime = getContentResolver().getType(uri);
+        long size = -1;
+        try (Cursor c = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE},
+                null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                name = c.getString(0);
+                if (!c.isNull(1)) size = c.getLong(1);
+            }
+        } catch (Exception ignored) { }
+        if (name == null || name.isEmpty()) name = "file";
+        if (!name.contains(".")) {
+            if (req == REQ_PICK_IMAGE) {
+                if ("image/png".equals(mime)) name += ".png";
+                else if ("image/webp".equals(mime)) name += ".webp";
+                else if ("image/gif".equals(mime)) name += ".gif";
+                else name += ".jpg";
+            } else if (mime != null) {
+                String ext = android.webkit.MimeTypeMap.getSingleton()
+                        .getExtensionFromMimeType(mime);
+                if (ext != null && !ext.isEmpty()) name += "." + ext;
+            }
+        }
+        if (size > MAX_MEDIA_BYTES) {
+            Toast.makeText(this, "文件太大（最多100MB）", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String kind = req == REQ_PICK_IMAGE ? "image"
+                : (mime != null && mime.startsWith("video/") ? "video" : "file");
+        String icon = "image".equals(kind) ? "🖼 图片 " : "video".equals(kind)
+                ? "🎬 视频 " : "📎 文件 ";
+        String label = icon + name;
+        final String fname = name;
+        Runnable click = "image".equals(kind) ? () -> previewImage(uri) : null;
+        TextView status = addBubble("我", label, true,
+                System.currentTimeMillis(), click);
+        if (serverBase().isEmpty()) {
+            if (status != null) status.setText("未连接，仅本机预览");
+            return;
+        }
+        uploadMedia(kind, fname, size, mime == null ? "application/octet-stream" : mime,
+                0, label, status, () -> getContentResolver().openInputStream(uri));
+    }
+
+    protected void uploadMedia(String kind, String name, long size, String mime,
+                             int durationSec, String label, TextView status,
+                             StreamSupplier supplier) {
+        String base = serverBase();
+        if (status != null) {
+            status.setText("上传中…");
+            status.setTextColor(GRAY);
+            status.setOnClickListener(null);
+        }
+        pendingTexts.add(label);
+        pendingStatus.add(status);
+        io.execute(() -> {
+            boolean ok = false;
+            try {
+                String url = base + "/api/media?kind=" + kind
+                        + "&duration_sec=" + durationSec + "&from="
+                        + URLEncoder.encode(mySenderName(), "UTF-8");
+                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setConnectTimeout(5000);
+                c.setReadTimeout(120000);
+                c.setRequestProperty("Content-Type", mime);
+                c.setRequestProperty("X-File-Name",
+                        URLEncoder.encode(name, "UTF-8").replace("+", "%20"));
+                authHeaders(c);
+                if (size > 0) c.setFixedLengthStreamingMode(size);
+                else c.setChunkedStreamingMode(8192);
+                long sent = 0; int lastPct = -1;
+                try (InputStream in = supplier.open();
+                     OutputStream out = c.getOutputStream()) {
+                    byte[] buf = new byte[8192]; int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        sent += n;
+                        if (size > 0 && status != null) {
+                            int pct = (int) (sent * 100 / size);
+                            if (pct != lastPct) {
+                                lastPct = pct;
+                                handler.post(() -> status.setText("上传中 " + pct + "%"));
+                            }
+                        }
+                    }
+                }
+                int code = c.getResponseCode();
+                if (code >= 200 && code < 300) ok = true;
+                c.disconnect();
+            } catch (Exception ignored) { }
+            final boolean success = ok;
+            handler.post(() -> {
+                if (success) {
+                    setChatConn(true, "已连接家庭服务器");
+                    pollMessages(); // 轮询会把状态置为已发送并去重
+                } else {
+                    int pi = pendingTexts.indexOf(label);
+                    if (pi >= 0) { pendingTexts.remove(pi); pendingStatus.remove(pi); }
+                    if (status != null) {
+                        status.setText("上传失败，点这里重发");
+                        status.setTextColor(Color.parseColor("#B00020"));
+                        status.setOnClickListener(v -> uploadMedia(kind, name, size,
+                                mime, durationSec, label, status, supplier));
+                    }
+                }
+            });
+        });
+    }
+
+    protected void previewImage(Uri uri) {
+        try {
+            ImageView iv = new ImageView(this);
+            iv.setImageURI(uri);
+            iv.setAdjustViewBounds(true);
+            new AlertDialog.Builder(this).setView(iv)
+                    .setPositiveButton("关闭", null).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "图片打不开", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** 点击家人发的媒体：下载到缓存后播放/预览。 */
+    protected void openRemoteMedia(String mediaId, String kind, String mediaName) {
+        String base = serverBase();
+        if (base.isEmpty()) return;
+        Toast.makeText(this, "正在下载…", Toast.LENGTH_SHORT).show();
+        io.execute(() -> {
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(
+                        base + "/api/media/" + mediaId).openConnection();
+                c.setConnectTimeout(5000); c.setReadTimeout(120000);
+                authHeaders(c);
+                if (c.getResponseCode() != 200) throw new Exception("http");
+                File dir = new File(getCacheDir(), "media");
+                if (!dir.exists()) dir.mkdirs();
+                String safe = mediaName == null || mediaName.isEmpty()
+                        ? mediaId : mediaName.replaceAll("[\\\\/:*?\"<>|]", "_");
+                String prefix = mediaId.length() >= 8 ? mediaId.substring(0, 8) : mediaId;
+                File f = new File(dir, prefix + "_" + safe);
+                try (InputStream in = c.getInputStream();
+                     OutputStream out = new FileOutputStream(f)) {
+                    byte[] buf = new byte[8192]; int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                c.disconnect();
+                handler.post(() -> {
+                    if ("voice".equals(kind)) playVoice(f);
+                    else if ("image".equals(kind)) {
+                        BitmapFactory.Options opts = new BitmapFactory.Options();
+                        opts.inJustDecodeBounds = true;
+                        BitmapFactory.decodeFile(f.getAbsolutePath(), opts);
+                        int sample = 1;
+                        while (opts.outWidth / sample > 2048 || opts.outHeight / sample > 2048) {
+                            sample *= 2;
+                        }
+                        opts.inJustDecodeBounds = false;
+                        opts.inSampleSize = sample;
+                        android.graphics.Bitmap bmp = BitmapFactory.decodeFile(
+                                f.getAbsolutePath(), opts);
+                        if (bmp == null) {
+                            Toast.makeText(this, "图片无法打开（格式不支持或已损坏）",
+                                    Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        ImageView iv = new ImageView(this);
+                        iv.setImageBitmap(bmp);
+                        iv.setAdjustViewBounds(true);
+                        new AlertDialog.Builder(this).setView(iv)
+                                .setPositiveButton("关闭", null).show();
+                    } else {
+                        Toast.makeText(this, "已下载到本机缓存：" + safe,
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            } catch (Exception e) {
+                handler.post(() -> Toast.makeText(this,
+                        "下载失败，请确认小主机在线", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    /** 语音/视频通话界面占位：WebRTC 信令与媒体通道后续接入。 */
+}

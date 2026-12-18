@@ -1,0 +1,287 @@
+package com.familynas.agent;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.database.Cursor;
+import android.graphics.BitmapFactory;
+import android.provider.OpenableColumns;
+import android.widget.ImageView;
+import android.content.ClipboardManager;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaPlayer;
+import android.media.MediaRecorder;
+import android.net.Uri;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * 底部导航四页：聊天 / 家庭 / 文件 / 设置（文件与家庭位置已互换）。
+ * 聊天服务跑在客户小主机上，服务器地址在设置页填写；
+ * 未连接时聊天页可本地发消息预览，连接后经 HTTP 发送到小主机。
+ */
+/** 模块：FamilyModule。由 MainActivity 拆分，继承链见 README 维护说明。 */
+abstract class FamilyModule extends ChatModule {
+    protected void loadMembers() {
+        String base = serverBase();
+        if (membersList == null) return;
+        if (base.isEmpty()) {
+            contactsEmptyDesc = "在设置页加入家庭后，家人会出现在这里";
+            renderContacts();
+            return;
+        }
+        io.execute(() -> {
+            try {
+                JSONObject o = new JSONObject(httpGet(base + "/api/members"));
+                org.json.JSONArray arr = o.optJSONArray("members");
+                java.util.List<String> names = new java.util.ArrayList<>();
+                java.util.List<String> descs = new java.util.ArrayList<>();
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject m = arr.optJSONObject(i);
+                        if (m == null) continue;
+                        String name = m.optString("name").trim();
+                        if (name.isEmpty() || names.contains(name)) continue;
+                        names.add(name);
+                        descs.add(joinedLabel(m.optString("joined")));
+                    }
+                }
+                handler.post(() -> {
+                    contactNames.clear();
+                    contactNames.addAll(names);
+                    contactDescs.clear();
+                    contactDescs.addAll(descs);
+                    contactsEmptyDesc = "在设置页加入家庭后，家人会出现在这里";
+                    renderContacts();
+                });
+            } catch (Exception e) {
+                handler.post(() -> {
+                    if (contactNames.isEmpty())
+                        contactsEmptyDesc = "连不上小主机，确认开机后重新进入本页";
+                    renderContacts();
+                });
+            }
+        });
+    }
+
+    /** 家庭页联系人列表渲染：只显示联系人，无联系人时显示空状态（点按去设置页）。 */
+    protected void renderContacts() {
+        if (membersList == null) return;
+        membersList.removeAllViews();
+        membersList.addView(text("联系人"
+                + (contactNames.isEmpty() ? "" : "（" + contactNames.size() + "人）"),
+                18, DARK, true));
+        if (contactNames.isEmpty()) {
+            View empty = memberRow("暂无联系人", contactsEmptyDesc);
+            empty.setOnClickListener(v -> showPage(3));
+            membersList.addView(empty);
+            return;
+        }
+        for (int i = 0; i < contactNames.size(); i++) {
+            membersList.addView(memberRow(contactNames.get(i),
+                    i < contactDescs.size() ? contactDescs.get(i) : "已加入家庭"));
+        }
+    }
+
+    /** 用配对令牌加入家庭，换成员令牌保存。 */
+    protected void joinFamily() {
+        String base = serverBase();
+        String name = nameInput.getText().toString().trim();
+        String at = tokenInput.getText().toString().trim();
+        if (base.isEmpty() || name.isEmpty() || at.isEmpty()) {
+            Toast.makeText(this, "请填服务器地址、你的名字和配对令牌", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        io.execute(() -> {
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(base + "/api/members").openConnection();
+                c.setRequestMethod("POST"); c.setDoOutput(true);
+                c.setConnectTimeout(3000); c.setReadTimeout(3000);
+                c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                c.setRequestProperty("X-Agent-Token", at);
+                JSONObject o = new JSONObject(); o.put("name", name);
+                try (OutputStream out = c.getOutputStream()) {
+                    out.write(o.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                int code = c.getResponseCode();
+                InputStream respIn = code < 300 ? c.getInputStream() : c.getErrorStream();
+                String body = respIn == null ? "" : new String(
+                        readAllBytesCompat(respIn), StandardCharsets.UTF_8);
+                c.disconnect();
+                if (code < 200 || code >= 300) throw new Exception(body);
+                String ft = new JSONObject(body).optString("family_token");
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString(KEY_NAME, name).putString(KEY_FAMILY_TOKEN, ft)
+                        .putString(KEY_AGENT_TOKEN, at).apply();
+                handler.post(() -> {
+                    Toast.makeText(this, "已加入家庭", Toast.LENGTH_SHORT).show();
+                    lastMsgId = 0; pollMessages(); loadMembers();
+                });
+            } catch (Exception e) {
+                handler.post(() -> Toast.makeText(this,
+                        "加入失败，请确认地址和配对令牌", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    /** 探测小主机聊天服务；地址未填或连不上时提示未连接。 */
+    protected LinearLayout buildFamilyPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(BG);
+        page.addView(pageTitle("家庭"));
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.VERTICAL);
+        top.setPadding(dp(20), 0, dp(20), 0);
+        Button multiVideoBtn = button("📹 多人视频聊天", GREEN, Color.WHITE);
+        ((LinearLayout.LayoutParams) multiVideoBtn.getLayoutParams()).topMargin = dp(4);
+        multiVideoBtn.setOnClickListener(v -> showMultiVideoInvite());
+        top.addView(multiVideoBtn);
+        page.addView(top);
+
+        // 联系人可能较多，列表区可滚动
+        ScrollView scroll = new ScrollView(this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        scroll.setPadding(0, 0, 0, dp(20));
+        scroll.setClipToPadding(false);
+        membersList = card();
+        scroll.addView(membersList);
+        page.addView(scroll);
+        renderContacts();
+        return page;
+    }
+
+    /** 多人视频聊天：勾选联系人（不含自己），确认后邀请所选联系人进入通话界面。 */
+    protected void showMultiVideoInvite() {
+        String me = pref(KEY_NAME);
+        java.util.List<String> invitees = new java.util.ArrayList<>();
+        for (String name : contactNames) {
+            if (!name.equals(me)) invitees.add(name);
+        }
+        if (invitees.isEmpty()) {
+            if (contactNames.isEmpty()) {
+                // 列表还没拉到或未加入家庭：刷新一次并提示
+                loadMembers();
+                Toast.makeText(this, serverBase().isEmpty()
+                        ? "暂无联系人，先在设置页加入家庭"
+                        : "暂无联系人，正在刷新，请稍后再试",
+                        Toast.LENGTH_LONG).show();
+            } else {
+                Toast.makeText(this, "还没有其他联系人，家人加入家庭后会出现在这里",
+                        Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        String[] names = invitees.toArray(new String[0]);
+        boolean[] checked = new boolean[names.length];
+        AlertDialog[] holder = new AlertDialog[1];
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("多人视频聊天（勾选要邀请的联系人）")
+                .setMultiChoiceItems(names, checked, (d, which, isChecked) -> {
+                    checked[which] = isChecked;
+                    if (holder[0] != null) updateInviteButtons(holder[0], checked);
+                })
+                .setPositiveButton("请选择联系人", (d, which) -> {
+                    java.util.List<String> selected = new java.util.ArrayList<>();
+                    for (int i = 0; i < names.length; i++) {
+                        if (checked[i]) selected.add(names[i]);
+                    }
+                    if (!selected.isEmpty()) showCallPlaceholder(true, selected);
+                })
+                .setNeutralButton("全选", null)
+                .setNegativeButton("取消", null)
+                .create();
+        holder[0] = dialog;
+        dialog.show();
+        // 全选/取消全选不关闭弹窗
+        dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            boolean all = true;
+            for (boolean c : checked) all &= c;
+            for (int i = 0; i < checked.length; i++) {
+                checked[i] = !all;
+                dialog.getListView().setItemChecked(i, checked[i]);
+            }
+            updateInviteButtons(dialog, checked);
+        });
+        updateInviteButtons(dialog, checked);
+    }
+
+    /** 勾选变化时更新邀请按钮文案/可用状态与全选按钮文案。 */
+    protected void updateInviteButtons(AlertDialog dialog, boolean[] checked) {
+        int count = 0;
+        for (boolean c : checked) if (c) count++;
+        Button inviteBtn = dialog.getButton(DialogInterface.BUTTON_POSITIVE);
+        inviteBtn.setEnabled(count > 0);
+        inviteBtn.setText(count == 0 ? "请选择联系人" : "邀请 " + count + " 人");
+        dialog.getButton(DialogInterface.BUTTON_NEUTRAL)
+                .setText(count == checked.length ? "取消全选" : "全选");
+    }
+
+    protected View memberRow(String name, String desc) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(14), 0, 0);
+        TextView avatar = text(name.isEmpty() ? "家" : name.substring(0, 1), 18, Color.WHITE, true);
+        avatar.setGravity(Gravity.CENTER);
+        avatar.setBackground(roundBg(avatarColor(name), 22));
+        avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(44), dp(44)));
+        row.addView(avatar);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(14), 0, 0, 0);
+        col.addView(text(name + (name.equals(pref(KEY_NAME)) ? "（我）" : ""), 17, DARK, true));
+        col.addView(text(desc, 14, GRAY, false));
+        row.addView(col);
+        return row;
+    }
+
+}

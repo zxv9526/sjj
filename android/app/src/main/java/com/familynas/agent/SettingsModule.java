@@ -1,0 +1,385 @@
+package com.familynas.agent;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.database.Cursor;
+import android.graphics.BitmapFactory;
+import android.provider.OpenableColumns;
+import android.widget.ImageView;
+import android.content.ClipboardManager;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaPlayer;
+import android.media.MediaRecorder;
+import android.net.Uri;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * 底部导航四页：聊天 / 家庭 / 文件 / 设置（文件与家庭位置已互换）。
+ * 聊天服务跑在客户小主机上，服务器地址在设置页填写；
+ * 未连接时聊天页可本地发消息预览，连接后经 HTTP 发送到小主机。
+ */
+/** 模块：设置页与本机 agent 启停。 */
+abstract class SettingsModule extends NetModule {
+abstract class SettingsModule extends FilesModule {
+    protected ScrollView buildSettingsPage() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(24), dp(8), dp(24), dp(32));
+        root.setBackgroundColor(BG);
+        root.addView(pageTitle("设置"));
+        root.addView(sectionTitle("家庭服务器"));
+        TextView serverLabel = text("服务器地址（小主机聊天服务）：", 16,
+                Color.parseColor("#333333"), false);
+        serverLabel.setPadding(0, dp(28), 0, dp(8));
+        root.addView(serverLabel);
+
+        serverInput = new EditText(this);
+        serverInput.setHint("如 http://192.168.1.10:8766");
+        serverInput.setTextSize(16);
+        serverInput.setSingleLine(true);
+        serverInput.setBackground(roundBg(Color.WHITE, 8));
+        serverInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        serverInput.setText(serverBase());
+        root.addView(serverInput);
+
+        discoverBtn = button("🔍 自动查找小主机", Color.WHITE, GREEN);
+        discoverBtn.setOnClickListener(v -> discoverHosts());
+        root.addView(discoverBtn);
+
+        Button saveBtn = button("保存服务器地址", GREEN, Color.WHITE);
+        saveBtn.setOnClickListener(v -> saveServer());
+        root.addView(saveBtn);
+
+        root.addView(sectionTitle("加入家庭聊天"));
+        TextView joinLabel = text("你的名字 + 小主机配对令牌：", 16,
+                Color.parseColor("#333333"), false);
+        joinLabel.setPadding(0, dp(28), 0, dp(8));
+        root.addView(joinLabel);
+        nameInput = new EditText(this);
+        nameInput.setHint("你的名字，如：爸爸");
+        nameInput.setTextSize(16); nameInput.setSingleLine(true);
+        nameInput.setBackground(roundBg(Color.WHITE, 8));
+        nameInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        nameInput.setText(pref(KEY_NAME));
+        root.addView(nameInput);
+        tokenInput = new EditText(this);
+        tokenInput.setHint("配对令牌（机主提供）");
+        tokenInput.setTextSize(16); tokenInput.setSingleLine(true);
+        tokenInput.setBackground(roundBg(Color.WHITE, 8));
+        tokenInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        tokenInput.setText(pref(KEY_AGENT_TOKEN));
+        root.addView(tokenInput);
+        Button joinBtn = button("加入家庭", GREEN, Color.WHITE);
+        joinBtn.setOnClickListener(v -> { saveServer(); joinFamily(); });
+        root.addView(joinBtn);
+        TextView addrTip = text("点“自动查找小主机”可自动填入地址（手机要和小主机连同一 WiFi）；"
+                + "也可手动填小主机局域网地址，如 http://小主机局域网IP:8766，"
+                + "本机 agent 运行时填 http://127.0.0.1:8766。聊天服务由小主机 agent 自带，不用另装。",
+                14, GRAY, false);
+        addrTip.setPadding(0, dp(12), 0, 0);
+        root.addView(addrTip);
+
+
+        root.addView(sectionTitle("管理员选项（组网自配）"));
+        TextView adminTip = text("组网由你自己注册配置，我们不提供 Tailscale 账号："
+                + "到 tailscale.com 注册，在后台 Settings → Keys 生成机密（auth key），填到下面。"
+                + "可保存到本机（手机自己组网），也可下发到上方家庭服务器地址的小主机（小主机组网）。"
+                + "机密不会明文显示。控制面留空用官方，自建 Headscale 才填。",
+                14, GRAY, false);
+        adminTip.setPadding(0, dp(8), 0, dp(8));
+        root.addView(adminTip);
+        authKeyInput = new EditText(this);
+        authKeyInput.setHint("Tailscale 机密 tskey-auth-...");
+        authKeyInput.setInputType(0x00000081); // textPassword
+        authKeyInput.setTextSize(16); authKeyInput.setSingleLine(true);
+        authKeyInput.setBackground(roundBg(Color.WHITE, 8));
+        authKeyInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        root.addView(authKeyInput);
+        controlInput = new EditText(this);
+        controlInput.setHint("控制面地址（可留空）https://...");
+        controlInput.setTextSize(16); controlInput.setSingleLine(true);
+        controlInput.setBackground(roundBg(Color.WHITE, 8));
+        controlInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        controlInput.setText(pref("ts_control_url"));
+        root.addView(controlInput);
+        ownerTokenInput = new EditText(this);
+        ownerTokenInput.setHint("机主令牌（已配置过改配置时用）");
+        ownerTokenInput.setInputType(0x00000081); // textPassword
+        ownerTokenInput.setTextSize(16); ownerTokenInput.setSingleLine(true);
+        ownerTokenInput.setBackground(roundBg(Color.WHITE, 8));
+        ownerTokenInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams ownerLp = matchWrap(12);
+        ownerTokenInput.setLayoutParams(ownerLp);
+        root.addView(ownerTokenInput);
+        setupCodeInput = new EditText(this);
+        setupCodeInput.setHint("首次配置码（小主机界面上的8位数字，首次下发必填）");
+        setupCodeInput.setInputType(2); // number
+        setupCodeInput.setTextSize(16); setupCodeInput.setSingleLine(true);
+        setupCodeInput.setBackground(roundBg(Color.WHITE, 8));
+        setupCodeInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        setupCodeInput.setLayoutParams(matchWrap(12));
+        root.addView(setupCodeInput);
+        TextView ownerTip = text("机主令牌只在小主机已配置过、要改配置时才需要；"
+                + "小主机首次配置需填小主机界面上的8位首次配置码（开机 2 小时内、同一局域网）。",
+                14, GRAY, false);
+        ownerTip.setPadding(0, dp(8), 0, 0);
+        root.addView(ownerTip);
+        Button adminSaveBtn = button("保存组网配置到本机", Color.WHITE, GREEN);
+        adminSaveBtn.setOnClickListener(v -> saveAdminConfig());
+        root.addView(adminSaveBtn);
+        pushAdminBtn = button("下发组网配置到小主机", GREEN, Color.WHITE);
+        pushAdminBtn.setOnClickListener(v -> pushAdminConfigToHost());
+        root.addView(pushAdminBtn);
+        statusView = text("本机组网服务未启动", 16, Color.parseColor("#555555"), true);
+        statusView.setGravity(Gravity.CENTER);
+        statusView.setPadding(dp(16), dp(14), dp(16), dp(14));
+        statusView.setBackground(roundBg(Color.WHITE, 10));
+        statusView.setLayoutParams(matchWrap(12));
+        root.addView(statusView);
+        startStopBtn = button("启动本机组网服务", GREEN, Color.WHITE);
+        startStopBtn.setOnClickListener(v -> toggleAgent());
+        root.addView(startStopBtn);
+
+
+        root.addView(sectionTitle("使用说明"));
+        TextView tip = text(
+                "\n使用说明：\n"
+                        + "1. 管理员在管理员选项填自己 Tailscale 机密，下发到小主机（或保存到本机再启动组网服务）\n"
+                        + "2. 自动查找或填好家庭服务器地址后，到“聊天”页和家人聊天\n"
+                        + "3. 请保持本应用运行，不要划掉后台",
+                15, GRAY, false);
+        root.addView(tip);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(root);
+        return scroll;
+    }
+
+
+    /** 管理员保存组网配置：存本机并下发给本地 agent（127.0.0.1:18080）。 */
+    protected void saveAdminConfig() {
+        String key = authKeyInput.getText().toString().trim();
+        String control = controlInput.getText().toString().trim();
+        if (!control.isEmpty() && !control.startsWith("https://")) {
+            Toast.makeText(this, "控制面地址应为 https:// 开头或留空", Toast.LENGTH_LONG).show();
+            return;
+        }
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString("ts_control_url", control).apply();
+        io.execute(() -> {
+            String msg;
+            try {
+                JSONObject body = new JSONObject()
+                        .put("auth_key", key).put("control_url", control);
+                JSONObject r = postLocal("/admin/config", body);
+                msg = r.optBoolean("ok")
+                        ? (r.optBoolean("restart_required")
+                            ? "已保存，停止再启动后生效" : "已保存，正在连接…")
+                        : "保存失败：" + r.optString("error", "");
+                if (r.optBoolean("ok")) handler.post(() -> authKeyInput.setText(""));
+            } catch (Exception e) {
+                msg = "本机组网服务未启动：先启动，再保存组网配置";
+            }
+            String m = msg;
+            handler.post(() -> Toast.makeText(this, m, Toast.LENGTH_LONG).show());
+        });
+    }
+
+
+    protected JSONObject postLocal(String path, JSONObject body) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(
+                "http://127.0.0.1:18080" + path).openConnection();
+        try {
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(3000); c.setReadTimeout(3000);
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setDoOutput(true);
+            try (OutputStream out = c.getOutputStream()) {
+                out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            int code = c.getResponseCode();
+            InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
+            String resp = in == null ? "" : new String(
+                    readAllBytesCompat(in), StandardCharsets.UTF_8);
+            return new JSONObject(resp);
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    protected void saveServer() {
+        String s = normalizeServerUrl(serverInput.getText().toString());
+        if (!s.isEmpty()) serverInput.setText(s);
+        String prev = serverBase();
+        if (!s.equals(prev)) lastMsgId = 0;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_SERVER, s).apply();
+        Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
+        checkChatConnection();
+    }
+
+    // ---------- 局域网发现小主机 ----------
+
+    /** minSdk 26 兼容读取（InputStream.readAllBytes 需 API 33），限 4MB 防爆内存。 */
+    protected boolean agentBinaryExists() {
+        return new File(getApplicationInfo().nativeLibraryDir,
+                "libnasagent.so").exists();
+    }
+
+    protected void toggleAgent() {
+        Intent i = new Intent(this, AgentService.class);
+        if (AgentService.isRunning()) {
+            i.setAction(AgentService.ACTION_STOP);
+            startService(i);
+            startRequestedAt = 0;
+            statusView.setText("本机组网服务已停止");
+            agentHostname = "";
+        } else {
+            if (!agentBinaryExists()) {
+                statusView.setText("缺少 agent 组件，请安装完整版 APK");
+                Toast.makeText(this, "缺少 agent 组件，请安装完整版 APK",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
+            i.setAction(AgentService.ACTION_START);
+            if (Build.VERSION.SDK_INT >= 26) {
+                startForegroundService(i);
+            } else {
+                startService(i);
+            }
+            startRequestedAt = System.currentTimeMillis();
+            statusReceived = false;
+            statusView.setText("本机组网服务正在启动…");
+        }
+        handler.postDelayed(this::refreshButtons, 800);
+    }
+
+    protected void refreshButtons() {
+        boolean running = AgentService.isRunning();
+        startStopBtn.setText(running ? "停止本机组网服务" : "启动本机组网服务");
+        startStopBtn.setBackground(roundBg(
+                running ? Color.parseColor("#B00020") : GREEN, 10));
+        if (!running && !agentBinaryExists() && startRequestedAt == 0) {
+            statusView.setText("缺少本机架构（" + Build.SUPPORTED_ABIS[0]
+                    + "）的 agent 组件，请安装完整版 APK");
+        }
+    }
+
+    protected final Runnable poll = new Runnable() {
+        @Override
+        public void run() {
+            if (!polling) return;
+            io.execute(MainActivity.this::fetchStatus);
+            handler.postDelayed(this, 2000);
+        }
+    };
+
+    protected void fetchStatus() {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(
+                    "http://127.0.0.1:18080/uistatus").openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(1500);
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(c.getInputStream()))) {
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line);
+            }
+            JSONObject o = new JSONObject(sb.toString());
+            String status = o.optString("status", "");
+            String hostname = o.optString("hostname", "");
+            boolean failed = o.optBoolean("failed", false);
+            boolean needActivation = o.optBoolean("need_activation", false);
+            handler.post(() -> {
+                statusReceived = true;
+                if (needActivation) {
+                    statusView.setText("未配置组网：请在管理员选项填自己 Tailscale 机密");
+                } else if (failed) {
+                    statusView.setText("连接失败，请检查网络后重试");
+                } else if (!status.isEmpty()) {
+                    statusView.setText(status);
+                } else if (!hostname.isEmpty()) {
+                    statusView.setText("本机组网已连接");
+                }
+                if (!hostname.isEmpty()) agentHostname = hostname;
+                refreshButtons();
+            });
+        } catch (Exception ignored) {
+            // agent 未启动或端口未就绪；若已点启动则做超时/秒退检测
+            handler.post(this::checkStartTimeout);
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** 启动后 15 秒仍无 /uistatus，或进程已退出，显示明确错误。 */
+    protected void checkStartTimeout() {
+        if (startRequestedAt == 0 || statusReceived) return;
+        String err = AgentService.lastError();
+        if (!err.isEmpty() && !AgentService.isRunning()) {
+            statusView.setText("启动失败：" + err);
+            startRequestedAt = 0;
+            refreshButtons();
+            return;
+        }
+        if (System.currentTimeMillis() - startRequestedAt > START_TIMEOUT_MS) {
+            statusView.setText(AgentService.isRunning()
+                    ? "启动超时：agent 在运行但本地界面无响应，请点停止后重试"
+                    : "启动超时：agent 未能启动（本机架构 "
+                            + Build.SUPPORTED_ABIS[0] + "），请安装完整版 APK 后重试");
+            startRequestedAt = 0;
+            refreshButtons();
+        }
+    }
+
+}

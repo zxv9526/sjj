@@ -1,0 +1,450 @@
+package com.familynas.agent;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.database.Cursor;
+import android.graphics.BitmapFactory;
+import android.provider.OpenableColumns;
+import android.widget.ImageView;
+import android.content.ClipboardManager;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaPlayer;
+import android.media.MediaRecorder;
+import android.net.Uri;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * 底部导航四页：聊天 / 家庭 / 文件 / 设置（文件与家庭位置已互换）。
+ * 聊天服务跑在客户小主机上，服务器地址在设置页填写；
+ * 未连接时聊天页可本地发消息预览，连接后经 HTTP 发送到小主机。
+ */
+/** 模块：局域网发现与管理员配置下发。 */
+abstract class NetModule extends FilesModule {
+    protected void discoverHosts() {
+        if (discovering) return;
+        discovering = true;
+        if (discoverBtn != null) {
+            discoverBtn.setEnabled(false);
+            discoverBtn.setText("正在查找小主机…");
+        }
+        io.execute(() -> {
+            java.util.Map<String, JSONObject> found = udpDiscoverHosts();
+            if (found.isEmpty()) {
+                handler.post(() -> {
+                    if (discoverBtn != null)
+                        discoverBtn.setText("广播无响应，正在扫描局域网…");
+                });
+                found = subnetScanHosts();
+            }
+            java.util.Map<String, JSONObject> result = found;
+            handler.post(() -> finishDiscover(result));
+        });
+    }
+
+    protected void finishDiscover(java.util.Map<String, JSONObject> found) {
+        discovering = false;
+        if (discoverBtn != null) {
+            discoverBtn.setEnabled(true);
+            discoverBtn.setText("🔍 自动查找小主机");
+        }
+        if (found.isEmpty()) {
+            Toast.makeText(this, "没找到小主机：请确认手机与小主机连同一 WiFi，"
+                    + "且小主机已开机，再点“自动查找小主机”重试",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        java.util.List<String> ips = new java.util.ArrayList<>(found.keySet());
+        if (ips.size() == 1) {
+            JSONObject o = found.get(ips.get(0));
+            String host = o.optString("hostname").trim();
+            new AlertDialog.Builder(this).setTitle("确认使用这台小主机？")
+                .setMessage((host.isEmpty() ? "小主机" : host) + "（" + ips.get(0) + ":" + discoverPort(o) + "）· "
+                    + ((o.optBoolean("configured") && !o.optBoolean("need_activation")) ? "已配置" : "未配置")
+                    + "\n请核对名称/IP 是你自己的小主机，确认后才保存地址。")
+                .setNegativeButton("不是这台", null)
+                .setPositiveButton("确认使用", (d,w) -> applyDiscovered(ips.get(0), o)).show();
+            return;
+        }
+        String[] labels = new String[ips.size()];
+        for (int i = 0; i < ips.size(); i++) {
+            JSONObject o = found.get(ips.get(i));
+            String host = o.optString("hostname").trim();
+            boolean configured = o.optBoolean("configured")
+                    && !o.optBoolean("need_activation");
+            labels[i] = (host.isEmpty() ? "小主机" : host)
+                    + "（" + ips.get(i) + ":" + discoverPort(o) + "）· "
+                    + (configured ? "已配置" : "未配置");
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("找到多台小主机，选一台")
+                .setItems(labels, (d, which) ->
+                        applyDiscovered(ips.get(which), found.get(ips.get(which))))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    protected int discoverPort(JSONObject o) {
+        int port = o.optInt("chat_port", 8766);
+        return port > 0 && port <= 65535 ? port : 8766;
+    }
+
+    /** 把找到的小主机地址填入 serverInput 并保存，随后探测聊天连接。 */
+    protected void applyDiscovered(String ip, JSONObject o) {
+        String addr = "http://" + ip + ":" + discoverPort(o);
+        if (!addr.equals(serverBase())) lastMsgId = 0;
+        serverInput.setText(addr);
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_SERVER, addr).apply();
+        String host = o.optString("hostname").trim();
+        String msg = "已找到小主机" + (host.isEmpty() ? "" : "（" + host + "）")
+                + "，已填入并保存：" + addr;
+        if (!o.optBoolean("configured") || o.optBoolean("need_activation")) {
+            msg += "。它尚未配置组网，管理员可在下方填机密后点“下发组网配置到小主机”";
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        checkChatConnection();
+    }
+
+    /** UDP 广播发现：发 "FAMILY_NAS_DISCOVER v1" 到 8767，收集约 2 秒的 JSON 回复。 */
+    protected java.util.Map<String, JSONObject> udpDiscoverHosts() {
+        java.util.Map<String, JSONObject> found = new java.util.LinkedHashMap<>();
+        WifiManager.MulticastLock lock = null;
+        DatagramSocket socket = null;
+        try {
+            try {
+                WifiManager wm = (WifiManager) getApplicationContext()
+                        .getSystemService(WIFI_SERVICE);
+                if (wm != null) {
+                    lock = wm.createMulticastLock("family-nas-discover");
+                    lock.setReferenceCounted(false);
+                    lock.acquire();
+                }
+            } catch (Exception ignored) {
+                // 拿不到组播锁也照常广播，多数机型广播包不受影响
+            }
+            socket = new DatagramSocket();
+            socket.setBroadcast(true);
+            byte[] payload = "FAMILY_NAS_DISCOVER v1"
+                    .getBytes(StandardCharsets.UTF_8);
+            java.util.Set<String> targets = new java.util.LinkedHashSet<>();
+            targets.add("255.255.255.255");
+            targets.addAll(localIPv4Addresses(true));
+            sendDiscover(socket, payload, targets);
+            long start = System.currentTimeMillis();
+            long deadline = start + 2000;
+            boolean resent = false;
+            byte[] buf = new byte[4096];
+            while (System.currentTimeMillis() < deadline) {
+                socket.setSoTimeout((int) Math.max(50,
+                        Math.min(300, deadline - System.currentTimeMillis())));
+                DatagramPacket packet = new DatagramPacket(buf, buf.length);
+                try {
+                    socket.receive(packet);
+                } catch (SocketTimeoutException e) {
+                    // 中途补发一次，防首包丢失
+                    if (!resent && System.currentTimeMillis() - start >= 700) {
+                        resent = true;
+                        try {
+                            sendDiscover(socket, payload, targets);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    continue;
+                }
+                String ip = packet.getAddress() == null ? ""
+                        : packet.getAddress().getHostAddress();
+                if (ip == null || !isPrivateIPv4(ip)) continue;
+                try {
+                    JSONObject o = new JSONObject(new String(packet.getData(),
+                            packet.getOffset(), packet.getLength(),
+                            StandardCharsets.UTF_8));
+                    if ("family-nas".equals(o.optString("service"))) {
+                        found.put(ip, o);
+                    }
+                } catch (Exception ignored) {
+                    // 非本协议的广播包，忽略
+                }
+            }
+        } catch (Exception ignored) {
+            // 广播失败时由子网扫描兜底
+        } finally {
+            if (socket != null) socket.close();
+            if (lock != null && lock.isHeld()) {
+                try {
+                    lock.release();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return found;
+    }
+
+    protected void sendDiscover(DatagramSocket socket, byte[] payload,
+                              java.util.Set<String> targets) throws Exception {
+        for (String target : targets) {
+            socket.send(new DatagramPacket(payload, payload.length,
+                    InetAddress.getByName(target), 8767));
+        }
+    }
+
+    /** 子网扫描兜底：并发扫本机 /24 网段的 :8766/api/discover（只扫私有网段）。 */
+    protected java.util.Map<String, JSONObject> subnetScanHosts() {
+        java.util.Map<String, JSONObject> found =
+                java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>());
+        java.util.List<String> mine = localIPv4Addresses(false);
+        java.util.Set<String> prefixes = new java.util.LinkedHashSet<>();
+        for (String ip : mine) {
+            int dot = ip.lastIndexOf('.');
+            if (dot > 0) prefixes.add(ip.substring(0, dot + 1));
+        }
+        if (prefixes.isEmpty()) return new java.util.LinkedHashMap<>();
+        ExecutorService pool = Executors.newFixedThreadPool(32);
+        java.util.List<java.util.concurrent.Future<?>> futures =
+                new java.util.ArrayList<>();
+        for (String prefix : prefixes) {
+            for (int i = 1; i <= 254; i++) {
+                String host = prefix + i;
+                if (mine.contains(host)) continue;
+                futures.add(pool.submit(() -> {
+                    JSONObject o = fetchDiscover(host);
+                    if (o != null) found.put(host, o);
+                }));
+            }
+        }
+        pool.shutdown();
+        try {
+            pool.awaitTermination(20, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        synchronized (found) {
+            return new java.util.LinkedHashMap<>(found);
+        }
+    }
+
+    /** 裸连 GET /api/discover（不带任何令牌头，避免把令牌发给局域网里每台设备）。 */
+    protected JSONObject fetchDiscover(String ip) {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(
+                    "http://" + ip + ":8766/api/discover").openConnection();
+            c.setConnectTimeout(400);
+            c.setReadTimeout(600);
+            int code = c.getResponseCode();
+            if (code != 200) {
+                c.disconnect();
+                return null;
+            }
+            String body = new String(readAllBytesCompat(c.getInputStream()),
+                    StandardCharsets.UTF_8);
+            c.disconnect();
+            JSONObject o = new JSONObject(body);
+            return "family-nas".equals(o.optString("service")) ? o : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 本机私有 IPv4 地址（wantBroadcast 时返回对应子网广播地址），不含回环。 */
+    protected java.util.List<String> localIPv4Addresses(boolean wantBroadcast) {
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        try {
+            java.util.Enumeration<NetworkInterface> ifs =
+                    NetworkInterface.getNetworkInterfaces();
+            while (ifs != null && ifs.hasMoreElements()) {
+                NetworkInterface ni = ifs.nextElement();
+                try {
+                    if (!ni.isUp() || ni.isLoopback()) continue;
+                } catch (Exception e) {
+                    continue;
+                }
+                for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                    InetAddress addr = ia.getAddress();
+                    if (!(addr instanceof Inet4Address)) continue;
+                    String ip = addr.getHostAddress();
+                    if (ip == null || !isPrivateIPv4(ip)
+                            || ip.startsWith("127.")) continue;
+                    if (wantBroadcast) {
+                        InetAddress b = ia.getBroadcast();
+                        if (b != null && b.getHostAddress() != null) {
+                            out.add(b.getHostAddress());
+                        }
+                    } else {
+                        out.add(ip);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return new java.util.ArrayList<>(out);
+    }
+
+    protected boolean isPrivateIPv4(String ip) {
+        String[] parts = ip.split("\\.");
+        if (parts.length != 4) return false;
+        try {
+            int a = Integer.parseInt(parts[0]);
+            int b = Integer.parseInt(parts[1]);
+            return a == 10 || a == 127 || (a == 172 && b >= 16 && b <= 31)
+                    || (a == 192 && b == 168);
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    /**
+     * 管理员下发组网配置到小主机：POST 当前家庭服务器地址的 /api/admin/config，
+     * 机主令牌填了才带 X-Agent-Token（首次配置可留空）。
+     */
+    protected void pushAdminConfigToHost() {
+        String base0 = normalizeServerUrl(serverInput.getText().toString());
+        new AlertDialog.Builder(this).setTitle("确认下发到这台小主机？")
+            .setMessage("目标：" + (base0.isEmpty() ? "未填地址" : base0) + "\n请核对这是你自己的小主机，确认后再下发组网机密。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确认下发", (d,w) -> doPushAdminConfigToHost()).show();
+    }
+    protected void doPushAdminConfigToHost() {
+        String base = normalizeServerUrl(serverInput.getText().toString());
+        if (base.isEmpty()) {
+            Toast.makeText(this, "请先填家庭服务器地址，或点“自动查找小主机”",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        String key = authKeyInput.getText().toString().trim();
+        String control = controlInput.getText().toString().trim();
+        String ownerToken = ownerTokenInput.getText().toString().trim();
+        String setupCode = setupCodeInput == null ? "" : setupCodeInput.getText().toString().trim();
+        if (key.isEmpty()) {
+            Toast.makeText(this, "请先填 Tailscale 机密，再下发到小主机",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!control.isEmpty() && !control.startsWith("https://")) {
+            Toast.makeText(this, "控制面地址应为 https:// 开头或留空",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (pushAdminBtn != null) {
+            pushAdminBtn.setEnabled(false);
+            pushAdminBtn.setText("正在下发到小主机…");
+        }
+        String target = base;
+        io.execute(() -> {
+            String msg;
+            boolean ok = false;
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(
+                        target + "/api/admin/config").openConnection();
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setConnectTimeout(5000);
+                c.setReadTimeout(5000);
+                c.setRequestProperty("Content-Type", "application/json");
+                if (!ownerToken.isEmpty()) {
+                    c.setRequestProperty("X-Agent-Token", ownerToken);
+                }
+                JSONObject body = new JSONObject()
+                        .put("auth_key", key).put("control_url", control).put("setup_code", setupCode);
+                try (OutputStream out = c.getOutputStream()) {
+                    out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                int code = c.getResponseCode();
+                InputStream in = code >= 200 && code < 300
+                        ? c.getInputStream() : c.getErrorStream();
+                String resp = in == null ? "" : new String(readAllBytesCompat(in),
+                        StandardCharsets.UTF_8);
+                c.disconnect();
+                JSONObject r = null;
+                try {
+                    r = new JSONObject(resp);
+                } catch (Exception ignored) {
+                }
+                ok = code >= 200 && code < 300 && r != null && r.optBoolean("ok");
+                if (ok) {
+                    msg = r.optBoolean("restart_required")
+                            ? "已下发到小主机，正在自动重连"
+                            : "已下发到小主机，小主机将连接组网…";
+                } else {
+                    String err = r == null ? "" : r.optString("error", "").trim();
+                    msg = "下发失败：" + (err.isEmpty() ? "小主机返回 " + code : err);
+                    if ((code == 401 || code == 403) && ownerToken.isEmpty()) {
+                        msg += "（已配置过的小主机改配置需填机主令牌）";
+                    }
+                }
+            } catch (Exception e) {
+                msg = "下发失败：连不上小主机，请确认地址正确、"
+                        + "与小主机连同一 WiFi 且小主机已开机";
+            }
+            boolean success = ok;
+            String m = msg;
+            handler.post(() -> {
+                if (pushAdminBtn != null) {
+                    pushAdminBtn.setEnabled(true);
+                    pushAdminBtn.setText("下发组网配置到小主机");
+                }
+                if (success) {
+                    // 下发用的地址与控制面一并保存，机密与机主令牌不留明文
+                    if (!target.equals(serverBase())) lastMsgId = 0;
+                    serverInput.setText(target);
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .putString(KEY_SERVER, target)
+                            .putString("ts_control_url", control).apply();
+                    authKeyInput.setText("");
+                    ownerTokenInput.setText(""); if (setupCodeInput != null) setupCodeInput.setText("");
+                    checkChatConnection();
+                }
+                Toast.makeText(this, m, Toast.LENGTH_LONG).show();
+            });
+        });
+    }
+
+    // ---------- agent 启停与状态轮询 ----------
+
+}
