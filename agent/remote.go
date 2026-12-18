@@ -153,7 +153,7 @@ func acquireSingleInstance(stateDir string) {
 
 func probeExistingUI() string {
 	client := &http.Client{Timeout: 600 * time.Millisecond}
-	for _, port := range []string{"18080", "18081", "18082", "18083"} {
+	for _, port := range []string{uiPort} { // 只探自己端口：同机 Termux agent 占 18080 时不能误判已有实例退出
 		resp, err := client.Get("http://127.0.0.1:" + port + "/uistatus")
 		if err == nil {
 			resp.Body.Close()

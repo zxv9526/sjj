@@ -86,8 +86,9 @@ public class AgentService extends Service {
         //noinspection ResultOfMethodCallIgnored
         state.mkdirs();
         try {
+            bin.setExecutable(true, false);
             ProcessBuilder pb = new ProcessBuilder(bin.getAbsolutePath(),
-                    "-state", state.getAbsolutePath());
+                    "-state", state.getAbsolutePath(), "-uiport", "18090");
             pb.directory(getFilesDir());
             pb.environment().put("HOME", getFilesDir().getAbsolutePath());
             pb.redirectErrorStream(true);
@@ -101,8 +102,10 @@ public class AgentService extends Service {
                     if (process == p) {
                         process = null;
                         if (!stopping && lastError.isEmpty()) {
-                            lastError = "agent 已退出（代码 " + code
-                                    + "），可能是架构不匹配或组件损坏，请重装完整版 APK";
+                            String tail = logTail();
+                            lastError = "agent 已退出（代码 " + code + "）"
+                                    + (tail.isEmpty() ? "，可能是架构不匹配或组件损坏，请重装完整版 APK"
+                                                      : "：" + tail);
                         }
                     }
                 } catch (InterruptedException ignored) {
@@ -112,6 +115,24 @@ public class AgentService extends Service {
             process = null;
             lastError = "agent 启动失败：" + e.getMessage()
                     + "（本机架构 " + android.os.Build.SUPPORTED_ABIS[0] + "）";
+        }
+    }
+
+    /** agent.log 最后几行（退出原因），供界面显示真错误而不是猜。 */
+    private String logTail() {
+        try {
+            java.io.File f = new java.io.File(getFilesDir(), "agent.log");
+            if (!f.exists() || f.length() == 0) return "";
+            byte[] buf = new byte[(int) Math.min(f.length(), 2048)];
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+                raf.seek(f.length() - buf.length);
+                raf.readFully(buf);
+            }
+            String[] lines = new String(buf, java.nio.charset.StandardCharsets.UTF_8)
+                    .trim().split("\n");
+            return lines[lines.length - 1].trim();
+        } catch (Exception e) {
+            return "";
         }
     }
 

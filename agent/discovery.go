@@ -331,10 +331,15 @@ func startDiscovery(hostname string) {
 		discStateMu.Lock()
 		discHostname = hostname
 		discStateMu.Unlock()
-		conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: discoveryUDPPort})
-		if err != nil {
-			log.Printf("discovery listen udp :%d failed: %v", discoveryUDPPort, err)
-			return
+		var conn *net.UDPConn
+		for {
+			var err error
+			conn, err = net.ListenUDP("udp4", &net.UDPAddr{Port: discoveryUDPPort})
+			if err == nil {
+				break
+			}
+			log.Printf("discovery listen udp :%d failed: %v (retry in 10s)", discoveryUDPPort, err)
+			time.Sleep(10 * time.Second)
 		}
 		_ = conn.SetReadBuffer(64 << 10)
 		log.Printf("discovery listening on udp :%d", discoveryUDPPort)

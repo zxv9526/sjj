@@ -3,4 +3,6 @@ android {
   namespace 'com.familynas.agent'
   compileSdk 34
   defaultConfig { applicationId 'com.familynas.agent'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+  // libnasagent.so 必须解压到 nativeLibraryDir 才能 exec 启动，禁止压缩/免解压打包
+  packaging { jniLibs { useLegacyPackaging true } }
 }

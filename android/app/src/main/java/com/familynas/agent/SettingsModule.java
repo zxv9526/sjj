@@ -232,7 +232,7 @@ abstract class SettingsModule extends NetModule {
                 ? Color.parseColor("#1A7F37") : Color.parseColor("#B00020"));
     }
 
-    /** 管理员保存组网配置到本机：解析 tskey/HC2 后下发给本地 agent（127.0.0.1:18080）。 */
+    /** 管理员保存组网配置到本机：解析 tskey/HC2 后下发给本地 agent（127.0.0.1:18090）。 */
     protected void saveAdminConfig() {
         String raw = authKeyInput.getText().toString().trim();
         String control = controlInput.getText().toString().trim();
@@ -269,12 +269,14 @@ abstract class SettingsModule extends NetModule {
         String key = parsed == null ? "" : parsed.authKey;
         String control = parsed == null ? manualControl : parsed.controlUrl;
         if (!AgentService.isRunning()) {
-            // 本地 agent 没跑就存不进去；先帮用户启动，输入保留，几秒后再点一次
-            if (agentBinaryExists()) toggleAgent();
-            Toast.makeText(this, "正在启动本机组网服务，等几秒后再点一次"
-                    + "“保存组网配置到本机”（输入内容已保留）",
+            if (!agentBinaryExists()) {
+                Toast.makeText(this, "缺少 agent 组件，请安装完整版 APK",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
+            toggleAgent(); // 自动启动，下面重试循环等它就绪后自动保存，不用再点一次
+            Toast.makeText(this, "正在启动本机组网服务并自动保存…",
                     Toast.LENGTH_LONG).show();
-            return;
         }
         // HC2 码里带的控制面回填到输入框，让用户看得见实际用的控制面
         if (!control.isEmpty() && controlInput.getText().toString().trim().isEmpty()) {
@@ -287,14 +289,24 @@ abstract class SettingsModule extends NetModule {
             try {
                 JSONObject body = new JSONObject()
                         .put("auth_key", key).put("control_url", control);
-                JSONObject r = postLocal("/admin/config", body);
+                JSONObject r = null;
+                Exception lastErr = null;
+                for (int i = 0; i < 20 && r == null; i++) {
+                    try {
+                        r = postLocal("/admin/config", body);
+                    } catch (Exception e) {
+                        lastErr = e; // agent 刚启动 UI 端口未就绪，等 1 秒重试
+                        Thread.sleep(1000);
+                    }
+                }
+                if (r == null) throw lastErr;
                 msg = r.optBoolean("ok")
                         ? (r.optBoolean("restart_required")
                             ? "已保存，停止再启动后生效" : "已保存，正在连接…")
                         : "保存失败：" + r.optString("error", "");
                 if (r.optBoolean("ok")) handler.post(() -> authKeyInput.setText(""));
             } catch (Exception e) {
-                msg = "本机组网服务还没就绪：等几秒后再点一次保存（输入内容已保留）";
+                msg = "保存失败：本机组网服务无响应（" + AgentService.lastError() + "），输入内容已保留";
             }
             String m = msg;
             handler.post(() -> Toast.makeText(this, m, Toast.LENGTH_LONG).show());
@@ -304,7 +316,7 @@ abstract class SettingsModule extends NetModule {
 
     protected JSONObject postLocal(String path, JSONObject body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(
-                "http://127.0.0.1:18080" + path).openConnection();
+                "http://127.0.0.1:18090" + path).openConnection();
         try {
             c.setRequestMethod("POST");
             c.setConnectTimeout(3000); c.setReadTimeout(3000);
@@ -394,7 +406,7 @@ abstract class SettingsModule extends NetModule {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(
-                    "http://127.0.0.1:18080/uistatus").openConnection();
+                    "http://127.0.0.1:18090/uistatus").openConnection();
             c.setConnectTimeout(1500);
             c.setReadTimeout(1500);
             StringBuilder sb = new StringBuilder();
@@ -413,7 +425,9 @@ abstract class SettingsModule extends NetModule {
                 if (needActivation) {
                     statusView.setText("未配置组网：请在管理员选项粘贴自己 Tailscale 机密或 HC2: 授权码");
                 } else if (failed) {
-                    statusView.setText("连接失败，请检查网络后重试");
+                    // 显示 agent 的真实错误（如一次性码已被用/过期），不要只说检查网络
+                    statusView.setText(status.isEmpty()
+                            ? "连接失败，请检查网络后重试" : status);
                 } else if (!status.isEmpty()) {
                     statusView.setText(status);
                 } else if (!hostname.isEmpty()) {

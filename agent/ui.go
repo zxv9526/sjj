@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -88,6 +89,13 @@ func checkAdminWarning() {
 }
 
 var uiLn net.Listener
+var uiPort = "18080"
+
+func setUIPort(p string) {
+	if p != "" {
+		uiPort = p
+	}
+}
 
 // waitForRetry 连接失败后等待重试：Windows 等客户点“重新连接”；
 // 安卓/Linux 无人值守，10 秒后自动重试（期间点按钮也可立即重试），进程不退出、本地 UI 保持可用。
@@ -120,7 +128,7 @@ func uiGuard(next http.Handler) http.Handler {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
-		if port != "" && port != "18080" && port != "18081" && port != "18082" && port != "18083" {
+		if port != "" && port != uiPort && port != "18080" && port != "18081" && port != "18082" && port != "18083" {
 			http.Error(w, "forbidden port", http.StatusForbidden)
 			return
 		}
@@ -535,7 +543,10 @@ poll();
 	// Port may be taken briefly during UAC relaunch; retry 18080 once before trying fallbacks.
 	var ln net.Listener
 	var err error
-	ports := []string{"18080", "18080", "18081", "18082", "18083"}
+	ports := []string{uiPort, uiPort}
+	if uiPort == "18080" {
+		ports = append(ports, "18081", "18082", "18083")
+	}
 	for i, port := range ports {
 		ln, err = net.Listen("tcp", "127.0.0.1:"+port)
 		if err == nil {
@@ -588,9 +599,13 @@ func saveAdminConfig(input, control string) string {
 		return "控制面地址不正确，应为 https:// 开头或留空"
 	}
 	cfg := currentConfig()
+	keyChanged := cfg.AuthKey != "" && cfg.AuthKey != key
 	cfg.AuthKey, cfg.ControlURL = key, cu
 	if err := saveTailscaleConfig(cfg); err != nil {
 		return "保存失败：" + err.Error()
+	}
+	if keyChanged {
+		atomic.StoreInt32(&wipeTsnetPending, 1)
 	}
 	snap := snapshotUI()
 	if snap.NeedActivation {

@@ -658,10 +658,18 @@ func startChatLAN() {
 		mux.HandleFunc("/api/members", handleChatMembers)
 		mux.HandleFunc("/api/media", handleChatMedia)
 		mux.HandleFunc("/api/media/", handleChatMediaGet)
-		ln, err := net.Listen("tcp", ":8766")
-		if err != nil {
-			log.Printf("chat LAN listen :8766 failed: %v", err)
-			return
+		mux.HandleFunc("/api/files", handleFiles)
+		mux.HandleFunc("/api/files/", handleFiles)
+		var ln net.Listener
+		for {
+			var err error
+			ln, err = net.Listen("tcp", ":8766")
+			if err == nil {
+				break
+			}
+			// 同机已有 agent（如 Termux）占端口时等它退出后自动接管，不永久放弃
+			log.Printf("chat LAN listen :8766 failed: %v (retry in 10s)", err)
+			time.Sleep(10 * time.Second)
 		}
 		log.Printf("chat LAN listening on :8766")
 		go func() {

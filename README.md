@@ -51,7 +51,8 @@
 - 刷机中断或无法进入系统：开机按主板启动热键（`F12` / `F11` / `F8` / `ESC`）选回 Windows Boot Manager，或参考 `docs/DEBIAN_INSTALL_DESIGN.md` 用 U 盘引导救援
 
 ## Android 端路线说明
-- **APK 安装包（推荐）**：工作流 `agent-apk` 产物已将 `libnasagent.so`（`arm64-v8a` 与 `x86_64`）打包进 `android/` 工程，内置前台服务 `AgentService` 与原生界面（聊天、家庭成员、文件占位、设置、局域网自动发现小主机与下发组网配置）。
+- **APK 安装包（推荐）**：工作流 `agent-apk` 产物已将 `libnasagent.so`（`arm64-v8a` 与 `x86_64`）打包进 `android/` 工程，内置前台服务 `AgentService` 与原生界面（聊天、家庭成员、文件、AI、设置、局域网自动发现小主机与下发组网配置）。
+- **文件页**：连接小主机并加入家庭后，可浏览小主机文件（照片/视频/文档/音乐/下载/备份六个分类文件夹）、看存储容量、搜索、上传（单文件最大 2GB，同名自动改名不覆盖）、下载到手机「下载」目录、新建文件夹、重命名、删除。文件存在小主机 `/srv/nas`（与 Samba 共享同一目录，电脑共享里看到的是同一份）；刷机前/Termux 测试时存在 agent 状态目录 `files/`。程序/脚本类文件（exe 等）不允许上传，分类文件夹不能改名删除。
 - **Termux 二进制方案**：`agent-binaries` 中的 `family-nas-agent-android-arm64` 也可继续直接在 Termux 下运行（已在真机验证），适合不装 APK 的场景。
 
 ## 目录说明

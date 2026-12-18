@@ -31,8 +31,10 @@ var (
 	cfgModTime          time.Time
 	cfgHash             string
 	configReloadPending int32
+	wipeTsnetPending    int32
 )
 
+func consumeWipeTsnetState() bool { return atomic.SwapInt32(&wipeTsnetPending, 0) == 1 }
 func consumeConfigReload() bool { return atomic.SwapInt32(&configReloadPending, 0) == 1 }
 func triggerConfigReload() {
 	atomic.StoreInt32(&configReloadPending, 1)

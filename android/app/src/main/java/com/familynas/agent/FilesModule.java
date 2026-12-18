@@ -68,55 +68,359 @@ import java.util.concurrent.Executors;
  */
 /** 模块：FilesModule。由 MainActivity 拆分，继承链见 README 维护说明。 */
 abstract class FilesModule extends FamilyModule {
+    protected static final int REQ_UPLOAD_FILE = 6;
+    protected static final long MAX_NAS_UPLOAD_BYTES = 2L * 1024 * 1024 * 1024;
+
+    // 文件页状态：当前目录（相对小主机文件根目录，"" 为根目录）
+    protected String filesPath = "";
+    protected String filesParent = "";
+    protected boolean filesLoading;
+    protected boolean filesSearchMode;
+    protected LinearLayout filesListView;
+    protected LinearLayout filesRecentView;
+    protected LinearLayout filesRecentCard;
+    protected TextView filesPathView;
+    protected TextView filesCapView;
+    protected LinearLayout filesBarFill;
+    protected Button filesBackBtn;
+    protected EditText filesSearchInput;
+
     protected LinearLayout buildFilesPage() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setBackgroundColor(BG);
         page.addView(pageTitle("文件"));
 
+        ScrollView scroll = new ScrollView(this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(0, 0, 0, dp(24));
+        scroll.addView(body);
+        page.addView(scroll);
+
+        // 存储容量卡
         LinearLayout storage = card();
         storage.addView(text("小主机存储", 18, DARK, true));
         filesStorageView = text("未连接小主机", 15, GRAY, false);
         filesStorageView.setPadding(0, dp(8), 0, 0);
         storage.addView(filesStorageView);
-        View bar = new View(this);
-        bar.setBackground(roundBg(Color.parseColor("#E0E0E0"), 4));
+        LinearLayout barBg = new LinearLayout(this);
+        barBg.setOrientation(LinearLayout.HORIZONTAL);
+        barBg.setBackground(roundBg(Color.parseColor("#E0E0E0"), 4));
         LinearLayout.LayoutParams blp = matchWrap(12);
         blp.height = dp(8);
-        bar.setLayoutParams(blp);
-        storage.addView(bar);
-        TextView cap = text("容量信息连接小主机后显示", 13, GRAY, false);
-        cap.setPadding(0, dp(8), 0, 0);
-        storage.addView(cap);
-        page.addView(storage);
+        barBg.setLayoutParams(blp);
+        filesBarFill = new LinearLayout(this);
+        filesBarFill.setBackground(roundBg(GREEN, 4));
+        filesBarFill.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.MATCH_PARENT, 0f));
+        barBg.addView(filesBarFill);
+        View barRest = new View(this);
+        barRest.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+        barBg.addView(barRest);
+        storage.addView(barBg);
+        filesCapView = text("容量信息连接小主机后显示", 13, GRAY, false);
+        filesCapView.setPadding(0, dp(8), 0, 0);
+        storage.addView(filesCapView);
+        body.addView(storage);
 
-        LinearLayout folders = card();
-        folders.addView(text("文件夹", 18, DARK, true));
-        String[][] items = {{"🖼", "照片"}, {"🎬", "视频"}, {"📄", "文档"},
-                {"🎵", "音乐"}, {"⬇", "下载"}, {"💾", "备份"}};
-        for (String[] it : items) folders.addView(fileRow(it[0], it[1], "—"));
-        page.addView(folders);
+        // 搜索
+        LinearLayout searchCard = card();
+        LinearLayout searchRow = new LinearLayout(this);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        filesSearchInput = new EditText(this);
+        filesSearchInput.setHint("搜索小主机里的文件");
+        filesSearchInput.setTextSize(16);
+        filesSearchInput.setSingleLine(true);
+        filesSearchInput.setBackground(roundBg(BG, 8));
+        filesSearchInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        filesSearchInput.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        searchRow.addView(filesSearchInput);
+        Button searchBtn = smallButton("搜索");
+        searchBtn.setOnClickListener(v -> searchFiles());
+        searchRow.addView(searchBtn);
+        searchCard.addView(searchRow);
+        body.addView(searchCard);
 
-        LinearLayout recent = card();
-        recent.addView(text("最近文件", 18, DARK, true));
-        recent.addView(fileRow("🗂", "暂无文件", "连接小主机后显示"));
-        page.addView(recent);
+        // 当前目录 + 操作
+        LinearLayout listCard = card();
+        LinearLayout headRow = new LinearLayout(this);
+        headRow.setOrientation(LinearLayout.HORIZONTAL);
+        headRow.setGravity(Gravity.CENTER_VERTICAL);
+        filesBackBtn = smallButton("‹ 上级");
+        filesBackBtn.setVisibility(View.GONE);
+        filesBackBtn.setOnClickListener(v -> {
+            filesSearchMode = false;
+            filesPath = filesParent;
+            refreshFiles();
+        });
+        headRow.addView(filesBackBtn);
+        filesPathView = text("全部文件", 18, DARK, true);
+        filesPathView.setPadding(dp(6), 0, 0, 0);
+        headRow.addView(filesPathView);
+        listCard.addView(headRow);
 
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.VERTICAL);
-        actions.setPadding(dp(20), 0, dp(20), dp(20));
-        Button refreshBtn = button("刷新", Color.parseColor("#EEEEEE"), DARK);
+        LinearLayout actRow = new LinearLayout(this);
+        actRow.setOrientation(LinearLayout.HORIZONTAL);
+        actRow.setPadding(0, dp(10), 0, 0);
+        Button uploadBtn = smallButton("⬆ 上传文件");
+        uploadBtn.setOnClickListener(v -> pickUploadFile());
+        actRow.addView(uploadBtn);
+        Button mkdirBtn = smallButton("新建文件夹");
+        mkdirBtn.setOnClickListener(v -> promptMkdir());
+        actRow.addView(mkdirBtn);
+        Button refreshBtn = smallButton("刷新");
         refreshBtn.setOnClickListener(v -> { checkChatConnection(); refreshFiles(); });
-        actions.addView(refreshBtn);
-        page.addView(actions);
+        actRow.addView(refreshBtn);
+        listCard.addView(actRow);
+
+        filesListView = new LinearLayout(this);
+        filesListView.setOrientation(LinearLayout.VERTICAL);
+        listCard.addView(filesListView);
+        body.addView(listCard);
+
+        // 最近文件（只在根目录显示）
+        filesRecentCard = card();
+        filesRecentCard.addView(text("最近文件", 18, DARK, true));
+        filesRecentView = new LinearLayout(this);
+        filesRecentView.setOrientation(LinearLayout.VERTICAL);
+        filesRecentCard.addView(filesRecentView);
+        body.addView(filesRecentCard);
         return page;
     }
 
-    protected View fileRow(String icon, String name, String desc) {
+    protected Button smallButton(String s) {
+        Button b = new Button(this);
+        b.setText(s);
+        b.setTextSize(15);
+        b.setTextColor(DARK);
+        b.setBackground(roundBg(Color.parseColor("#EEEEEE"), 8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(44));
+        lp.leftMargin = dp(8);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    protected String fmtSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        String[] units = {"KB", "MB", "GB", "TB"};
+        double v = bytes;
+        int i = -1;
+        while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+        return String.format(Locale.CHINA, v >= 100 ? "%.0f %s" : "%.1f %s", v, units[i]);
+    }
+
+    protected String fmtTime(String iso) {
+        if (iso == null || iso.length() < 16) return "";
+        return iso.substring(0, 10) + " " + iso.substring(11, 16);
+    }
+
+    /** 进入文件页 / 点刷新：拉当前目录列表 + 容量；根目录再拉最近文件。 */
+    protected void refreshFiles() {
+        if (filesListView == null) return;
+        String base = serverBase();
+        if (base.isEmpty()) {
+            filesStorageView.setText("未连接小主机（去“设置”填写服务器地址）");
+            filesStorageView.setTextColor(Color.parseColor("#B00020"));
+            filesCapView.setText("连接后可浏览、上传、下载小主机里的文件");
+            setFilesBar(0);
+            showFilesEmpty("还没连接小主机。去“设置”填服务器地址并加入家庭后，"
+                    + "这里就能看到小主机里的照片、视频和文档。");
+            filesRecentCard.setVisibility(View.GONE);
+            return;
+        }
+        if (filesLoading) return;
+        filesLoading = true;
+        filesStorageView.setText("正在连接：" + base);
+        filesStorageView.setTextColor(GRAY);
+        final String reqPath = filesPath;
+        io.execute(() -> {
+            try {
+                String body = httpGet(base + "/api/files?path="
+                        + URLEncoder.encode(reqPath, "UTF-8"));
+                JSONObject o = new JSONObject(body);
+                handler.post(() -> {
+                    filesLoading = false;
+                    renderFilesList(o);
+                });
+            } catch (Exception e) {
+                handler.post(() -> {
+                    filesLoading = false;
+                    filesStorageView.setText("连不上小主机：" + base);
+                    filesStorageView.setTextColor(Color.parseColor("#B00020"));
+                    filesCapView.setText("请确认小主机开机、手机与小主机在同一 WiFi，"
+                            + "或已通过组网连接；并已在设置页加入家庭。");
+                    setFilesBar(0);
+                    showFilesEmpty("暂时连不上小主机，点“刷新”重试。");
+                    filesRecentCard.setVisibility(View.GONE);
+                });
+            }
+        });
+    }
+
+    protected void setFilesBar(float frac) {
+        if (filesBarFill == null) return;
+        frac = Math.max(0f, Math.min(1f, frac));
+        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams)
+                filesBarFill.getLayoutParams();
+        lp.weight = frac;
+        filesBarFill.setLayoutParams(lp);
+        // 剩余部分由 barRest 的 weight 1 撑满时比例会偏，改用父容器权重和：
+        // fill=frac、rest=1-frac 才能精确显示占比。
+        LinearLayout parent = (LinearLayout) filesBarFill.getParent();
+        if (parent != null && parent.getChildCount() > 1) {
+            LinearLayout.LayoutParams rp = (LinearLayout.LayoutParams)
+                    parent.getChildAt(1).getLayoutParams();
+            rp.weight = 1f - frac;
+            parent.getChildAt(1).setLayoutParams(rp);
+        }
+    }
+
+    protected void renderFilesList(JSONObject o) {
+        filesPath = o.optString("path", "");
+        filesParent = o.optString("parent", "");
+        filesSearchMode = false;
+        filesPathView.setText(filesPath.isEmpty() ? "全部文件" : filesPath);
+        filesBackBtn.setVisibility(filesPath.isEmpty() ? View.GONE : View.VISIBLE);
+
+        JSONObject st = o.optJSONObject("storage");
+        if (st != null && st.optBoolean("ok") && st.optLong("total_bytes") > 0) {
+            long total = st.optLong("total_bytes");
+            long free = st.optLong("free_bytes");
+            long used = st.optLong("used_bytes", total - free);
+            filesStorageView.setText("已连接小主机");
+            filesStorageView.setTextColor(GREEN);
+            filesCapView.setText("已用 " + fmtSize(used) + " / 共 " + fmtSize(total)
+                    + "，剩余 " + fmtSize(free));
+            setFilesBar((float) used / (float) total);
+        } else {
+            filesStorageView.setText("已连接小主机");
+            filesStorageView.setTextColor(GREEN);
+            filesCapView.setText("容量信息暂时读不到");
+            setFilesBar(0);
+        }
+
+        filesListView.removeAllViews();
+        org.json.JSONArray arr = o.optJSONArray("entries");
+        if (arr == null || arr.length() == 0) {
+            filesListView.addView(emptyRow("这个文件夹是空的，点“上传文件”存第一个文件进来。"));
+        } else {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject e = arr.optJSONObject(i);
+                if (e != null) filesListView.addView(entryRow(e));
+            }
+            if (o.optBoolean("truncated")) {
+                filesListView.addView(emptyRow("文件太多，只显示了前 1000 个。"));
+            }
+        }
+
+        if (filesPath.isEmpty()) {
+            filesRecentCard.setVisibility(View.VISIBLE);
+            loadRecentFiles();
+        } else {
+            filesRecentCard.setVisibility(View.GONE);
+        }
+    }
+
+    protected void loadRecentFiles() {
+        String base = serverBase();
+        io.execute(() -> {
+            try {
+                JSONObject o = new JSONObject(httpGet(base + "/api/files/recent?limit=20"));
+                org.json.JSONArray arr = o.optJSONArray("entries");
+                handler.post(() -> {
+                    if (filesRecentView == null || !filesPath.isEmpty()) return;
+                    filesRecentView.removeAllViews();
+                    if (arr == null || arr.length() == 0) {
+                        filesRecentView.addView(emptyRow("暂无文件，上传后会显示在这里。"));
+                        return;
+                    }
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject e = arr.optJSONObject(i);
+                        if (e != null) filesRecentView.addView(entryRow(e));
+                    }
+                });
+            } catch (Exception ignored) { }
+        });
+    }
+
+    protected void searchFiles() {
+        String base = serverBase();
+        String q = filesSearchInput.getText().toString().trim();
+        if (base.isEmpty()) {
+            Toast.makeText(this, "先连接小主机再搜索", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (q.isEmpty()) { refreshFiles(); return; }
+        filesStorageView.setText("正在搜索…");
+        io.execute(() -> {
+            try {
+                JSONObject o = new JSONObject(httpGet(base + "/api/files/search?q="
+                        + URLEncoder.encode(q, "UTF-8")));
+                org.json.JSONArray arr = o.optJSONArray("entries");
+                handler.post(() -> {
+                    filesSearchMode = true;
+                    filesPathView.setText("搜索：“" + q + "”");
+                    filesBackBtn.setVisibility(View.VISIBLE);
+                    filesRecentCard.setVisibility(View.GONE);
+                    filesListView.removeAllViews();
+                    if (arr == null || arr.length() == 0) {
+                        filesListView.addView(emptyRow("没找到名字里带“" + q + "”的文件。"));
+                    } else {
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject e = arr.optJSONObject(i);
+                            if (e != null) filesListView.addView(entryRow(e));
+                        }
+                    }
+                });
+            } catch (Exception e) {
+                handler.post(() -> Toast.makeText(this,
+                        "搜索失败，请确认小主机在线", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    protected View emptyRow(String s) {
+        TextView t = text(s, 15, GRAY, false);
+        t.setPadding(0, dp(16), 0, dp(4));
+        return t;
+    }
+
+    protected void showFilesEmpty(String s) {
+        filesListView.removeAllViews();
+        filesListView.addView(emptyRow(s));
+    }
+
+    protected View entryRow(JSONObject e) {
+        final String name = e.optString("name");
+        final String path = e.optString("path");
+        final boolean isDir = e.optBoolean("is_dir");
+        final String mediaId = e.optString("media_id");
+        final long size = e.optLong("size");
+        String icon = e.optString("icon", isDir ? "📁" : "📎");
+        String desc;
+        if (isDir) {
+            int count = e.optInt("count");
+            desc = count + " 个文件 · " + fmtSize(size);
+        } else {
+            desc = fmtSize(size) + " · " + fmtTime(e.optString("modified"));
+            if (!mediaId.isEmpty()) {
+                desc += " · 聊天文件";
+            } else if (filesSearchMode || filesPath.isEmpty()) {
+                int slash = path.lastIndexOf('/');
+                if (slash > 0) desc += " · " + path.substring(0, slash);
+            }
+        }
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(14), 0, 0);
+        row.setPadding(0, dp(12), 0, dp(2));
         TextView ic = text(icon, 20, DARK, false);
         ic.setGravity(Gravity.CENTER);
         ic.setBackground(roundBg(BG, 10));
@@ -125,29 +429,359 @@ abstract class FilesModule extends FamilyModule {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(14), 0, 0, 0);
+        col.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         col.addView(text(name, 17, DARK, true));
         col.addView(text(desc, 14, GRAY, false));
         row.addView(col);
-        row.setOnClickListener(v -> Toast.makeText(this,
-                "文件功能开发中，连接小主机后可用", Toast.LENGTH_SHORT).show());
+        row.addView(text(isDir ? "›" : "⬇", 18, GRAY, false));
+        row.setOnClickListener(v -> {
+            if (isDir) {
+                filesPath = path;
+                refreshFiles();
+            } else {
+                showFileActions(name, path, size, mediaId);
+            }
+        });
+        row.setOnLongClickListener(v -> {
+            showFileActions(name, path, size, mediaId); return true;
+        });
         return row;
     }
 
-    protected void refreshFiles() {
-        if (filesStorageView == null) return;
-        String base = serverBase();
-        filesStorageView.setText(base.isEmpty()
-                ? "未连接小主机（去“设置”填写服务器地址）"
-                : (chatConnected ? "已连接：" + base : "未连接：" + base));
-        filesStorageView.setTextColor(chatConnected ? GREEN
-                : Color.parseColor("#B00020"));
+    protected boolean isCategoryPath(String path) {
+        String[] cats = {"照片", "视频", "文档", "音乐", "下载", "备份"};
+        for (String c : cats) if (c.equals(path)) return true;
+        return false;
     }
 
-    // ---------- 家庭页 ----------
+    protected void showFileActions(String name, String path, long size, String mediaId) {
+        boolean category = isCategoryPath(path) || !mediaId.isEmpty();
+        java.util.List<String> items = new java.util.ArrayList<>();
+        items.add("⬇ 下载到手机");
+        if (!category) {
+            items.add("✏️ 重命名");
+            items.add("🗑 删除");
+        }
+        new AlertDialog.Builder(this).setTitle(name)
+                .setItems(items.toArray(new String[0]), (d, which) -> {
+                    String sel = items.get(which);
+                    if (sel.contains("下载")) downloadNasFile(name, path, size, mediaId);
+                    else if (sel.contains("重命名")) promptRename(name, path);
+                    else confirmDelete(name, path);
+                }).show();
+    }
 
-    /**
-     * 家庭页：只显示联系人列表，顶部是多人视频聊天按钮。
-     * 点按钮弹出联系人勾选框，勾选谁就邀请谁加入多人视频（通话界面占位）。
-     * 进入本页时由 showPage 拉取最新联系人（loadMembers）。
-     */
+    // ---------- 上传 ----------
+
+    protected void pickUploadFile() {
+        if (serverBase().isEmpty()) {
+            Toast.makeText(this, "先在设置页连接小主机", Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        try {
+            startActivityForResult(i, REQ_UPLOAD_FILE);
+        } catch (Exception e) {
+            Toast.makeText(this, "打不开文件选择器", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int result, Intent data) {
+        if (req != REQ_UPLOAD_FILE) {
+            super.onActivityResult(req, result, data);
+            return;
+        }
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        String name = "file";
+        long size = -1;
+        try (Cursor c = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE},
+                null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                name = c.getString(0);
+                if (!c.isNull(1)) size = c.getLong(1);
+            }
+        } catch (Exception ignored) { }
+        if (name == null || name.isEmpty()) name = "file";
+        if (size > MAX_NAS_UPLOAD_BYTES) {
+            Toast.makeText(this, "文件太大（最多 2GB）", Toast.LENGTH_LONG).show();
+            return;
+        }
+        uploadNasFile(uri, name, size);
+    }
+
+    protected void uploadNasFile(Uri uri, String name, long size) {
+        String base = serverBase();
+        final String dir = filesSearchMode ? "" : filesPath;
+        Toast.makeText(this, "正在上传 " + name + "…", Toast.LENGTH_SHORT).show();
+        io.execute(() -> {
+            String err = null;
+            try {
+                String url = base + "/api/files/upload?path="
+                        + URLEncoder.encode(dir, "UTF-8");
+                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setConnectTimeout(5000);
+                c.setReadTimeout(600000);
+                c.setRequestProperty("Content-Type", "application/octet-stream");
+                c.setRequestProperty("X-File-Name",
+                        URLEncoder.encode(name, "UTF-8").replace("+", "%20"));
+                authHeaders(c);
+                if (size > 0) c.setFixedLengthStreamingMode(size);
+                else c.setChunkedStreamingMode(8192);
+                long sent = 0; int lastPct = -1;
+                try (InputStream in = getContentResolver().openInputStream(uri);
+                     OutputStream out = c.getOutputStream()) {
+                    byte[] buf = new byte[16384]; int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        sent += n;
+                        if (size > 0) {
+                            int pct = (int) (sent * 100 / size);
+                            if (pct != lastPct && pct % 10 == 0) {
+                                lastPct = pct;
+                                handler.post(() -> Toast.makeText(this,
+                                        "上传 " + name + "：" + pct + "%",
+                                        Toast.LENGTH_SHORT).show());
+                            }
+                        }
+                    }
+                }
+                int code = c.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    err = code == 401 ? "没权限：先在设置页加入家庭"
+                            : code == 413 ? "文件太大（最多 2GB）"
+                            : code == 400 ? "这种文件不能存（程序/脚本文件被拒绝）"
+                            : "上传失败（" + code + "）";
+                }
+                c.disconnect();
+            } catch (Exception e) {
+                err = "上传失败，请确认小主机在线";
+            }
+            final String fErr = err;
+            handler.post(() -> {
+                if (fErr == null) {
+                    Toast.makeText(this, "已存到小主机：" + name, Toast.LENGTH_LONG).show();
+                    filesSearchMode = false;
+                    filesPath = dir;
+                    refreshFiles();
+                } else {
+                    Toast.makeText(this, fErr, Toast.LENGTH_LONG).show();
+                }
+            });
+        });
+    }
+
+    // ---------- 下载 ----------
+
+    protected void downloadNasFile(String name, String path, long size, String mediaId) {
+        String base = serverBase();
+        if (base.isEmpty()) return;
+        Toast.makeText(this, "正在下载 " + name + "…", Toast.LENGTH_SHORT).show();
+        io.execute(() -> {
+            try {
+                String dlUrl = mediaId != null && !mediaId.isEmpty()
+                        ? base + "/api/media/" + mediaId
+                        : base + "/api/files/download?path="
+                                + URLEncoder.encode(path, "UTF-8");
+                HttpURLConnection c = (HttpURLConnection) new URL(dlUrl).openConnection();
+                c.setConnectTimeout(5000);
+                c.setReadTimeout(600000);
+                authHeaders(c);
+                if (c.getResponseCode() != 200) throw new Exception("http");
+                String safe = name.replaceAll("[\\\\/:*?\"<>|]", "_");
+                // Android 10+ 存进系统「下载」目录（文件管理里能找到、能直接打开）；
+                // 旧系统存应用专属目录。
+                Uri saveUri = null;
+                File saveFile = null;
+                OutputStream fileOut;
+                if (Build.VERSION.SDK_INT >= 29) {
+                    android.content.ContentValues cv = new android.content.ContentValues();
+                    cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, safe);
+                    cv.put(android.provider.MediaStore.Downloads.IS_PENDING, 1);
+                    saveUri = getContentResolver().insert(
+                            android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    if (saveUri == null) throw new Exception("mediastore");
+                    fileOut = getContentResolver().openOutputStream(saveUri);
+                } else {
+                    File dir = new File(getExternalFilesDir(null), "downloads");
+                    if (!dir.exists()) dir.mkdirs();
+                    saveFile = new File(dir, safe);
+                    for (int i = 1; saveFile.exists(); i++) {
+                        int dot = safe.lastIndexOf('.');
+                        String renamed = dot > 0
+                                ? safe.substring(0, dot) + " (" + i + ")" + safe.substring(dot)
+                                : safe + " (" + i + ")";
+                        saveFile = new File(dir, renamed);
+                    }
+                    fileOut = new FileOutputStream(saveFile);
+                }
+                long got = 0; int lastPct = -1;
+                try (InputStream in = c.getInputStream(); OutputStream out = fileOut) {
+                    byte[] buf = new byte[16384]; int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        got += n;
+                        if (size > 0) {
+                            int pct = (int) (got * 100 / size);
+                            if (pct != lastPct && pct % 10 == 0) {
+                                lastPct = pct;
+                                handler.post(() -> Toast.makeText(this,
+                                        "下载 " + name + "：" + pct + "%",
+                                        Toast.LENGTH_SHORT).show());
+                            }
+                        }
+                    }
+                }
+                c.disconnect();
+                if (saveUri != null && Build.VERSION.SDK_INT >= 29) {
+                    android.content.ContentValues cv = new android.content.ContentValues();
+                    cv.put(android.provider.MediaStore.Downloads.IS_PENDING, 0);
+                    getContentResolver().update(saveUri, cv, null, null);
+                }
+                final Uri doneUri = saveUri;
+                final File doneFile = saveFile;
+                handler.post(() -> new AlertDialog.Builder(this)
+                        .setTitle("下载完成")
+                        .setMessage(name + "\n已保存到手机"
+                                + (doneUri != null ? "「下载」目录"
+                                        : "：" + doneFile.getAbsolutePath()))
+                        .setPositiveButton("打开", (d, w) -> {
+                            if (doneUri != null) openDownloadedUri(doneUri, name);
+                            else openDownloadedFile(doneFile);
+                        })
+                        .setNegativeButton("关闭", null).show());
+            } catch (Exception e) {
+                handler.post(() -> Toast.makeText(this,
+                        "下载失败，请确认小主机在线", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    protected void openDownloadedUri(Uri uri, String name) {
+        try {
+            String mime = getContentResolver().getType(uri);
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, mime == null ? "application/octet-stream" : mime);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(this, "没有能打开这个文件的应用，文件在「下载」目录里",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    protected void openDownloadedFile(File f) {
+        try {
+            String mime = getContentResolver().getType(Uri.fromFile(f));
+            if (mime == null) {
+                String ext = "";
+                int dot = f.getName().lastIndexOf('.');
+                if (dot > 0) ext = f.getName().substring(dot + 1).toLowerCase(Locale.ROOT);
+                mime = android.webkit.MimeTypeMap.getSingleton()
+                        .getMimeTypeFromExtension(ext);
+            }
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(Uri.fromFile(f),
+                    mime == null ? "application/octet-stream" : mime);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(this, "没有能打开这个文件的应用，文件已保存在下载目录",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    // ---------- 新建 / 重命名 / 删除 ----------
+
+    protected void promptMkdir() {
+        if (serverBase().isEmpty()) {
+            Toast.makeText(this, "先在设置页连接小主机", Toast.LENGTH_LONG).show();
+            return;
+        }
+        EditText input = new EditText(this);
+        input.setHint("文件夹名字");
+        new AlertDialog.Builder(this).setTitle("新建文件夹")
+                .setView(input)
+                .setPositiveButton("创建", (d, w) -> {
+                    String name = input.getText().toString().trim();
+                    if (name.isEmpty()) return;
+                    fileOp("/api/files/mkdir",
+                            "{\"path\":" + JSONObject.quote(filesSearchMode ? "" : filesPath)
+                                    + ",\"name\":" + JSONObject.quote(name) + "}",
+                            "已创建文件夹：" + name);
+                })
+                .setNegativeButton("取消", null).show();
+    }
+
+    protected void promptRename(String name, String path) {
+        EditText input = new EditText(this);
+        input.setText(name);
+        input.setSelection(name.length());
+        new AlertDialog.Builder(this).setTitle("重命名")
+                .setView(input)
+                .setPositiveButton("确定", (d, w) -> {
+                    String nn = input.getText().toString().trim();
+                    if (nn.isEmpty() || nn.equals(name)) return;
+                    fileOp("/api/files/rename",
+                            "{\"path\":" + JSONObject.quote(path)
+                                    + ",\"new_name\":" + JSONObject.quote(nn) + "}",
+                            "已重命名为：" + nn);
+                })
+                .setNegativeButton("取消", null).show();
+    }
+
+    protected void confirmDelete(String name, String path) {
+        new AlertDialog.Builder(this).setTitle("删除？")
+                .setMessage("确定删除小主机上的“" + name + "”吗？删了就找不回来了。")
+                .setPositiveButton("删除", (d, w) -> fileOp("/api/files/delete",
+                        "{\"path\":" + JSONObject.quote(path) + "}",
+                        "已删除：" + name))
+                .setNegativeButton("取消", null).show();
+    }
+
+    protected void fileOp(String apiPath, String json, String okMsg) {
+        String base = serverBase();
+        io.execute(() -> {
+            String err = null;
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(base + apiPath)
+                        .openConnection();
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setConnectTimeout(5000);
+                c.setReadTimeout(15000);
+                c.setRequestProperty("Content-Type", "application/json");
+                authHeaders(c);
+                try (OutputStream out = c.getOutputStream()) {
+                    out.write(json.getBytes(StandardCharsets.UTF_8));
+                }
+                int code = c.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    err = code == 401 ? "没权限：先在设置页加入家庭"
+                            : code == 409 ? "已经有同名的了，换个名字"
+                            : code == 403 ? "分类文件夹不能改名或删除"
+                            : "操作失败（" + code + "）";
+                }
+                c.disconnect();
+            } catch (Exception e) {
+                err = "操作失败，请确认小主机在线";
+            }
+            final String fErr = err;
+            handler.post(() -> {
+                Toast.makeText(this, fErr == null ? okMsg : fErr,
+                        Toast.LENGTH_LONG).show();
+                if (fErr == null) {
+                    filesSearchMode = false;
+                    refreshFiles();
+                }
+            });
+        });
+    }
 }

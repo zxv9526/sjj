@@ -102,7 +102,9 @@ func main() {
 	hc2 := flag.String("hc2", "", "HC2 pairing code (or set HC2_CODE)")
 	controlURL := flag.String("control", "", "Headscale control URL (empty = Tailscale SaaS)")
 	stateDir := flag.String("state", "", "state directory")
+	uiPort := flag.String("uiport", "18080", "local UI port (APK uses 18090 to avoid clashing with a Termux agent on the same phone)")
 	flag.Parse()
+	setUIPort(*uiPort)
 
 	if *authKey == "" {
 		*authKey = os.Getenv("TS_AUTHKEY")
@@ -151,8 +153,8 @@ func main() {
 	if needActivation {
 		setUINeedActivation(true, "等待管理员配置 Tailscale 机密（设置→管理员选项）")
 	}
-	startChatLAN()            // 局域网/本机聊天接口 :8766（令牌鉴权），与 tailnet :8765 并行
-	startDiscovery(*hostname) // UDP 广播发现 :8767，管理员手机找机器/下发配置用
+	go startChatLAN() // 端口被占时内部重试，不能阻塞主流程            // 局域网/本机聊天接口 :8766（令牌鉴权），与 tailnet :8765 并行
+	go startDiscovery(*hostname) // UDP 广播发现 :8767，管理员手机找机器/下发配置用
 	startUI()                 // 本地 UI 全平台启动（APK 轮询 127.0.0.1:18080/uistatus）；自动开浏览器只限 Windows，见 ui.go
 	for needActivation {
 		cfg := <-activationCh
@@ -164,6 +166,11 @@ func main() {
 	}
 	// 连接/监听失败不死等：界面提供“重新连接”和“退出程序”，客户点重新连接后重试。
 	for {
+		if consumeWipeTsnetState() {
+			// 换了新机密（可能换账号/网络）：旧 tsnet 身份会让新机密被忽略，必须清状态重新注册
+			os.RemoveAll(filepath.Join(*stateDir, "tsnet"))
+			log.Printf("tsnet state wiped for new auth key")
+		}
 		if c := currentConfig(); c.AuthKey != "" {
 			*authKey, *controlURL = c.AuthKey, c.ControlURL
 		}
@@ -233,6 +240,8 @@ func main() {
 		mux.HandleFunc("/api/members", handleChatMembers)
 		mux.HandleFunc("/api/media", handleChatMedia)
 		mux.HandleFunc("/api/media/", handleChatMediaGet)
+		mux.HandleFunc("/api/files", handleFiles)
+		mux.HandleFunc("/api/files/", handleFiles)
 		err = http.Serve(ln, mux)
 		setActiveTsnet(nil)
 		srv.Close()
