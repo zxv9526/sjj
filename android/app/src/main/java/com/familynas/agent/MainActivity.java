@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory;
 import android.provider.OpenableColumns;
 import android.widget.ImageView;
 import android.content.ClipboardManager;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -107,10 +108,17 @@ public class MainActivity extends Activity {
     private TextView callStatusView;
     private long callStartMs;
     private boolean callMuted, callSpeaker, callCameraOff;
+    // 本次通话邀请的联系人（多人视频勾选结果；为空表示普通语音/视频通话）
+    private final java.util.List<String> callInvitees = new java.util.ArrayList<>();
+    // 申请通话权限期间暂存的通话请求，授权后自动继续发起
+    private boolean hasPendingCall;
+    private boolean pendingCallVideo;
+    private final java.util.List<String> pendingCallInvitees = new java.util.ArrayList<>();
 
-    // 家庭页
-    private TextView familyDeviceView;
-    private TextView familyConnView;
+    // 家庭页：只显示联系人列表（数据来自小主机 /api/members）
+    private final java.util.List<String> contactNames = new java.util.ArrayList<>();
+    private final java.util.List<String> contactDescs = new java.util.ArrayList<>();
+    private String contactsEmptyDesc = "在设置页加入家庭后，家人会出现在这里";
 
     private LinearLayout chatPage;
     private LinearLayout familyPage;
@@ -255,7 +263,7 @@ public class MainActivity extends Activity {
                     ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         }
         if (idx == 0) checkChatConnection();
-        if (idx == 1) refreshFamily();
+        if (idx == 1) loadMembers();
         if (idx == 2) refreshFiles();
     }
 
@@ -638,30 +646,66 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** 拉取家庭联系人并刷新家庭页列表；失败时保留已有列表，无列表则显示空状态说明。 */
     private void loadMembers() {
         String base = serverBase();
-        if (base.isEmpty() || membersList == null) return;
+        if (membersList == null) return;
+        if (base.isEmpty()) {
+            contactsEmptyDesc = "在设置页加入家庭后，家人会出现在这里";
+            renderContacts();
+            return;
+        }
         io.execute(() -> {
             try {
                 JSONObject o = new JSONObject(httpGet(base + "/api/members"));
                 org.json.JSONArray arr = o.optJSONArray("members");
-                handler.post(() -> {
-                    membersList.removeAllViews();
-                    membersList.addView(text("家庭成员"
-                            + (arr == null ? "" : "（" + arr.length() + "人）"),
-                            18, DARK, true));
-                    if (arr == null || arr.length() == 0) {
-                        membersList.addView(memberRow("暂无成员", "在设置页加入家庭"));
-                        return;
-                    }
+                java.util.List<String> names = new java.util.ArrayList<>();
+                java.util.List<String> descs = new java.util.ArrayList<>();
+                if (arr != null) {
                     for (int i = 0; i < arr.length(); i++) {
                         JSONObject m = arr.optJSONObject(i);
-                        if (m != null) membersList.addView(memberRow(
-                                m.optString("name"), joinedLabel(m.optString("joined"))));
+                        if (m == null) continue;
+                        String name = m.optString("name").trim();
+                        if (name.isEmpty() || names.contains(name)) continue;
+                        names.add(name);
+                        descs.add(joinedLabel(m.optString("joined")));
                     }
+                }
+                handler.post(() -> {
+                    contactNames.clear();
+                    contactNames.addAll(names);
+                    contactDescs.clear();
+                    contactDescs.addAll(descs);
+                    contactsEmptyDesc = "在设置页加入家庭后，家人会出现在这里";
+                    renderContacts();
                 });
-            } catch (Exception ignored) { }
+            } catch (Exception e) {
+                handler.post(() -> {
+                    if (contactNames.isEmpty())
+                        contactsEmptyDesc = "连不上小主机，确认开机后重新进入本页";
+                    renderContacts();
+                });
+            }
         });
+    }
+
+    /** 家庭页联系人列表渲染：只显示联系人，无联系人时显示空状态（点按去设置页）。 */
+    private void renderContacts() {
+        if (membersList == null) return;
+        membersList.removeAllViews();
+        membersList.addView(text("联系人"
+                + (contactNames.isEmpty() ? "" : "（" + contactNames.size() + "人）"),
+                18, DARK, true));
+        if (contactNames.isEmpty()) {
+            View empty = memberRow("暂无联系人", contactsEmptyDesc);
+            empty.setOnClickListener(v -> showPage(3));
+            membersList.addView(empty);
+            return;
+        }
+        for (int i = 0; i < contactNames.size(); i++) {
+            membersList.addView(memberRow(contactNames.get(i),
+                    i < contactDescs.size() ? contactDescs.get(i) : "已加入家庭"));
+        }
     }
 
     /** 用配对令牌加入家庭，换成员令牌保存。 */
@@ -1034,6 +1078,16 @@ public class MainActivity extends Activity {
 
     /** 语音/视频通话界面占位：WebRTC 信令与媒体通道后续接入。 */
     private void showCallPlaceholder(boolean video) {
+        showCallPlaceholder(video, null);
+    }
+
+    /**
+     * 通话界面占位。invitees 非空表示多人视频聊天（家庭页勾选联系人邀请），
+     * 界面显示被邀请人头像与名单；真实邀请信令随 WebRTC 后续接入。
+     */
+    private void showCallPlaceholder(boolean video, java.util.List<String> invitees) {
+        java.util.List<String> invited = invitees == null
+                ? new java.util.ArrayList<>() : new java.util.ArrayList<>(invitees);
         java.util.List<String> perms = new java.util.ArrayList<>();
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED)
@@ -1042,21 +1096,65 @@ public class MainActivity extends Activity {
                 != PackageManager.PERMISSION_GRANTED)
             perms.add(Manifest.permission.CAMERA);
         if (!perms.isEmpty()) {
+            // 暂存本次通话（含已勾选联系人），授权后自动继续，不用重新勾选
+            hasPendingCall = true;
+            pendingCallVideo = video;
+            pendingCallInvitees.clear();
+            pendingCallInvitees.addAll(invited);
             requestPermissions(perms.toArray(new String[0]), REQ_CALL_PERMS);
-            Toast.makeText(this, "请允许权限后再拨打", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "请允许权限，允许后将继续发起通话",
+                    Toast.LENGTH_LONG).show();
             return;
         }
+        callInvitees.clear();
+        callInvitees.addAll(invited);
+        boolean group = !callInvitees.isEmpty();
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.CENTER_HORIZONTAL);
         col.setPadding(dp(24), dp(28), dp(24), dp(16));
         col.setBackgroundColor(Color.parseColor("#1F2937"));
-        TextView av = avatarView("家", 88);
-        av.setTextSize(36);
-        col.addView(av);
-        TextView title = text(video ? "视频通话" : "语音通话", 22, Color.WHITE, true);
+        if (group) {
+            // 被邀请联系人头像排成一行（最多显示 5 个，其余用 +N 表示）
+            LinearLayout avRow = new LinearLayout(this);
+            avRow.setOrientation(LinearLayout.HORIZONTAL);
+            avRow.setGravity(Gravity.CENTER);
+            int shown = Math.min(callInvitees.size(), 5);
+            for (int k = 0; k < shown; k++) {
+                TextView av = avatarView(callInvitees.get(k), 56);
+                av.setTextSize(22);
+                LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(56), dp(56));
+                alp.leftMargin = dp(4); alp.rightMargin = dp(4);
+                av.setLayoutParams(alp);
+                avRow.addView(av);
+            }
+            if (callInvitees.size() > shown) {
+                TextView more = text("+" + (callInvitees.size() - shown),
+                        16, Color.WHITE, true);
+                more.setGravity(Gravity.CENTER);
+                more.setBackground(roundBg(Color.parseColor("#374151"), 28));
+                LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(dp(56), dp(56));
+                mlp.leftMargin = dp(4); mlp.rightMargin = dp(4);
+                more.setLayoutParams(mlp);
+                avRow.addView(more);
+            }
+            col.addView(avRow);
+        } else {
+            TextView av = avatarView("家", 88);
+            av.setTextSize(36);
+            col.addView(av);
+        }
+        TextView title = text(group ? "多人视频聊天"
+                : (video ? "视频通话" : "语音通话"), 22, Color.WHITE, true);
         title.setPadding(0, dp(16), 0, 0);
         col.addView(title);
+        if (group) {
+            TextView names = text("邀请：" + String.join("、", callInvitees),
+                    15, Color.parseColor("#D1D5DB"), false);
+            names.setGravity(Gravity.CENTER);
+            names.setPadding(0, dp(8), 0, 0);
+            col.addView(names);
+        }
         if (video) {
             TextView preview = text("📹 摄像头预览\n（WebRTC 接入后显示）", 15,
                     Color.parseColor("#D1D5DB"), false);
@@ -1067,8 +1165,9 @@ public class MainActivity extends Activity {
             preview.setLayoutParams(vlp);
             col.addView(preview);
         }
-        callStatusView = text("正在呼叫家人…", 15,
-                Color.parseColor("#D1D5DB"), false);
+        callStatusView = text(group
+                ? "正在邀请 " + callInvitees.size() + " 位家人加入…"
+                : "正在呼叫家人…", 15, Color.parseColor("#D1D5DB"), false);
         callStatusView.setPadding(0, dp(10), 0, 0);
         col.addView(callStatusView);
         LinearLayout row = new LinearLayout(this);
@@ -1107,6 +1206,25 @@ public class MainActivity extends Activity {
         handler.postDelayed(this::tickCallPlaceholder, 1000);
     }
 
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_CALL_PERMS || !hasPendingCall) return;
+        boolean granted = grantResults.length > 0;
+        for (int r : grantResults) granted &= r == PackageManager.PERMISSION_GRANTED;
+        boolean video = pendingCallVideo;
+        java.util.List<String> invited = new java.util.ArrayList<>(pendingCallInvitees);
+        hasPendingCall = false;
+        pendingCallInvitees.clear();
+        if (granted) {
+            showCallPlaceholder(video, invited);
+        } else {
+            Toast.makeText(this, "未允许通话权限，无法发起通话",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
     private Button callBtn(String label) {
         Button b = new Button(this);
         b.setText(label);
@@ -1123,16 +1241,23 @@ public class MainActivity extends Activity {
     private void tickCallPlaceholder() {
         if (callDialog == null || !callDialog.isShowing()) return;
         long sec = (System.currentTimeMillis() - callStartMs) / 1000;
+        boolean group = !callInvitees.isEmpty();
         if (callStatusView != null) callStatusView.setText(sec < 2
-                ? "正在呼叫家人…"
-                : "通话界面占位 " + String.format(Locale.CHINA, "%02d:%02d",
-                        sec / 60, sec % 60) + "（WebRTC 后续接入）");
+                ? (group ? "正在邀请 " + callInvitees.size() + " 位家人加入…"
+                        : "正在呼叫家人…")
+                : (group ? "多人视频聊天占位 " : "通话界面占位 ")
+                        + String.format(Locale.CHINA, "%02d:%02d",
+                                sec / 60, sec % 60) + "（WebRTC 后续接入）");
         handler.postDelayed(this::tickCallPlaceholder, 1000);
     }
 
     private void endCallPlaceholder() {
         if (callDialog != null) { callDialog.dismiss(); callDialog = null; }
-        addSystemMsg("通话已结束（界面占位，WebRTC 后续接入）");
+        addSystemMsg(callInvitees.isEmpty()
+                ? "通话已结束（界面占位，WebRTC 后续接入）"
+                : "多人视频聊天已结束（已邀请：" + String.join("、", callInvitees)
+                        + "；界面占位，WebRTC 后续接入）");
+        callInvitees.clear();
     }
 
     private void sendMessage() {
@@ -1313,51 +1438,103 @@ public class MainActivity extends Activity {
 
     // ---------- 家庭页 ----------
 
+    /**
+     * 家庭页：只显示联系人列表，顶部是多人视频聊天按钮。
+     * 点按钮弹出联系人勾选框，勾选谁就邀请谁加入多人视频（通话界面占位）。
+     * 进入本页时由 showPage 拉取最新联系人（loadMembers）。
+     */
     private LinearLayout buildFamilyPage() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setBackgroundColor(BG);
         page.addView(pageTitle("家庭"));
 
-        LinearLayout card = card();
-        familyConnView = text("● 连接状态：未连接", 17, DARK, true);
-        card.addView(familyConnView);
-        familyDeviceView = text("小主机：未检测到", 15, GRAY, false);
-        familyDeviceView.setPadding(0, dp(8), 0, 0);
-        card.addView(familyDeviceView);
-        page.addView(card);
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.VERTICAL);
+        top.setPadding(dp(20), 0, dp(20), 0);
+        Button multiVideoBtn = button("📹 多人视频聊天", GREEN, Color.WHITE);
+        ((LinearLayout.LayoutParams) multiVideoBtn.getLayoutParams()).topMargin = dp(4);
+        multiVideoBtn.setOnClickListener(v -> showMultiVideoInvite());
+        top.addView(multiVideoBtn);
+        page.addView(top);
 
+        // 联系人可能较多，列表区可滚动
+        ScrollView scroll = new ScrollView(this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        scroll.setPadding(0, 0, 0, dp(20));
+        scroll.setClipToPadding(false);
         membersList = card();
-        membersList.addView(text("家庭成员", 18, DARK, true));
-        membersList.addView(memberRow("我", "本机"));
-        page.addView(membersList);
-
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.VERTICAL);
-        actions.setPadding(dp(20), 0, dp(20), dp(20));
-        Button inviteBtn = button("邀请家人", GREEN, Color.WHITE);
-        inviteBtn.setOnClickListener(v -> {
-            String base = serverBase();
-            if (base.isEmpty()) {
-                Toast.makeText(this, "先在设置页填服务器地址", Toast.LENGTH_SHORT).show();
-                showPage(3);
-                return;
-            }
-            ClipboardManager cm = getSystemService(ClipboardManager.class);
-            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("invite",
-                    "家庭聊天服务器地址：" + base + "，配对令牌找机主拿"));
-            Toast.makeText(this, "邀请信息已复制，发给家人", Toast.LENGTH_SHORT).show();
-        });
-        actions.addView(inviteBtn);
-        Button refreshBtn = button("刷新状态", Color.parseColor("#EEEEEE"), DARK);
-        refreshBtn.setOnClickListener(v -> {
-            refreshFamily();
-            checkChatConnection();
-            loadMembers();
-        });
-        actions.addView(refreshBtn);
-        page.addView(actions);
+        scroll.addView(membersList);
+        page.addView(scroll);
+        renderContacts();
         return page;
+    }
+
+    /** 多人视频聊天：勾选联系人（不含自己），确认后邀请所选联系人进入通话界面。 */
+    private void showMultiVideoInvite() {
+        String me = pref(KEY_NAME);
+        java.util.List<String> invitees = new java.util.ArrayList<>();
+        for (String name : contactNames) {
+            if (!name.equals(me)) invitees.add(name);
+        }
+        if (invitees.isEmpty()) {
+            if (contactNames.isEmpty()) {
+                // 列表还没拉到或未加入家庭：刷新一次并提示
+                loadMembers();
+                Toast.makeText(this, serverBase().isEmpty()
+                        ? "暂无联系人，先在设置页加入家庭"
+                        : "暂无联系人，正在刷新，请稍后再试",
+                        Toast.LENGTH_LONG).show();
+            } else {
+                Toast.makeText(this, "还没有其他联系人，家人加入家庭后会出现在这里",
+                        Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        String[] names = invitees.toArray(new String[0]);
+        boolean[] checked = new boolean[names.length];
+        AlertDialog[] holder = new AlertDialog[1];
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("多人视频聊天（勾选要邀请的联系人）")
+                .setMultiChoiceItems(names, checked, (d, which, isChecked) -> {
+                    checked[which] = isChecked;
+                    if (holder[0] != null) updateInviteButtons(holder[0], checked);
+                })
+                .setPositiveButton("请选择联系人", (d, which) -> {
+                    java.util.List<String> selected = new java.util.ArrayList<>();
+                    for (int i = 0; i < names.length; i++) {
+                        if (checked[i]) selected.add(names[i]);
+                    }
+                    if (!selected.isEmpty()) showCallPlaceholder(true, selected);
+                })
+                .setNeutralButton("全选", null)
+                .setNegativeButton("取消", null)
+                .create();
+        holder[0] = dialog;
+        dialog.show();
+        // 全选/取消全选不关闭弹窗
+        dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            boolean all = true;
+            for (boolean c : checked) all &= c;
+            for (int i = 0; i < checked.length; i++) {
+                checked[i] = !all;
+                dialog.getListView().setItemChecked(i, checked[i]);
+            }
+            updateInviteButtons(dialog, checked);
+        });
+        updateInviteButtons(dialog, checked);
+    }
+
+    /** 勾选变化时更新邀请按钮文案/可用状态与全选按钮文案。 */
+    private void updateInviteButtons(AlertDialog dialog, boolean[] checked) {
+        int count = 0;
+        for (boolean c : checked) if (c) count++;
+        Button inviteBtn = dialog.getButton(DialogInterface.BUTTON_POSITIVE);
+        inviteBtn.setEnabled(count > 0);
+        inviteBtn.setText(count == 0 ? "请选择联系人" : "邀请 " + count + " 人");
+        dialog.getButton(DialogInterface.BUTTON_NEUTRAL)
+                .setText(count == checked.length ? "取消全选" : "全选");
     }
 
     private LinearLayout card() {
@@ -1394,17 +1571,6 @@ public class MainActivity extends Activity {
     private String joinedLabel(String joined) {
         if (joined == null || joined.length() < 10) return "已加入家庭";
         return joined.substring(0, 10) + " 加入";
-    }
-
-    private void refreshFamily() {
-        boolean running = AgentService.isRunning();
-        familyConnView.setText(chatConnected
-                ? "● 已连接家庭服务器" : "● 未连接家庭服务器");
-        familyConnView.setTextColor(chatConnected ? GREEN
-                : Color.parseColor("#B00020"));
-        familyDeviceView.setText("小主机：" + (agentHostname.isEmpty()
-                ? (running ? "正在连接…" : "未检测到，去“设置”启动")
-                : agentHostname + "（在线）"));
     }
 
     // ---------- 设置页（原 agent 功能） ----------
@@ -1565,7 +1731,6 @@ public class MainActivity extends Activity {
             statusView.setText("正在启动…");
         }
         handler.postDelayed(this::refreshButtons, 800);
-        refreshFamily();
     }
 
     private void refreshButtons() {
@@ -1644,8 +1809,7 @@ public class MainActivity extends Activity {
                     codeView.setText(pairingCode);
                 }
                 refreshButtons();
-                refreshFamily();
-            });
+                    });
         } catch (Exception ignored) {
             // agent 未启动或端口未就绪；若已点启动则做超时/秒退检测
             handler.post(this::checkStartTimeout);
