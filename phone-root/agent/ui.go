@@ -87,6 +87,20 @@ func checkAdminWarning() {
 
 var uiLn net.Listener
 
+// waitForRetry 连接失败后等待重试：Windows 等客户点“重新连接”；
+// 安卓/Linux 无人值守，10 秒后自动重试（期间点按钮也可立即重试），进程不退出、本地 UI 保持可用。
+func waitForRetry() {
+	if runtime.GOOS == "windows" {
+		<-retryCh
+	} else {
+		select {
+		case <-retryCh:
+		case <-time.After(10 * time.Second):
+		}
+	}
+	setUIRetry()
+}
+
 func startUI() {
 	checkAdminWarning() // 同步执行，首屏即显示管理员警告
 	mux := http.NewServeMux()
@@ -276,7 +290,7 @@ poll();
 	})
 	mux.HandleFunc("/uistatus", func(w http.ResponseWriter, r *http.Request) {
 		snap := snapshotUI()
-		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "remote_enabled": remoteIsEnabled(), "remote_busy": isRemoteBusy(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning, "download": downloadStatus(), "version": displayVersion(), "phone_hint": phoneHint(), "flash_stage": getFlashStage()})
+		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "token": snap.Token, "remote_enabled": remoteIsEnabled(), "remote_busy": isRemoteBusy(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning, "download": downloadStatus(), "version": displayVersion(), "phone_hint": phoneHint(), "flash_stage": getFlashStage()})
 	})
 	mux.HandleFunc("/reconnect", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

@@ -11,8 +11,8 @@ jobs:
         working-directory: agent
         run: |
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthKey=${{ secrets.TS_AUTHKEY }} -X main.buildVersion=${{ github.sha }} -X main.embeddedAuthServer=${{ secrets.TS_AUTH_SERVER }}" -o ../family-nas-agent.exe .
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.embeddedAuthServer=${{ secrets.TS_AUTH_SERVER }}" -o ../family-nas-agent-linux .
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.embeddedAuthServer=${{ secrets.TS_AUTH_SERVER }}" -o ../family-nas-agent-android-arm64 .
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthKey=${{ secrets.TS_AUTHKEY }} -X main.buildVersion=${{ github.sha }} -X main.embeddedAuthServer=${{ secrets.TS_AUTH_SERVER }}" -o ../family-nas-agent-linux .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthKey=${{ secrets.TS_AUTHKEY }} -X main.buildVersion=${{ github.sha }} -X main.embeddedAuthServer=${{ secrets.TS_AUTH_SERVER }}" -o ../family-nas-agent-android-arm64 .
       - name: Build phone-root exe
         working-directory: phone-root/agent
         run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthKey=${{ secrets.TS_AUTHKEY }} -X main.buildVersion=${{ github.sha }} -X main.embeddedAuthServer=${{ secrets.TS_AUTH_SERVER }}" -o ../../phone-root-agent.exe .

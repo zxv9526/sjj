@@ -117,14 +117,13 @@ func main() {
 	defer cleanupSingleInstance()
 	token = loadOrCreateToken(*stateDir)
 	initChat(*stateDir)
+	startChatLAN() // 局域网/本机聊天接口 :8766（令牌鉴权），与 tailnet :8765 并行
 	setUIIdentity(*hostname, token)
-	needActivation := runtime.GOOS == "windows" && *authKey == "" && !hasTsnetState(*stateDir)
+	needActivation := *authKey == "" && !hasTsnetState(*stateDir)
 	if needActivation {
 		setUINeedActivation(true, "等待输入激活码")
 	}
-	if runtime.GOOS == "windows" {
-		startUI()
-	}
+	startUI() // 本地 UI 全平台启动（APK 轮询 127.0.0.1:18080/uistatus）；自动开浏览器只限 Windows，见 ui.go
 	for needActivation {
 		code := <-activationCh
 		k, cu := parseHC2Full(code)
@@ -156,12 +155,8 @@ func main() {
 			if atomic.LoadInt32(&relaunching) == 1 {
 				return
 			}
-			if runtime.GOOS != "windows" {
-				log.Fatalf("tsnet up failed: %v", err)
-			}
 			setUIFailed("连接失败，请检查网线或 Wi-Fi 是否联网，然后点下面的“重新连接”。错误：" + err.Error())
-			<-retryCh
-			setUIRetry()
+			waitForRetry()
 			continue
 		}
 		ips := []string{}
@@ -183,12 +178,8 @@ func main() {
 			if atomic.LoadInt32(&relaunching) == 1 {
 				return
 			}
-			if runtime.GOOS != "windows" {
-				log.Fatalf("listen: %v", err)
-			}
 			setUIFailed("启动失败，请点下面的“重新连接”，或退出程序后重新打开。错误：" + err.Error())
-			<-retryCh
-			setUIRetry()
+			waitForRetry()
 			continue
 		}
 		mux := http.NewServeMux()
@@ -213,13 +204,9 @@ func main() {
 		if atomic.LoadInt32(&relaunching) == 1 {
 			return
 		}
-		if runtime.GOOS != "windows" {
-			log.Fatal(err)
-		}
 		log.Printf("serve failed: %v", err)
 		setUIFailed("连接中断，请点下面的“重新连接”。错误：" + err.Error())
-		<-retryCh
-		setUIRetry()
+		waitForRetry()
 	}
 }
 

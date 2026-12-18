@@ -1,7 +1,7 @@
 package main
 
 // 家庭聊天服务端：agent 自带，不用另装。
-// 接口（tailnet :8765）：
+// 接口（tailnet :8765 与局域网/本机 :8766，均为令牌鉴权）：
 //   POST /api/members   加入家庭（需 X-Agent-Token 配对令牌），返回成员令牌
 //   GET  /api/members   成员列表（成员令牌或配对令牌）
 //   POST /api/messages  发消息（成员令牌 X-Family-Token 或配对令牌）
@@ -13,6 +13,8 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -226,4 +228,31 @@ func handleChatMessages(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+var chatLANOnce sync.Once
+
+// startChatLAN 在 :8766 提供聊天接口，覆盖本机（127.0.0.1:8766，APK 本机 agent）
+// 与局域网（小主机局域网IP:8766，家人手机直连）。只暴露聊天与最小健康检查，
+// 不暴露 /exec 等远程控制接口；聊天接口仍需成员/配对令牌鉴权。
+func startChatLAN() {
+	chatLANOnce.Do(func() {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, map[string]any{"ok": true})
+		})
+		mux.HandleFunc("/api/messages", handleChatMessages)
+		mux.HandleFunc("/api/members", handleChatMembers)
+		ln, err := net.Listen("tcp", ":8766")
+		if err != nil {
+			log.Printf("chat LAN listen :8766 failed: %v", err)
+			return
+		}
+		log.Printf("chat LAN listening on :8766")
+		go func() {
+			if err := http.Serve(ln, mux); err != nil {
+				log.Printf("chat LAN serve failed: %v", err)
+			}
+		}()
+	})
 }

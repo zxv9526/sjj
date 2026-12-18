@@ -459,7 +459,7 @@ public class MainActivity extends Activity {
             c.setReadTimeout(2000);
             int code = c.getResponseCode();
             c.disconnect();
-            return code >= 200 && code < 500;
+            return code == 200;
         } catch (Exception e) {
             return false;
         }
@@ -639,7 +639,7 @@ public class MainActivity extends Activity {
         root.addView(serverLabel);
 
         serverInput = new EditText(this);
-        serverInput.setHint("如 http://192.168.1.10:8765");
+        serverInput.setHint("如 http://192.168.1.10:8766");
         serverInput.setTextSize(16);
         serverInput.setSingleLine(true);
         serverInput.setBackground(roundBg(BG, 8));
@@ -672,8 +672,8 @@ public class MainActivity extends Activity {
         Button joinBtn = button("加入家庭", GREEN, Color.WHITE);
         joinBtn.setOnClickListener(v -> { saveServer(); joinFamily(); });
         root.addView(joinBtn);
-        TextView addrTip = text("服务器地址填小主机地址，如 http://小主机IP:8765；"
-                + "本机 agent 运行时也可填 http://127.0.0.1:8765。聊天服务由小主机 agent 自带，不用另装。",
+        TextView addrTip = text("服务器地址填小主机局域网地址，如 http://小主机局域网IP:8766；"
+                + "本机 agent 运行时填 http://127.0.0.1:8766。聊天服务由小主机 agent 自带，不用另装。",
                 14, GRAY, false);
         addrTip.setPadding(0, dp(12), 0, 0);
         root.addView(addrTip);
