@@ -139,7 +139,7 @@ abstract class AppBase extends Activity {
     protected LinearLayout familyPage;
     protected LinearLayout filesPage;
     protected ScrollView settingsPage;
-    protected final TextView[] navItems = new TextView[4];
+    protected final TextView[] navItems = new TextView[5];
     // 聊天引用与搜索
     protected LinearLayout quoteBar;
     protected TextView quoteView;

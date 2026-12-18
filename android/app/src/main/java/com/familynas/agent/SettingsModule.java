@@ -68,7 +68,6 @@ import java.util.concurrent.Executors;
  */
 /** 模块：设置页与本机 agent 启停。 */
 abstract class SettingsModule extends NetModule {
-abstract class SettingsModule extends FilesModule {
     protected ScrollView buildSettingsPage() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);

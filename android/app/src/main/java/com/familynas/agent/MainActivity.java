@@ -62,11 +62,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 底部导航四页：聊天 / 家庭 / 文件 / 设置（文件与家庭位置已互换）。
+ * 底部导航五页：聊天 / 家庭 / 文件 / AI / 设置（文件与家庭位置已互换）。
  * 聊天服务跑在客户小主机上，服务器地址在设置页填写；
  * 未连接时聊天页可本地发消息预览，连接后经 HTTP 发送到小主机。
  */
-public class MainActivity extends SettingsModule {
+public class MainActivity extends AiModule {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -96,10 +96,12 @@ public class MainActivity extends SettingsModule {
         chatPage = buildChatPage();
         familyPage = buildFamilyPage();
         filesPage = buildFilesPage();
+        aiPage = buildAiPage();
         settingsPage = buildSettingsPage();
         content.addView(chatPage);
         content.addView(familyPage);
         content.addView(filesPage);
+        content.addView(aiPage);
         content.addView(settingsPage);
         root.addView(content);
 
@@ -112,7 +114,7 @@ public class MainActivity extends SettingsModule {
         LinearLayout nav = new LinearLayout(this);
         nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setBackgroundColor(Color.WHITE);
-        String[] labels = {"💬 聊天", "🏠 家庭", "📁 文件", "⚙ 设置"};
+        String[] labels = {"💬 聊天", "🏠 家庭", "📁 文件", "🤖 AI", "⚙ 设置"};
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             TextView item = text(labels[i], 16, GRAY, false);
@@ -132,7 +134,8 @@ public class MainActivity extends SettingsModule {
         chatPage.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
         familyPage.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
         filesPage.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
-        settingsPage.setVisibility(idx == 3 ? View.VISIBLE : View.GONE);
+        aiPage.setVisibility(idx == 3 ? View.VISIBLE : View.GONE);
+        settingsPage.setVisibility(idx == 4 ? View.VISIBLE : View.GONE);
         for (int i = 0; i < navItems.length; i++) {
             navItems[i].setTextColor(i == idx ? GREEN : GRAY);
             navItems[i].setTypeface(i == idx
@@ -142,7 +145,7 @@ public class MainActivity extends SettingsModule {
         if (idx == 1) loadMembers();
         if (idx == 2) refreshFiles();
         // 首次进入设置且还没填服务器地址时，自动在局域网找一次小主机（只找一次，不打扰）
-        if (idx == 3 && !autoDiscoverTried) {
+        if (idx == 4 && !autoDiscoverTried) {
             autoDiscoverTried = true;
             if (serverBase().isEmpty()
                     && serverInput.getText().toString().trim().isEmpty()) {

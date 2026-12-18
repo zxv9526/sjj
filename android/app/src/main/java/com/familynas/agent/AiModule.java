@@ -1,0 +1,461 @@
+package com.familynas.agent;
+
+import android.app.AlertDialog;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 模块：AI 助手页（底部导航「🤖 AI」）。
+ * 默认离线运行：本地规则问答，不联网、不上传聊天内容，
+ * 覆盖家庭 NAS 常见问题、时间日期、简单计算、闲聊。
+ * 可选在线：管理员在「AI 设置」里填 OpenAI 兼容接口地址/Key/模型后，
+ * 优先走在线接口，失败自动回退离线回答。Key 只存本机 SharedPreferences。
+ */
+abstract class AiModule extends SettingsModule {
+    protected static final String KEY_AI_URL = "ai_api_url";
+    protected static final String KEY_AI_KEY = "ai_api_key";
+    protected static final String KEY_AI_MODEL = "ai_model";
+    protected static final String KEY_AI_NAME = "ai_user_name";
+
+    protected LinearLayout aiPage;
+    protected LinearLayout aiMsgList;
+    protected ScrollView aiScroll;
+    protected EditText aiInput;
+    protected TextView aiStatusView;
+    protected boolean aiBusy;
+
+    protected LinearLayout buildAiPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(Color.parseColor("#EDEDED"));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setBackgroundColor(Color.WHITE);
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = pageTitle("AI 助手");
+        title.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        titleRow.addView(title);
+        TextView cfgBtn = text("⚙ AI 设置", 15, GREEN, true);
+        cfgBtn.setPadding(dp(12), dp(12), dp(20), dp(12));
+        cfgBtn.setOnClickListener(v -> showAiConfig());
+        titleRow.addView(cfgBtn);
+        header.addView(titleRow);
+        aiStatusView = text("", 14, GRAY, false);
+        aiStatusView.setPadding(dp(20), 0, dp(20), dp(12));
+        header.addView(aiStatusView);
+        page.addView(header);
+        refreshAiStatus();
+
+        // 快捷提问
+        LinearLayout chips = new LinearLayout(this);
+        chips.setOrientation(LinearLayout.HORIZONTAL);
+        chips.setPadding(dp(12), dp(10), dp(12), dp(2));
+        String[] quick = {"怎么连接小主机", "现在几点", "讲个笑话", "你能做什么"};
+        for (String q : quick) {
+            TextView chip = text(q, 14, GREEN, false);
+            chip.setBackground(roundBg(Color.WHITE, 16));
+            chip.setPadding(dp(12), dp(7), dp(12), dp(7));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = dp(8);
+            chip.setLayoutParams(lp);
+            chip.setOnClickListener(v -> askAi(q));
+            chips.addView(chip);
+        }
+        page.addView(chips);
+
+        aiScroll = new ScrollView(this);
+        aiScroll.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        aiMsgList = new LinearLayout(this);
+        aiMsgList.setOrientation(LinearLayout.VERTICAL);
+        aiMsgList.setPadding(dp(14), dp(10), dp(14), dp(10));
+        aiScroll.addView(aiMsgList);
+        page.addView(aiScroll);
+
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        inputRow.setBackgroundColor(Color.WHITE);
+        inputRow.setPadding(dp(12), dp(10), dp(12), dp(10));
+        aiInput = new EditText(this);
+        aiInput.setHint("问 AI，离线也能答");
+        aiInput.setTextSize(16);
+        aiInput.setMaxLines(4);
+        aiInput.setBackground(roundBg(BG, 8));
+        aiInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        aiInput.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        inputRow.addView(aiInput);
+        Button send = new Button(this);
+        send.setText("发送");
+        send.setTextSize(16);
+        send.setTextColor(Color.WHITE);
+        send.setBackground(roundBg(GREEN, 8));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(76), dp(48));
+        slp.leftMargin = dp(10);
+        send.setLayoutParams(slp);
+        send.setOnClickListener(v -> {
+            String q = aiInput.getText().toString().trim();
+            if (q.isEmpty()) return;
+            aiInput.setText("");
+            askAi(q);
+        });
+        inputRow.addView(send);
+        page.addView(inputRow);
+
+        addAiBubble("你好，我是家庭 AI 助手。没网也能用：问我怎么连接小主机、"
+                + "刷系统、加家人，或者让我算个数、讲个笑话。", false);
+        return page;
+    }
+
+    protected void refreshAiStatus() {
+        if (aiStatusView == null) return;
+        aiStatusView.setText(pref(KEY_AI_URL).isEmpty()
+                ? "离线模式 · 本地回答，不联网"
+                : "在线模式 · 已配置接口，失败自动离线回答");
+    }
+
+    protected void addAiBubble(String body, boolean mine) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(mine ? Gravity.END : Gravity.START);
+        row.setPadding(0, dp(5), 0, dp(5));
+        if (!mine) {
+            TextView av = avatarView("AI", 38);
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(38), dp(38));
+            alp.rightMargin = dp(8);
+            av.setLayoutParams(alp);
+            row.addView(av);
+        }
+        TextView bubble = text(body, 16, DARK, false);
+        bubble.setBackground(roundBg(mine ? 0xFF95EC69 : Color.WHITE, 10));
+        bubble.setPadding(dp(13), dp(10), dp(13), dp(10));
+        bubble.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.72f));
+        bubble.setOnLongClickListener(v -> {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("ai", body));
+                Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show();
+            }
+            return true;
+        });
+        row.addView(bubble);
+        aiMsgList.addView(row);
+        aiScroll.post(() -> aiScroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    protected void askAi(String question) {
+        if (aiBusy) {
+            Toast.makeText(this, "AI 正在回答，稍等一下", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        addAiBubble(question, true);
+        String url = pref(KEY_AI_URL);
+        if (url.isEmpty()) {
+            addAiBubble(offlineAnswer(question), false);
+            return;
+        }
+        aiBusy = true;
+        addAiBubble("思考中…", false);
+        final int thinkingIdx = aiMsgList.getChildCount() - 1;
+        io.execute(() -> {
+            String answer;
+            try {
+                answer = onlineAnswer(url, question);
+            } catch (Exception e) {
+                answer = offlineAnswer(question) + "\n\n（在线接口没连上，已用离线回答）";
+            }
+            final String a = answer;
+            handler.post(() -> {
+                aiBusy = false;
+                if (thinkingIdx < aiMsgList.getChildCount()) {
+                    aiMsgList.removeViewAt(thinkingIdx);
+                }
+                addAiBubble(a, false);
+            });
+        });
+    }
+
+    /** OpenAI 兼容接口：POST {url}/chat/completions。 */
+    protected String onlineAnswer(String baseUrl, String question) throws Exception {
+        String url = baseUrl.trim();
+        while (url.endsWith("/")) url = url.substring(0, url.length() - 1);
+        if (!url.endsWith("/chat/completions")) url = url + "/chat/completions";
+        JSONObject body = new JSONObject();
+        String model = pref(KEY_AI_MODEL);
+        body.put("model", model.isEmpty() ? "gpt-4o-mini" : model);
+        JSONArray msgs = new JSONArray();
+        msgs.put(new JSONObject().put("role", "system")
+                .put("content", "你是家庭 NAS 助手的 AI，用简体中文简短回答。"));
+        msgs.put(new JSONObject().put("role", "user").put("content", question));
+        body.put("messages", msgs);
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(30000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json");
+        String key = pref(KEY_AI_KEY);
+        if (!key.isEmpty()) c.setRequestProperty("Authorization", "Bearer " + key);
+        try (OutputStream os = c.getOutputStream()) {
+            os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        int code = c.getResponseCode();
+        java.io.InputStream in = code >= 200 && code < 300
+                ? c.getInputStream() : c.getErrorStream();
+        String resp = in == null ? ""
+                : new String(readAllBytesCompat(in), StandardCharsets.UTF_8);
+        c.disconnect();
+        if (code < 200 || code >= 300) throw new Exception("http " + code);
+        JSONObject j = new JSONObject(resp);
+        String content = j.getJSONArray("choices").getJSONObject(0)
+                .getJSONObject("message").getString("content").trim();
+        if (content.isEmpty()) throw new Exception("empty answer");
+        return content;
+    }
+
+    protected void showAiConfig() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        box.addView(text("不填就是离线模式。填了走在线接口（OpenAI 兼容），"
+                + "Key 只存在这台手机上。", 14, GRAY, false));
+        EditText urlIn = aiConfigInput(box, "接口地址，如 https://api.example.com/v1",
+                pref(KEY_AI_URL), false);
+        EditText keyIn = aiConfigInput(box, "API Key（可空）", pref(KEY_AI_KEY), true);
+        EditText modelIn = aiConfigInput(box, "模型名，如 gpt-4o-mini",
+                pref(KEY_AI_MODEL), false);
+        new AlertDialog.Builder(this)
+                .setTitle("AI 设置")
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    SharedPreferences.Editor e =
+                            getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+                    e.putString(KEY_AI_URL, urlIn.getText().toString().trim());
+                    e.putString(KEY_AI_KEY, keyIn.getText().toString().trim());
+                    e.putString(KEY_AI_MODEL, modelIn.getText().toString().trim());
+                    e.apply();
+                    refreshAiStatus();
+                    Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
+                })
+                .setNeutralButton("清除（离线）", (d, w) -> {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .remove(KEY_AI_URL).remove(KEY_AI_KEY)
+                            .remove(KEY_AI_MODEL).apply();
+                    refreshAiStatus();
+                    Toast.makeText(this, "已切回离线模式", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    protected EditText aiConfigInput(LinearLayout box, String hint,
+                                     String value, boolean secret) {
+        EditText in = new EditText(this);
+        in.setHint(hint);
+        in.setText(value);
+        in.setTextSize(15);
+        in.setSingleLine(true);
+        if (secret) {
+            in.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        }
+        in.setBackground(roundBg(BG, 8));
+        in.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams lp = matchWrap(12);
+        in.setLayoutParams(lp);
+        box.addView(in);
+        return in;
+    }
+
+    // ---------- 离线规则问答 ----------
+
+    protected String offlineAnswer(String raw) {
+        String q = raw.trim();
+        String s = q.toLowerCase(Locale.ROOT);
+
+        Matcher nameM = Pattern.compile("我叫(.{1,12})").matcher(q);
+        if (nameM.find() && !q.contains("什么")) {
+            String name = nameM.group(1).replaceAll("[，。！？].*$", "").trim();
+            if (!name.isEmpty()) {
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString(KEY_AI_NAME, name).apply();
+                return "记住了，你叫" + name + "。";
+            }
+        }
+        if (containsAny(s, "我叫什么", "我的名字")) {
+            String name = pref(KEY_AI_NAME);
+            return name.isEmpty() ? "你还没告诉我名字，说一句“我叫某某”我就记住。"
+                    : "你叫" + name + "。";
+        }
+        if (containsAny(s, "几点", "时间", "日期", "几号", "星期")) {
+            return "现在是 " + new SimpleDateFormat("yyyy年M月d日 EEEE HH:mm",
+                    Locale.CHINA).format(new Date()) + "。";
+        }
+        String calc = tryCalc(q);
+        if (calc != null) return calc;
+        if (containsAny(s, "笑话")) {
+            String[] jokes = {
+                    "为什么小主机从不吵架？因为它内存大，什么都装得下。",
+                    "WiFi 和路由器分手了，因为连接不稳定。",
+                    "程序员去买菜，老婆说买一个西瓜，如果看到西红柿就买两个。他买了两个西瓜。"};
+            return jokes[(int) (System.currentTimeMillis() / 1000 % jokes.length)];
+        }
+        if (containsAny(s, "天气")) {
+            return "离线模式查不了实时天气。连上网后在 AI 设置里填接口，"
+                    + "或者看手机自带天气。";
+        }
+        if (containsAny(s, "你好", "您好", "hello", "hi")) {
+            String name = pref(KEY_AI_NAME);
+            return "你好" + (name.isEmpty() ? "" : "，" + name)
+                    + "！有什么可以帮你？";
+        }
+        if (containsAny(s, "你能做什么", "有什么功能", "帮助", "help")) {
+            return "离线时我能：\n· 回答小主机连接、刷系统、加家人等问题\n"
+                    + "· 报时间日期、做简单计算（比如 128*36）\n"
+                    + "· 记住你的名字、讲笑话\n"
+                    + "在右上角 AI 设置填在线接口后，还能聊更复杂的问题。";
+        }
+        if (containsAny(s, "连接小主机", "连不上", "找不到小主机", "自动查找")) {
+            return "手机和小主机连同一个 WiFi，去「设置」点「自动查找小主机」，"
+                    + "找到后核对名字和 IP 再确认。找不到就检查：小主机开机没、"
+                    + "路由器有没有开 AP 隔离、是不是连了访客 WiFi。";
+        }
+        if (containsAny(s, "刷系统", "刷机", "debian", "装系统")) {
+            return "小主机先插网线、接电视或显示器，双击安装助手 exe，"
+                    + "把配对码发给客服。客服检测硬件后会弹窗让你确认，"
+                    + "红色危险弹窗要勾选备份确认。刷机会清盘，先备份重要文件。";
+        }
+        if (containsAny(s, "tailscale", "机密", "组网", "外网", "远程访问")) {
+            return "组网要自己注册：去 tailscale.com 注册，后台 Settings → Keys "
+                    + "生成机密（建议勾 Reusable），填到「设置 → 管理员选项」，"
+                    + "再下发到小主机。机密不要发给任何人，包括客服。";
+        }
+        if (containsAny(s, "加家人", "邀请", "加入家庭", "联系人")) {
+            return "先在设置里连上小主机并加入家庭，家人手机装同一个 App、"
+                    + "连同一 WiFi 加入后，就会出现在「家庭」联系人里，"
+                    + "还能勾选多人视频聊天。";
+        }
+        if (containsAny(s, "视频", "通话", "语音聊天")) {
+            return "聊天页右上角有语音/视频按钮；多人视频去「家庭」页点顶部"
+                    + "「多人视频聊天」，勾选联系人邀请。第一次用要允许录音和摄像头权限。";
+        }
+        if (containsAny(s, "文件", "照片", "备份", "存储", "硬盘")) {
+            return "聊天里点「＋」能发图片和文件，会汇总到「文件」页。"
+                    + "重要照片建议再备份一份到移动硬盘，别只存一台小主机。";
+        }
+        if (containsAny(s, "密码", "忘了")) {
+            return "家庭聊天不用密码，靠加入家庭的令牌。Tailscale 机密忘了就去"
+                    + "官网后台重新生成一个，再到管理员选项更新。";
+        }
+        if (containsAny(s, "谢谢")) return "不客气，有事随时问我。";
+        if (containsAny(s, "再见", "拜拜")) return "再见，记得小主机别断电哦。";
+        return "这个问题离线答不上来。你可以问我连接小主机、刷系统、加家人、"
+                + "时间、计算这类问题；或者在右上角 AI 设置填在线接口，"
+                + "就能聊更复杂的了。";
+    }
+
+    protected boolean containsAny(String s, String... keys) {
+        for (String k : keys) if (s.contains(k)) return true;
+        return false;
+    }
+
+    /** 简单四则运算：只认数字和 + - * / ( ) %，其余不算。 */
+    protected String tryCalc(String q) {
+        String expr = q.replaceAll("[=＝？?。\\s]", "")
+                .replace("×", "*").replace("÷", "/")
+                .replace("加", "+").replace("减", "-")
+                .replace("乘", "*").replace("除以", "/");
+        if (!expr.matches("[0-9+\\-*/().%]+")
+                || !expr.matches(".*[0-9].*[+\\-*/%].*[0-9].*")) {
+            return null;
+        }
+        try {
+            double v = new CalcParser(expr).parse();
+            if (Double.isNaN(v) || Double.isInfinite(v)) return "这个算式没法算（可能除以了 0）。";
+            String out = v == Math.floor(v) && Math.abs(v) < 1e15
+                    ? String.valueOf((long) v)
+                    : String.format(Locale.ROOT, "%.6f", v).replaceAll("0+$", "")
+                            .replaceAll("\\.$", "");
+            return expr + " = " + out;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    protected static class CalcParser {
+        private final String s;
+        private int pos;
+        CalcParser(String s) { this.s = s; }
+        double parse() {
+            double v = expr();
+            if (pos != s.length()) throw new IllegalArgumentException("bad");
+            return v;
+        }
+        private double expr() {
+            double v = term();
+            while (pos < s.length() && (s.charAt(pos) == '+' || s.charAt(pos) == '-')) {
+                char op = s.charAt(pos++);
+                double r = term();
+                v = op == '+' ? v + r : v - r;
+            }
+            return v;
+        }
+        private double term() {
+            double v = factor();
+            while (pos < s.length() && (s.charAt(pos) == '*'
+                    || s.charAt(pos) == '/' || s.charAt(pos) == '%')) {
+                char op = s.charAt(pos++);
+                double r = factor();
+                v = op == '*' ? v * r : op == '/' ? v / r : v % r;
+            }
+            return v;
+        }
+        private double factor() {
+            if (pos < s.length() && s.charAt(pos) == '(') {
+                pos++;
+                double v = expr();
+                if (pos >= s.length() || s.charAt(pos) != ')') {
+                    throw new IllegalArgumentException("bad");
+                }
+                pos++;
+                return v;
+            }
+            if (pos < s.length() && s.charAt(pos) == '-') { pos++; return -factor(); }
+            int start = pos;
+            while (pos < s.length()
+                    && (Character.isDigit(s.charAt(pos)) || s.charAt(pos) == '.')) pos++;
+            if (start == pos) throw new IllegalArgumentException("bad");
+            return Double.parseDouble(s.substring(start, pos));
+        }
+    }
+}

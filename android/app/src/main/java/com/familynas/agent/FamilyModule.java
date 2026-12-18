@@ -119,7 +119,7 @@ abstract class FamilyModule extends ChatModule {
                 18, DARK, true));
         if (contactNames.isEmpty()) {
             View empty = memberRow("暂无联系人", contactsEmptyDesc);
-            empty.setOnClickListener(v -> showPage(3));
+            empty.setOnClickListener(v -> showPage(4));
             membersList.addView(empty);
             return;
         }
