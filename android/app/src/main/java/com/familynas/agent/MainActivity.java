@@ -48,6 +48,9 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     private static final String PREFS = "family_nas";
     private static final String KEY_SERVER = "chat_server";
+    private static final String KEY_NAME = "chat_name";
+    private static final String KEY_FAMILY_TOKEN = "family_token";
+    private static final String KEY_AGENT_TOKEN = "agent_token";
 
     private static final int GREEN = 0xFF07C160;
     private static final int DARK = 0xFF111111;
@@ -59,6 +62,10 @@ public class MainActivity extends Activity {
     private TextView codeView;
     private Button startStopBtn;
     private EditText serverInput;
+    private EditText nameInput;
+    private EditText tokenInput;
+    private LinearLayout membersList;
+    private long lastMsgId;
     private String pairingCode = "";
     private String agentHostname = "";
 
@@ -95,6 +102,9 @@ public class MainActivity extends Activity {
         showPage(0);
         addSystemMsg("欢迎来到家庭聊天。连接小主机后，家人发的消息会出现在这里。");
         checkChatConnection();
+        handler.postDelayed(new Runnable() {
+            @Override public void run() { pollMessages(); handler.postDelayed(this, 3000); }
+        }, 1000);
     }
 
     // ---------- 基础控件 ----------
@@ -312,6 +322,121 @@ public class MainActivity extends Activity {
         chatConnView.setTextColor(ok ? GREEN : Color.parseColor("#B00020"));
     }
 
+
+    private String pref(String k) {
+        return getSharedPreferences(PREFS, MODE_PRIVATE).getString(k, "").trim();
+    }
+
+    private void authHeaders(HttpURLConnection c) {
+        String ft = pref(KEY_FAMILY_TOKEN);
+        if (!ft.isEmpty()) c.setRequestProperty("X-Family-Token", ft);
+        String at = pref(KEY_AGENT_TOKEN);
+        if (!at.isEmpty()) c.setRequestProperty("X-Agent-Token", at);
+    }
+
+    private String httpGet(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(3000); c.setReadTimeout(3000);
+        authHeaders(c);
+        int code = c.getResponseCode();
+        java.io.InputStream in = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
+        String body = in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        c.disconnect();
+        if (code < 200 || code >= 300) throw new Exception("http " + code);
+        return body;
+    }
+
+    /** 轮询拉取新消息并显示（每 3 秒）。 */
+    private void pollMessages() {
+        String base = serverBase();
+        if (base.isEmpty()) return;
+        io.execute(() -> {
+            try {
+                JSONObject o = new JSONObject(httpGet(base + "/api/messages?since=" + lastMsgId));
+                org.json.JSONArray arr = o.optJSONArray("messages");
+                handler.post(() -> {
+                    setChatConn(true, "已连接家庭服务器");
+                    if (arr == null) return;
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject m = arr.optJSONObject(i);
+                        if (m == null) continue;
+                        long id = m.optLong("id");
+                        if (id <= lastMsgId) continue;
+                        lastMsgId = id;
+                        String from = m.optString("from");
+                        addBubble(from, m.optString("text"), from.equals(pref(KEY_NAME)));
+                    }
+                });
+            } catch (Exception e) {
+                handler.post(() -> setChatConn(false, "未连接家庭服务器，请确认小主机已开机"));
+            }
+        });
+    }
+
+    private void loadMembers() {
+        String base = serverBase();
+        if (base.isEmpty() || membersList == null) return;
+        io.execute(() -> {
+            try {
+                JSONObject o = new JSONObject(httpGet(base + "/api/members"));
+                org.json.JSONArray arr = o.optJSONArray("members");
+                handler.post(() -> {
+                    membersList.removeAllViews();
+                    membersList.addView(text("家庭成员", 18, DARK, true));
+                    if (arr == null || arr.length() == 0) {
+                        membersList.addView(memberRow("暂无成员", "在设置页加入家庭"));
+                        return;
+                    }
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject m = arr.optJSONObject(i);
+                        if (m != null) membersList.addView(memberRow(
+                                m.optString("name"), "已加入家庭"));
+                    }
+                });
+            } catch (Exception ignored) { }
+        });
+    }
+
+    /** 用配对令牌加入家庭，换成员令牌保存。 */
+    private void joinFamily() {
+        String base = serverBase();
+        String name = nameInput.getText().toString().trim();
+        String at = tokenInput.getText().toString().trim();
+        if (base.isEmpty() || name.isEmpty() || at.isEmpty()) {
+            Toast.makeText(this, "请填服务器地址、你的名字和配对令牌", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        io.execute(() -> {
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(base + "/api/members").openConnection();
+                c.setRequestMethod("POST"); c.setDoOutput(true);
+                c.setConnectTimeout(3000); c.setReadTimeout(3000);
+                c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                c.setRequestProperty("X-Agent-Token", at);
+                JSONObject o = new JSONObject(); o.put("name", name);
+                try (OutputStream out = c.getOutputStream()) {
+                    out.write(o.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                int code = c.getResponseCode();
+                String body = new String((code < 300 ? c.getInputStream() : c.getErrorStream())
+                        .readAllBytes(), StandardCharsets.UTF_8);
+                c.disconnect();
+                if (code < 200 || code >= 300) throw new Exception(body);
+                String ft = new JSONObject(body).optString("family_token");
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString(KEY_NAME, name).putString(KEY_FAMILY_TOKEN, ft)
+                        .putString(KEY_AGENT_TOKEN, at).apply();
+                handler.post(() -> {
+                    Toast.makeText(this, "已加入家庭", Toast.LENGTH_SHORT).show();
+                    lastMsgId = 0; pollMessages(); loadMembers();
+                });
+            } catch (Exception e) {
+                handler.post(() -> Toast.makeText(this,
+                        "加入失败，请确认地址和配对令牌", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
     /** 探测小主机聊天服务；地址未填或连不上时提示未连接。 */
     private void checkChatConnection() {
         String base = serverBase();
@@ -374,8 +499,9 @@ public class MainActivity extends Activity {
             c.setReadTimeout(3000);
             c.setDoOutput(true);
             c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            authHeaders(c);
             JSONObject o = new JSONObject();
-            o.put("from", "me");
+            o.put("from", pref(KEY_NAME).isEmpty() ? "me" : pref(KEY_NAME));
             o.put("text", body);
             try (OutputStream out = c.getOutputStream()) {
                 out.write(o.toString().getBytes(StandardCharsets.UTF_8));
@@ -404,11 +530,10 @@ public class MainActivity extends Activity {
         card.addView(familyDeviceView);
         page.addView(card);
 
-        LinearLayout members = card();
-        members.addView(text("家庭成员", 18, DARK, true));
-        members.addView(memberRow("我", "本机"));
-        members.addView(memberRow("家人", "待邀请，连接小主机后可添加"));
-        page.addView(members);
+        membersList = card();
+        membersList.addView(text("家庭成员", 18, DARK, true));
+        membersList.addView(memberRow("我", "本机"));
+        page.addView(membersList);
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.VERTICAL);
@@ -421,6 +546,7 @@ public class MainActivity extends Activity {
         refreshBtn.setOnClickListener(v -> {
             refreshFamily();
             checkChatConnection();
+            loadMembers();
         });
         actions.addView(refreshBtn);
         page.addView(actions);
@@ -513,7 +639,7 @@ public class MainActivity extends Activity {
         root.addView(serverLabel);
 
         serverInput = new EditText(this);
-        serverInput.setHint("如 http://192.168.1.10:8080");
+        serverInput.setHint("如 http://192.168.1.10:8765");
         serverInput.setTextSize(16);
         serverInput.setSingleLine(true);
         serverInput.setBackground(roundBg(BG, 8));
@@ -524,6 +650,33 @@ public class MainActivity extends Activity {
         Button saveBtn = button("保存服务器地址", GREEN, Color.WHITE);
         saveBtn.setOnClickListener(v -> saveServer());
         root.addView(saveBtn);
+
+        TextView joinLabel = text("加入家庭聊天（名字 + 小主机配对令牌）：", 16,
+                Color.parseColor("#333333"), false);
+        joinLabel.setPadding(0, dp(28), 0, dp(8));
+        root.addView(joinLabel);
+        nameInput = new EditText(this);
+        nameInput.setHint("你的名字，如：爸爸");
+        nameInput.setTextSize(16); nameInput.setSingleLine(true);
+        nameInput.setBackground(roundBg(BG, 8));
+        nameInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        nameInput.setText(pref(KEY_NAME));
+        root.addView(nameInput);
+        tokenInput = new EditText(this);
+        tokenInput.setHint("配对令牌（客服或机主提供）");
+        tokenInput.setTextSize(16); tokenInput.setSingleLine(true);
+        tokenInput.setBackground(roundBg(BG, 8));
+        tokenInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        tokenInput.setText(pref(KEY_AGENT_TOKEN));
+        root.addView(tokenInput);
+        Button joinBtn = button("加入家庭", GREEN, Color.WHITE);
+        joinBtn.setOnClickListener(v -> { saveServer(); joinFamily(); });
+        root.addView(joinBtn);
+        TextView addrTip = text("服务器地址填小主机地址，如 http://小主机IP:8765；"
+                + "本机 agent 运行时也可填 http://127.0.0.1:8765。聊天服务由小主机 agent 自带，不用另装。",
+                14, GRAY, false);
+        addrTip.setPadding(0, dp(12), 0, 0);
+        root.addView(addrTip);
 
         TextView tip = text(
                 "\n使用说明：\n"

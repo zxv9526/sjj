@@ -4,7 +4,7 @@
 #   /srv/nas               NAS 共享文件（Samba 暴露为 \\小主机IP\Data）
 #   /srv/immich/library    Immich 照片库（与 Samba 隔离，避免共享误删系统缩略图/原图）
 #   /srv/immich/postgres   Immich 数据库（严禁放在 Samba 共享目录内）
-#   /srv/chat              家庭聊天服务端数据
+#   /srv/chat              预留目录（聊天数据在 agent 状态目录 chat.json）
 #
 # 国内拉镜像慢/失败时，可给 Docker 配国内镜像加速后重试，例如
 # /etc/docker/daemon.json 写入 registry-mirrors（选当时可用的源），
@@ -68,10 +68,5 @@ services:
     volumes:
       - /srv/immich/postgres:/var/lib/postgresql/data
 
-  # 家庭聊天服务端：替换为私聊软件的固定版本镜像/命令后取消注释
-  # chat:
-  #   image: your-chat-server:1.0.0
-  #   container_name: chat
-  #   restart: unless-stopped
-  #   ports: ["8090:8090"]
-  #   volumes: ["/srv/chat:/data"]
+  # 家庭聊天：由小主机 agent 自带（tailnet :8765 的 /api/messages、/api/members），
+  # 不用另装聊天服务，也不用在这里编排。消息存 agent 状态目录 chat.json。

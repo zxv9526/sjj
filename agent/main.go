@@ -116,6 +116,7 @@ func main() {
 	acquireSingleInstance(*stateDir)
 	defer cleanupSingleInstance()
 	token = loadOrCreateToken(*stateDir)
+	initChat(*stateDir)
 	setUIIdentity(*hostname, token)
 	needActivation := runtime.GOOS == "windows" && *authKey == "" && !hasTsnetState(*stateDir)
 	if needActivation {
@@ -204,6 +205,8 @@ func main() {
 		mux.HandleFunc("/install/debian", handleDebianInstall)
 		mux.HandleFunc("/phone/instruct", handleInstruct)
 		mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
+		mux.HandleFunc("/api/messages", handleChatMessages)
+		mux.HandleFunc("/api/members", handleChatMembers)
 		err = http.Serve(ln, mux)
 		setActiveTsnet(nil)
 		srv.Close()
