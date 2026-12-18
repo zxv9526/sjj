@@ -119,7 +119,9 @@ public class MainActivity extends AiModule {
             final int idx = i;
             TextView item = text(labels[i], 16, GRAY, false);
             item.setGravity(Gravity.CENTER);
-            item.setPadding(0, dp(14), 0, dp(14));
+            // 底部多留 padding 把按钮文字抬高，避开全面屏手势区；
+            // padding 区域仍可点击，手指不用精准点到文字。
+            item.setPadding(0, dp(12), 0, dp(32));
             item.setLayoutParams(new LinearLayout.LayoutParams(0,
                     LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             item.setOnClickListener(v -> showPage(idx));
