@@ -31,7 +31,6 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -73,18 +72,14 @@ public class MainActivity extends Activity {
 
     // 设置页
     private TextView statusView;
-    private TextView codeView;
     private Button startStopBtn;
     private EditText serverInput;
     private EditText nameInput;
     private EditText tokenInput;
     private EditText authKeyInput;
     private EditText controlInput;
-    private Switch assistSwitch;
-    private boolean assistSyncing;
     private LinearLayout membersList;
     private long lastMsgId;
-    private String pairingCode = "";
     private String agentHostname = "";
 
     // 聊天页
@@ -1592,39 +1587,6 @@ public class MainActivity extends Activity {
         root.setPadding(dp(24), dp(8), dp(24), dp(32));
         root.setBackgroundColor(BG);
         root.addView(pageTitle("设置"));
-        root.addView(sectionTitle("连接客服（远程安装）"));
-
-        statusView = text("未启动", 20, Color.parseColor("#555555"), true);
-        statusView.setGravity(Gravity.CENTER);
-        statusView.setPadding(dp(16), dp(14), dp(16), dp(14));
-        statusView.setBackground(roundBg(Color.WHITE, 10));
-        statusView.setLayoutParams(matchWrap(12));
-        root.addView(statusView);
-
-        TextView codeLabel = text("把下面的配对码发给客服：", 16,
-                Color.parseColor("#333333"), false);
-        codeLabel.setPadding(0, dp(24), 0, dp(8));
-        root.addView(codeLabel);
-
-        codeView = text("启动后显示配对码", 19, DARK, true);
-        codeView.setGravity(Gravity.CENTER);
-        codeView.setPadding(dp(16), dp(20), dp(16), dp(20));
-        codeView.setBackground(roundBg(Color.parseColor("#EEF6FF"), 10));
-        codeView.setTextIsSelectable(true);
-        root.addView(codeView);
-
-        startStopBtn = button("启动", GREEN, Color.WHITE);
-        startStopBtn.setOnClickListener(v -> toggleAgent());
-        root.addView(startStopBtn);
-
-        Button copyBtn = button("复制配对码", Color.parseColor("#EEEEEE"), DARK);
-        copyBtn.setOnClickListener(v -> copyCode());
-        root.addView(copyBtn);
-
-        Button openBtn = button("打开本地界面", Color.parseColor("#EEEEEE"), DARK);
-        openBtn.setOnClickListener(v -> openLocalUi());
-        root.addView(openBtn);
-
         root.addView(sectionTitle("家庭服务器"));
         TextView serverLabel = text("服务器地址（小主机聊天服务）：", 16,
                 Color.parseColor("#333333"), false);
@@ -1657,7 +1619,7 @@ public class MainActivity extends Activity {
         nameInput.setText(pref(KEY_NAME));
         root.addView(nameInput);
         tokenInput = new EditText(this);
-        tokenInput.setHint("配对令牌（客服或机主提供）");
+        tokenInput.setHint("配对令牌（机主提供）");
         tokenInput.setTextSize(16); tokenInput.setSingleLine(true);
         tokenInput.setBackground(roundBg(Color.WHITE, 8));
         tokenInput.setPadding(dp(14), dp(12), dp(14), dp(12));
@@ -1697,32 +1659,23 @@ public class MainActivity extends Activity {
         Button adminSaveBtn = button("保存组网配置", GREEN, Color.WHITE);
         adminSaveBtn.setOnClickListener(v -> saveAdminConfig());
         root.addView(adminSaveBtn);
+        statusView = text("本机组网服务未启动", 16, Color.parseColor("#555555"), true);
+        statusView.setGravity(Gravity.CENTER);
+        statusView.setPadding(dp(16), dp(14), dp(16), dp(14));
+        statusView.setBackground(roundBg(Color.WHITE, 10));
+        statusView.setLayoutParams(matchWrap(12));
+        root.addView(statusView);
+        startStopBtn = button("启动本机组网服务", GREEN, Color.WHITE);
+        startStopBtn.setOnClickListener(v -> toggleAgent());
+        root.addView(startStopBtn);
 
-        root.addView(sectionTitle("客服远程协助"));
-        TextView assistTip = text("开启后客服凭配对码经你的 Tailscale 网络远程检测、弹窗确认、协助安装；"
-                + "关闭后客服无法远程操作（聊天/文件不受影响）。危险操作仍需你弹窗勾选确认，随时可关。",
-                14, GRAY, false);
-        assistTip.setPadding(0, dp(8), 0, dp(8));
-        root.addView(assistTip);
-        assistSwitch = new Switch(this);
-        assistSwitch.setText("允许客服远程协助");
-        assistSwitch.setTextSize(16);
-        assistSwitch.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getBoolean("remote_assist", true));
-        assistSwitch.setOnCheckedChangeListener((v, on) -> {
-            if (!assistSyncing) setRemoteAssist(on);
-        });
-        root.addView(assistSwitch);
 
         root.addView(sectionTitle("使用说明"));
         TextView tip = text(
                 "\n使用说明：\n"
-                        + "1. 先在管理员选项填自己 Tailscale 机密，再点“启动”\n"
-                        + "2. 复制配对码发给客服，等待远程检测\n"
-                        + "3. 客服操作时会弹窗通知你确认\n"
-                        + "4. 填好家庭服务器地址后，到“聊天”页和家人聊天\n"
-                        + "5. 请保持本应用运行，不要划掉后台\n\n"
-                        + "本地界面里有暂停远程控制按钮，随时可以暂停客服操作。",
+                        + "1. 先在管理员选项填自己 Tailscale 机密，再启动本机组网服务\n"
+                        + "2. 填好家庭服务器地址后，到“聊天”页和家人聊天\n"
+                        + "3. 请保持本应用运行，不要划掉后台",
                 15, GRAY, false);
         root.addView(tip);
 
@@ -1754,25 +1707,13 @@ public class MainActivity extends Activity {
                         : "保存失败：" + r.optString("error", "");
                 if (r.optBoolean("ok")) handler.post(() -> authKeyInput.setText(""));
             } catch (Exception e) {
-                msg = "agent 未启动：先点启动，再保存组网配置";
+                msg = "本机组网服务未启动：先启动，再保存组网配置";
             }
             String m = msg;
             handler.post(() -> Toast.makeText(this, m, Toast.LENGTH_LONG).show());
         });
     }
 
-    private void setRemoteAssist(boolean on) {
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putBoolean("remote_assist", on).apply();
-        io.execute(() -> {
-            try {
-                postLocal("/admin/remote", new JSONObject().put("enabled", on));
-            } catch (Exception ignored) {
-                handler.post(() -> Toast.makeText(this,
-                        "已保存，agent 启动后生效", Toast.LENGTH_SHORT).show());
-            }
-        });
-    }
 
     private JSONObject postLocal(String path, JSONObject body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(
@@ -1818,9 +1759,7 @@ public class MainActivity extends Activity {
             i.setAction(AgentService.ACTION_STOP);
             startService(i);
             startRequestedAt = 0;
-            statusView.setText("已停止");
-            codeView.setText("启动后显示配对码");
-            pairingCode = "";
+            statusView.setText("本机组网服务已停止");
             agentHostname = "";
         } else {
             if (!agentBinaryExists()) {
@@ -1837,42 +1776,19 @@ public class MainActivity extends Activity {
             }
             startRequestedAt = System.currentTimeMillis();
             statusReceived = false;
-            statusView.setText("正在启动…");
+            statusView.setText("本机组网服务正在启动…");
         }
         handler.postDelayed(this::refreshButtons, 800);
     }
 
     private void refreshButtons() {
         boolean running = AgentService.isRunning();
-        startStopBtn.setText(running ? "停止" : "启动");
+        startStopBtn.setText(running ? "停止本机组网服务" : "启动本机组网服务");
         startStopBtn.setBackground(roundBg(
                 running ? Color.parseColor("#B00020") : GREEN, 10));
         if (!running && !agentBinaryExists() && startRequestedAt == 0) {
             statusView.setText("缺少本机架构（" + Build.SUPPORTED_ABIS[0]
                     + "）的 agent 组件，请安装完整版 APK");
-        }
-    }
-
-    private void copyCode() {
-        if (pairingCode.isEmpty()) {
-            Toast.makeText(this, "还没有配对码，先点启动并等待连接",
-                    Toast.LENGTH_SHORT).show();
-            return;
-        }
-        ClipboardManager cm = getSystemService(ClipboardManager.class);
-        if (cm != null) {
-            cm.setPrimaryClip(ClipData.newPlainText("pairing", pairingCode));
-            Toast.makeText(this, "已复制，发给客服即可", Toast.LENGTH_SHORT).show();
-        }
-    }
-
-    private void openLocalUi() {
-        try {
-            startActivity(new Intent(Intent.ACTION_VIEW,
-                    Uri.parse("http://127.0.0.1:18080")));
-        } catch (Exception e) {
-            Toast.makeText(this, "打不开本地界面，请先启动",
-                    Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -1900,10 +1816,8 @@ public class MainActivity extends Activity {
             JSONObject o = new JSONObject(sb.toString());
             String status = o.optString("status", "");
             String hostname = o.optString("hostname", "");
-            String token = o.optString("token", "");
             boolean failed = o.optBoolean("failed", false);
             boolean needActivation = o.optBoolean("need_activation", false);
-            boolean remoteEnabled = o.optBoolean("remote_enabled", true);
             handler.post(() -> {
                 statusReceived = true;
                 if (needActivation) {
@@ -1911,18 +1825,9 @@ public class MainActivity extends Activity {
                 } else if (failed) {
                     statusView.setText("连接失败，请检查网络后重试");
                 } else if (!hostname.isEmpty()) {
-                    statusView.setText(status.isEmpty() ? "已连接客服" : status);
+                    statusView.setText(status.isEmpty() ? "本机组网已连接" : status);
                 }
                 if (!hostname.isEmpty()) agentHostname = hostname;
-                if (!hostname.isEmpty() && !token.isEmpty()) {
-                    pairingCode = hostname + "\n" + token;
-                    codeView.setText(pairingCode);
-                }
-                if (assistSwitch != null && assistSwitch.isChecked() != remoteEnabled) {
-                    assistSyncing = true;
-                    assistSwitch.setChecked(remoteEnabled);
-                    assistSyncing = false;
-                }
                 refreshButtons();
                     });
         } catch (Exception ignored) {
