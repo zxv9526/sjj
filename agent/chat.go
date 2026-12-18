@@ -10,7 +10,6 @@ package main
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"log"
@@ -100,14 +99,14 @@ func randToken() string {
 // chatAuth 返回发送者名字；ok=false 表示未授权。
 // 配对令牌可冒充任意 from（客服/机主），成员令牌绑定成员名。
 func chatAuth(r *http.Request) (string, bool) {
-	if t := r.Header.Get("X-Agent-Token"); t != "" && subtle.ConstantTimeCompare([]byte(t), []byte(token)) == 1 {
+	if tokenOK(r) {
 		return "", true // 机主，from 由请求体决定
 	}
 	if t := r.Header.Get("X-Family-Token"); t != "" {
 		chatMu.Lock()
 		defer chatMu.Unlock()
 		for _, m := range loadChatLocked().Members {
-			if subtle.ConstantTimeCompare([]byte(t), []byte(m.Token)) == 1 {
+			if constantTimeEqual(t, m.Token) {
 				return m.Name, true
 			}
 		}
@@ -132,7 +131,7 @@ func handleChatMembers(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": true, "members": out})
 	case http.MethodPost:
 		// 加入家庭必须用配对令牌（机主邀请），防外人乱加
-		if t := r.Header.Get("X-Agent-Token"); subtle.ConstantTimeCompare([]byte(t), []byte(token)) != 1 {
+		if !tokenOK(r) {
 			http.Error(w, "unauthorized: pairing token required", http.StatusUnauthorized)
 			return
 		}
@@ -182,18 +181,22 @@ func handleChatMessages(w http.ResponseWriter, r *http.Request) {
 		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 		chatMu.Lock()
 		st := loadChatLocked()
+		// 只回最前 500 条：客户端按最后一条 id 继续 since 分页，
+		// 回最后 500 条会跳过中间消息造成丢失。
 		out := []chatMessage{}
+		hasMore := false
 		for _, m := range st.Messages {
 			if m.ID > since {
+				if len(out) >= 500 {
+					hasMore = true
+					break
+				}
 				out = append(out, m)
 			}
 		}
 		last := st.NextID - 1
 		chatMu.Unlock()
-		if len(out) > 500 {
-			out = out[len(out)-500:]
-		}
-		writeJSON(w, map[string]any{"ok": true, "messages": out, "last_id": last})
+		writeJSON(w, map[string]any{"ok": true, "messages": out, "last_id": last, "has_more": hasMore})
 	case http.MethodPost:
 		var req struct {
 			From string `json:"from"`

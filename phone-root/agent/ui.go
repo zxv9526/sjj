@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
@@ -99,6 +100,53 @@ func waitForRetry() {
 		}
 	}
 	setUIRetry()
+}
+
+// uiGuard 本地 UI 防 CSRF / DNS rebinding：
+//   - Host 必须是回环地址（127.0.0.1/localhost/::1）且端口为 UI 端口，
+//     恶意域名解析到 127.0.0.1 时 Host 不符直接拒绝（防读配对码）。
+//   - Origin 存在时必须与 Host 同源（浏览器跨站 POST 必带 Origin，
+//     本地页面 fetch 同源、APK 原生请求无 Origin 不受影响）。
+//   - 状态变更请求另查 Sec-Fetch-Site / Referer，跨站一律拒绝。
+func uiGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, port, err := net.SplitHostPort(r.Host)
+		if err != nil {
+			host, port = strings.Trim(r.Host, "[]"), ""
+		}
+		host = strings.ToLower(host)
+		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if port != "" && port != "18080" && port != "18081" && port != "18082" && port != "18083" {
+			http.Error(w, "forbidden port", http.StatusForbidden)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || u.Scheme != "http" || !strings.EqualFold(u.Host, r.Host) {
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+				http.Error(w, "forbidden fetch site", http.StatusForbidden)
+				return
+			}
+			if r.Header.Get("Origin") == "" {
+				if ref := r.Header.Get("Referer"); ref != "" {
+					u, err := url.Parse(ref)
+					if err != nil || !strings.EqualFold(u.Host, r.Host) {
+						http.Error(w, "forbidden referer", http.StatusForbidden)
+						return
+					}
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func startUI() {
@@ -253,7 +301,8 @@ async function poll(){
   }
   if(wasActivation && !s.need_activation){ location.reload(); return; }
   const d=await (await fetch('/instruct')).json();
-  if(d.id>shownId && !d.acked){
+  if(d.expired && d.id===shownId){ document.getElementById('mask').style.display='none'; }
+  if(d.id>shownId && !d.acked && !d.expired){
     if(dangerTimer){ clearInterval(dangerTimer); dangerTimer=null; }
     shownId=d.id;
     document.getElementById('mt').innerText=d.title;
@@ -364,17 +413,19 @@ poll();
 	mux.HandleFunc("/instruct", func(w http.ResponseWriter, r *http.Request) {
 		instructMu.Lock()
 		defer instructMu.Unlock()
-		writeJSON(w, map[string]any{"id": instructID, "title": instructTitle, "body": instructBody, "confirm": instructConfirm, "acked": instructAcked, "danger": instructDanger})
+		now := time.Now()
+		writeJSON(w, map[string]any{"id": instructID, "title": instructTitle, "body": instructBody, "confirm": instructConfirm, "acked": instructAckedLocked(now), "danger": instructDanger, "expired": instructExpiredLocked(now), "consumed": instructConsumed})
 	})
 	mux.HandleFunc("/instruct/ack", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		instructMu.Lock()
-		instructAcked = true
-		title := instructTitle
-		instructMu.Unlock()
+		title, ok := ackInstruct()
+		if !ok {
+			writeJSON(w, map[string]any{"ok": false, "error": "确认已过期或已使用，请联系客服重新发送"})
+			return
+		}
 		addOp("您已确认：" + title)
 		writeJSON(w, map[string]any{"ok": true})
 	})
@@ -404,7 +455,7 @@ poll();
 		ln, err = net.Listen("tcp", "127.0.0.1:"+port)
 		if err == nil {
 			uiLn = ln
-			go http.Serve(ln, mux)
+			go http.Serve(ln, uiGuard(mux))
 			if runtime.GOOS == "windows" {
 				openBrowser("http://127.0.0.1:" + port)
 			}

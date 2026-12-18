@@ -6,6 +6,8 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -49,6 +51,20 @@ var (
 )
 
 var token string
+
+// constantTimeEqual 先哈希再常量时间比较，避免长度不同提前返回泄露长度。
+func constantTimeEqual(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ah := sha256.Sum256([]byte(a))
+	bh := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ah[:], bh[:]) == 1
+}
+
+func tokenOK(r *http.Request) bool {
+	return constantTimeEqual(r.Header.Get("X-Agent-Token"), token)
+}
 
 var (
 	tsSrvMu     sync.Mutex
@@ -216,7 +232,7 @@ type execReq struct {
 }
 
 func handleExec(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Agent-Token") != token {
+	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -225,8 +241,12 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req execReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Cmd == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || req.Cmd == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if len(req.Cmd) > 32<<10 {
+		http.Error(w, "bad request: cmd too long", http.StatusRequestEntityTooLarge)
 		return
 	}
 	if !remoteIsEnabled() {
@@ -241,7 +261,7 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 	if timeout > 30*time.Minute {
 		timeout = 30 * time.Minute
 	}
-	addOp("客服执行：" + firstLine(req.Cmd))
+	addOp("客服执行了远程命令")
 	defer beginRemoteOp()()
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
@@ -262,7 +282,7 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		resp["error"] = err.Error()
 	}
-	log.Printf("exec: %s -> %d bytes", req.Cmd, len(out))
+	log.Printf("exec: %d bytes output", len(out))
 	writeJSON(w, resp)
 }
 

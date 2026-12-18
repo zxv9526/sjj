@@ -238,7 +238,7 @@ func evaluateDebianPrecheck(ctx context.Context) debianPrecheckResult {
 }
 
 func handleDebianCheck(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Agent-Token") != token {
+	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -251,7 +251,7 @@ func handleDebianCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleDebianStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Agent-Token") != token {
+	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -510,7 +510,7 @@ func downloadVerifiedFile(ctx context.Context, rawURL, expectSHA, dest string, p
 // 前置硬校验 + danger 确认校验 + 国内源 preseed 生成与镜像 SHA256 下载校验骨架。
 // 在测试小主机完成实机验证前，不直接写 ESP/BCD 或执行 shutdown 重启。
 func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Agent-Token") != token {
+	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -562,13 +562,11 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	defer beginRemoteOp()()
 
-	instructMu.Lock()
-	curID, curAck, curDanger := instructID, instructAcked, instructDanger
-	instructMu.Unlock()
-	if req.InstructID <= 0 || req.InstructID != curID || !curDanger || !curAck {
+	// danger 确认一次一用：此处原子消费，过期/已用/未确认都拒绝（含 dry_run）。
+	if !consumeDangerConfirmation(req.InstructID) {
 		writeJSON(w, map[string]any{
 			"ok":    false,
-			"error": "必须先推送 danger=true 清盘确认弹窗并等待客户点击确认后才能继续",
+			"error": "必须先推送 danger=true 清盘确认弹窗并等待客户在有效期内点击确认后才能继续（确认一次一用，过期或已使用需重新确认）",
 		})
 		return
 	}

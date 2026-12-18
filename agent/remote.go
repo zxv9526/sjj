@@ -84,13 +84,6 @@ func recentOps() []string {
 	return out
 }
 
-func firstLine(s string) string {
-	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
-		s = s[:i]
-	}
-	return strings.TrimSpace(s)
-}
-
 // 单实例锁：状态目录锁文件。已有实例在运行时，打开已有界面并退出新进程，
 // 避免客户反复双击导致两个进程争抢 tsnet 状态目录。
 // 锁文件残留（上次崩溃/被强杀）时界面探活失败，会自动接管。

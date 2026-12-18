@@ -49,7 +49,7 @@ func setDownload(st downloadState) {
 }
 
 func handleDownloadStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Agent-Token") != token {
+	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -70,7 +70,7 @@ func cancelDownloadByPause() {
 }
 
 func handleDownloadCancel(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Agent-Token") != token {
+	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -97,7 +97,7 @@ func handleDownloadCancel(w http.ResponseWriter, r *http.Request) {
 // POST /download {"url":"https://...","sha256":"预期哈希(可选)","path":"保存路径"}
 // 相对路径按 exe 同目录解析。立即返回，进度查 /download/status 或客户界面。
 func handleDownload(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Agent-Token") != token {
+	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

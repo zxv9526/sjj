@@ -143,7 +143,7 @@ func runDetect(parent context.Context) (string, error) {
 }
 
 func handleDetect(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Agent-Token") != token {
+	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
