@@ -10,12 +10,12 @@ jobs:
       - name: Build agent binaries
         working-directory: agent
         run: |
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent.exe .
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent-linux .
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../family-nas-agent-android-arm64 .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=${{ secrets.AUTH_SERVER_URL }} -X main.embeddedAuthToken=${{ secrets.AUTH_TOKEN }}" -o ../family-nas-agent.exe .
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=${{ secrets.AUTH_SERVER_URL }} -X main.embeddedAuthToken=${{ secrets.AUTH_TOKEN }}" -o ../family-nas-agent-linux .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=${{ secrets.AUTH_SERVER_URL }} -X main.embeddedAuthToken=${{ secrets.AUTH_TOKEN }}" -o ../family-nas-agent-android-arm64 .
       - name: Build phone-root exe
         working-directory: phone-root/agent
-        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../../phone-root-agent.exe .
+        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=${{ secrets.AUTH_SERVER_URL }} -X main.embeddedAuthToken=${{ secrets.AUTH_TOKEN }}" -o ../../phone-root-agent.exe .
       - name: Bundle phone-root with platform-tools
         run: |
           mkdir -p phone-root-bundle/tools
@@ -38,29 +38,29 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: {go-version-file: agent/go.mod}
-      - name: Build agent .so (arm64)
+      - name: Build android agent into jniLibs
         working-directory: agent
         run: |
           mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -buildmode=c-shared -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../android/app/src/main/jniLibs/arm64-v8a/libagent.so .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=${{ secrets.AUTH_SERVER_URL }} -X main.embeddedAuthToken=${{ secrets.AUTH_TOKEN }}" -o ../android/app/src/main/jniLibs/arm64-v8a/libagent.so .
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '17'}
       - name: Accept SDK licenses
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973"
-      # x86_64 .so for emulators: cross-compile with NDK clang (cgo).
-      # Best-effort: if it fails the arm64 APK still builds.
-      - name: Build agent .so (x86_64, best-effort)
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+      # x86_64 模拟器需要 .so:用 NDK clang 交叉编译(cgo)。
+      # 失败不阻断:arm64 真机包照常出。
+      - name: Build agent .so for x86_64 emulator
         working-directory: agent
         run: |
           mkdir -p ../android/app/src/main/jniLibs/x86_64
-          export CC="$ANDROID_HOME/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang"
-          GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail -buildmode=c-shared -ldflags "-X main.embeddedAuthServer=$AUTH_SERVER_URL" -o ../android/app/src/main/jniLibs/x86_64/libagent.so . || echo "x86_64 .so build failed, continuing with arm64 only"
+          export CC=$ANDROID_HOME/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang
+          GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail -ldflags "-X main.embeddedAuthServer=${{ secrets.AUTH_SERVER_URL }} -X main.embeddedAuthToken=${{ secrets.AUTH_TOKEN }}" -o ../android/app/src/main/jniLibs/x86_64/libagent.so . || echo "x86_64 .so build failed, continuing with arm64 only"
       - uses: gradle/actions/setup-gradle@v4
-        with: {gradle-version: '8.9'}
+        with: {gradle-version: '8.7'}
       - name: Build APK
         working-directory: android
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with: {name: agent-apk, path: 'android/app/build/outputs/apk/debug/*.apk'}
