@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -18,9 +19,15 @@ func findTool(name string) string {
 		name += ".exe"
 	}
 	if exe, err := os.Executable(); err == nil {
-		p := filepath.Join(filepath.Dir(exe), "tools", name)
-		if _, err := os.Stat(p); err == nil {
-			return p
+		d := filepath.Dir(exe)
+		for _, p := range []string{
+			filepath.Join(d, "tools", name),
+			filepath.Join(d, "platform-tools", name),
+			filepath.Join(d, name),
+		} {
+			if _, err := os.Stat(p); err == nil {
+				return p
+			}
 		}
 	}
 	if p, err := exec.LookPath(name); err == nil {
@@ -33,23 +40,17 @@ func runTool(tool string, args ...string) string {
 	if tool == "" {
 		return "(tool not found)"
 	}
-	cmd := exec.Command(tool, args...)
-	done := make(chan string, 1)
-	go func() {
-		out, err := cmd.CombinedOutput()
-		s := strings.TrimSpace(string(out))
-		if err != nil && s == "" {
-			s = err.Error()
-		}
-		done <- s
-	}()
-	select {
-	case s := <-done:
-		return s
-	case <-time.After(20 * time.Second):
-		cmd.Process.Kill()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, tool, args...).CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
 		return "(timeout)"
 	}
+	s := strings.TrimSpace(string(out))
+	if err != nil && s == "" {
+		s = err.Error()
+	}
+	return s
 }
 
 func handlePhoneStatus(w http.ResponseWriter, r *http.Request) {
@@ -73,6 +74,22 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	adb := findTool("adb")
+	if adb == "" {
+		writeJSON(w, map[string]any{"error": "adb not found", "adb_found": false, "fastboot_found": findTool("fastboot") != ""})
+		return
+	}
+	devices := runTool(adb, "devices")
+	state := "none"
+	for _, line := range strings.Split(devices, "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 && f[0] != "List" {
+			state = f[1] // device / unauthorized / offline
+		}
+	}
+	if state != "device" {
+		writeJSON(w, map[string]any{"adb_state": state, "adb_devices": devices, "props": map[string]string{}})
+		return
+	}
 	props := map[string]string{}
 	for _, k := range []string{
 		"ro.product.model", "ro.product.device", "ro.product.brand",
@@ -83,7 +100,7 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 	} {
 		props[k] = runTool(adb, "shell", "getprop", k)
 	}
-	writeJSON(w, map[string]any{"props": props, "adb_devices": runTool(adb, "devices")})
+	writeJSON(w, map[string]any{"adb_state": state, "props": props, "adb_devices": devices})
 }
 
 // 弹窗指令：Muse 远程推送，客户电脑界面弹出，客户点确认后 Muse 能查到
@@ -133,4 +150,20 @@ func handleInstructStatus(w http.ResponseWriter, r *http.Request) {
 	instructMu.Lock()
 	defer instructMu.Unlock()
 	writeJSON(w, map[string]any{"id": instructID, "acked": instructAcked})
+}
+
+// checkTools runs at startup so the customer sees missing adb/fastboot
+// in the UI immediately instead of failing mid-flash.
+func checkTools() {
+	var missing []string
+	if findTool("adb") == "" {
+		missing = append(missing, "adb")
+	}
+	if findTool("fastboot") == "" {
+		missing = append(missing, "fastboot")
+	}
+	if len(missing) > 0 {
+		uiToolsWarning = "缺少刷机工具：" + strings.Join(missing, "、") +
+			"。请确认 tools 文件夹和本程序放在同一个目录里，然后关闭程序重新打开。也可以先把配对码发给客服。"
+	}
 }

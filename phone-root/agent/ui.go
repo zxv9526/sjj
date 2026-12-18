@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"html"
+	"log"
+	"net"
 	"net/http"
 	"os/exec"
 	"runtime"
@@ -12,23 +14,24 @@ import (
 var uiStatus = "正在连接，请稍候…"
 var uiHostname, uiToken, uiIPs string
 var uiNeedActivation bool
+var uiToolsWarning string
 var activationCh = make(chan string, 1)
 
 func startUI() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		refresh := ""
-		if !uiNeedActivation {
-			refresh = ""
-		}
-		fmt.Fprintf(w, `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>手机 Root 助手</title>%s
+		fmt.Fprintf(w, `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>手机 Root 助手</title>
 <style>body{font-family:sans-serif;max-width:560px;margin:60px auto;padding:0 20px;text-align:center;color:#222}
 .code{font-size:24px;font-weight:bold;background:#f0f0f0;padding:16px;border-radius:12px;word-break:break-all}
 button{font-size:18px;padding:12px 32px;border-radius:10px;cursor:pointer}
 textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px;box-sizing:border-box}
-.tip{color:#666;font-size:14px;line-height:1.6}</style></head><body>
-<h1>手机 Root 助手</h1><p>%s</p>`, refresh, html.EscapeString(uiStatus))
+.tip{color:#666;font-size:14px;line-height:1.6}
+.warn{color:#b00020;background:#fdecea;padding:14px;border-radius:12px;font-size:16px;line-height:1.6}</style></head><body>
+<h1>手机 Root 助手</h1><p id="status">%s</p>`, html.EscapeString(uiStatus))
+		if uiToolsWarning != "" {
+			fmt.Fprintf(w, `<p class="warn">%s</p>`, html.EscapeString(uiToolsWarning))
+		}
 		if uiNeedActivation {
 			fmt.Fprint(w, `<p>把客服给你的激活码粘贴到下面，然后点连接：</p>
 <form method="post" action="/activate"><textarea name="code" placeholder="HC2:..."></textarea>
@@ -47,9 +50,12 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 <button id="mok" style="font-size:19px;padding:14px 44px;border-radius:10px;background:#07c160;color:#fff;border:0;cursor:pointer"></button>
 </div></div>
 <script>
-let shownId=0;
+let shownId=0, wasActivation=%v;
 async function poll(){
  try{
+  const s=await (await fetch('/uistatus')).json();
+  document.getElementById('status').innerText=s.status;
+  if(wasActivation && !s.need_activation){ location.reload(); return; }
   const d=await (await fetch('/instruct')).json();
   if(d.id>shownId && !d.acked){
     shownId=d.id;
@@ -66,7 +72,10 @@ document.getElementById('mok').onclick=async()=>{
  document.getElementById('mask').style.display='none';
 };
 poll();
-</script></body></html>`, version)
+</script></body></html>`, version, uiNeedActivation)
+	})
+	mux.HandleFunc("/uistatus", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"status": uiStatus, "need_activation": uiNeedActivation, "hostname": uiHostname})
 	})
 	mux.HandleFunc("/instruct", func(w http.ResponseWriter, r *http.Request) {
 		instructMu.Lock()
@@ -97,8 +106,18 @@ poll();
 		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
-	go http.ListenAndServe("127.0.0.1:18080", mux)
-	if runtime.GOOS == "windows" {
-		exec.Command("rundll32", "url.dll,FileProtocolHandler", "http://127.0.0.1:18080").Start()
+	// Port may be taken by a previous instance; try a few.
+	var ln net.Listener
+	var err error
+	for _, port := range []string{"18080", "18081", "18082", "18083"} {
+		ln, err = net.Listen("tcp", "127.0.0.1:"+port)
+		if err == nil {
+			go http.Serve(ln, mux)
+			if runtime.GOOS == "windows" {
+				exec.Command("rundll32", "url.dll,FileProtocolHandler", "http://127.0.0.1:"+port).Start()
+			}
+			return
+		}
 	}
+	log.Printf("ui listen failed: %v", err)
 }

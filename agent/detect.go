@@ -19,6 +19,8 @@ Get-NetAdapter -Physical | ForEach-Object { J NIC "$($_.Name) $($_.InterfaceDesc
 J UEFI $(if($env:firmware_type){$env:firmware_type}else{'unknown'})
 try { J SecureBoot (Confirm-SecureBootUEFI) } catch { J SecureBoot 'unknown' }
 try { Get-BitLockerVolume | ForEach-Object { J BitLocker "$($_.MountPoint) $($_.ProtectionStatus)" } } catch { J BitLocker 'unknown' }
+J Model "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+try { Get-Disk | ForEach-Object { J DiskStyle "$($_.Number) $($_.PartitionStyle) Boot=$($_.IsBoot) $([math]::Round($_.Size/1GB))GB" } } catch { J DiskStyle 'unknown' }
 J OS (Get-CimInstance Win32_OperatingSystem).Caption
 `
 
@@ -42,7 +44,7 @@ func handleDetect(w http.ResponseWriter, r *http.Request) {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", windowsDetect)
+		cmd = exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "+windowsDetect)
 	case "android":
 		cmd = exec.CommandContext(ctx, "sh", "-c", linuxDetect)
 	default:

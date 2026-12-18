@@ -58,19 +58,26 @@ func main() {
 			*authKey = embeddedAuthKey
 		}
 	}
-	*hostname = loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname"))
+	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
 	setupLogFile(*stateDir)
 	token = loadOrCreateToken(*stateDir)
 	uiHostname, uiToken = *hostname, token
+	needActivation := runtime.GOOS == "windows" && *authKey == "" && !hasTsnetState(*stateDir)
+	if needActivation {
+		uiNeedActivation = true
+		uiStatus = "等待输入激活码"
+	}
 	if runtime.GOOS == "windows" {
 		startUI()
 	}
-
-	if runtime.GOOS == "windows" && *authKey == "" && !hasTsnetState(*stateDir) {
-		uiNeedActivation = true
-		uiStatus = "等待输入激活码"
+	for needActivation {
 		code := <-activationCh
 		*authKey = parseHC2(code)
+		if *authKey != "" {
+			break
+		}
+		uiNeedActivation = true
+		uiStatus = "激活码不正确，请检查后重新粘贴"
 	}
 	srv := &tsnet.Server{
 		Hostname:   *hostname,
@@ -84,6 +91,11 @@ func main() {
 	defer cancel()
 	st, err := srv.Up(ctx)
 	if err != nil {
+		log.Printf("tsnet up failed: %v", err)
+		uiStatus = "连接失败，请检查网络后关闭程序重新打开。错误：" + err.Error()
+		if runtime.GOOS == "windows" {
+			select {}
+		}
 		log.Fatalf("tsnet up failed: %v", err)
 	}
 	ips := []string{}
@@ -100,6 +112,11 @@ func main() {
 
 	ln, err := srv.Listen("tcp", ":8765")
 	if err != nil {
+		log.Printf("listen: %v", err)
+		uiStatus = "启动失败，请关闭程序重新打开。错误：" + err.Error()
+		if runtime.GOOS == "windows" {
+			select {}
+		}
 		log.Fatalf("listen: %v", err)
 	}
 	mux := http.NewServeMux()
@@ -108,6 +125,8 @@ func main() {
 	})
 	mux.HandleFunc("/exec", handleExec)
 	mux.HandleFunc("/detect", handleDetect)
+	mux.HandleFunc("/phone/instruct", handleInstruct)
+	mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
 	log.Fatal(http.Serve(ln, mux))
 }
 
@@ -135,13 +154,16 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", req.Cmd)
+		cmd = exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "+req.Cmd)
 	} else if runtime.GOOS == "android" {
 		cmd = exec.CommandContext(ctx, "sh", "-c", req.Cmd)
 	} else {
 		cmd = exec.CommandContext(ctx, "bash", "-lc", req.Cmd)
 	}
 	out, err := cmd.CombinedOutput()
+	if len(out) > 1<<20 {
+		out = append(out[:1<<20], []byte("\n...(output truncated)")...)
+	}
 	resp := map[string]any{"output": string(out)}
 	if err != nil {
 		resp["error"] = err.Error()
@@ -161,14 +183,16 @@ func parseHC2(code string) string {
 	if err != nil {
 		raw, err = base64.URLEncoding.DecodeString(s)
 		if err != nil {
-			log.Fatalf("bad HC2 code: %v", err)
+			log.Printf("bad HC2 code: %v", err)
+			return ""
 		}
 	}
 	var v struct {
 		AuthKey string `json:"authKey"`
 	}
 	if err := json.Unmarshal(raw, &v); err != nil || v.AuthKey == "" {
-		log.Fatalf("bad HC2 payload")
+		log.Printf("bad HC2 payload")
+		return ""
 	}
 	return v.AuthKey
 }
@@ -294,4 +318,24 @@ func readEmbeddedActivation() string {
 		return ""
 	}
 	return strings.TrimSpace(string(buf[idx+len(marker):]))
+}
+
+func sanitizeHostname(h string) string {
+	h = strings.ToLower(strings.TrimSpace(h))
+	var b strings.Builder
+	for _, c := range h {
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			b.WriteRune(c)
+		} else {
+			b.WriteRune('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		out = "agent-" + randHex(3)
+	}
+	if len(out) > 63 {
+		out = strings.Trim(out[:63], "-")
+	}
+	return out
 }
