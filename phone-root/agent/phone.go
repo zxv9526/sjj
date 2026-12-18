@@ -40,10 +40,14 @@ func findTool(name string) string {
 }
 
 func runTool(tool string, args ...string) string {
+	return runToolTimeout(20*time.Second, tool, args...)
+}
+
+func runToolTimeout(timeout time.Duration, tool string, args ...string) string {
 	if tool == "" {
 		return "(tool not found)"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, tool, args...).CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {
@@ -98,12 +102,16 @@ func handlePhoneStatus(w http.ResponseWriter, r *http.Request) {
 			out := runTool(fb, "-s", fbList[0]["serial"], "getvar", k)
 			info[k] = out
 			for _, line := range strings.Split(out, "\n") {
+				// 高通/小米/一加等机型返回带 "(bootloader) " 前缀，先去掉再匹配
+				line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "(bootloader)"))
 				if strings.HasPrefix(line, k+":") {
 					info[k] = strings.TrimSpace(strings.TrimPrefix(line, k+":"))
 				}
 			}
 		}
 		resp["fastboot_info"] = info
+		// 部分机型 getvar unlocked 无结果，oem device-info 原始输出作辅助判断
+		resp["oem_device_info"] = runTool(fb, "-s", fbList[0]["serial"], "oem", "device-info")
 	}
 	writeJSON(w, resp)
 }
@@ -153,7 +161,7 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		"ro.build.slot_suffix",
 		"ro.build.ab_update", "ro.build.version.incremental",
 		"sys.oem_unlock_allowed", "ro.boot.vbmeta.device_state",
-		"ro.boot.dynamic_partitions", "ro.product.vendor.device",
+		"ro.boot.dynamic_partitions", "ro.product.vendor.device", "ro.crypto.state",
 	} {
 		props[k] = runTool(adb, "-s", serial, "shell", "getprop", k)
 	}
@@ -214,6 +222,49 @@ func handleInstructStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"id": instructID, "acked": instructAcked})
 }
 
+// phoneHint 给客户界面的手机连接中文提示，3 秒缓存避免频繁跑 adb/fastboot。
+var (
+	phoneHintMu   sync.Mutex
+	phoneHintText string
+	phoneHintAt   time.Time
+)
+
+func phoneHint() string {
+	phoneHintMu.Lock()
+	defer phoneHintMu.Unlock()
+	if phoneHintText != "" && time.Since(phoneHintAt) < 3*time.Second {
+		return phoneHintText
+	}
+	hint := computePhoneHint()
+	phoneHintText, phoneHintAt = hint, time.Now()
+	return hint
+}
+
+func computePhoneHint() string {
+	adb, fb := findTool("adb"), findTool("fastboot")
+	if adb == "" && fb == "" {
+		return "缺少刷机工具，请把配对码发给客服"
+	}
+	if fb != "" {
+		if list := parseDeviceList(runToolTimeout(3*time.Second, fb, "devices")); len(list) > 0 {
+			return "手机已处于 fastboot 模式，等待客服操作"
+		}
+	}
+	if adb != "" {
+		for _, dev := range parseDeviceList(runToolTimeout(3*time.Second, adb, "devices")) {
+			switch dev["state"] {
+			case "device":
+				return "已检测到手机，等待客服检测"
+			case "unauthorized":
+				return "请在手机屏幕上点“允许 USB 调试”"
+			case "offline":
+				return "手机连接异常，请重新插拔数据线"
+			}
+		}
+	}
+	return "未检测到手机，请检查数据线并打开 USB 调试"
+}
+
 // checkTools runs at startup so the customer sees missing adb/fastboot
 // in the UI immediately instead of failing mid-flash.
 func checkTools() {
@@ -230,9 +281,15 @@ func checkTools() {
 	}
 }
 
-// handleBackupVerify 校验原厂分区备份完整性：backup 目录下 boot/init_boot/vbmeta
-// 必须存在且大小>0，返回 SHA256 清单，刷机前客服核对后才允许刷入。
-// 可选参数 dir（JSON body 或 ?dir=）指定备份目录，默认 exe 同目录 backup/ 或当前目录 backup/。
+// handleBackupVerify 校验原厂分区备份完整性，刷机前客服核对后才允许刷入。
+// 防串包：备份按 backup/<device>_<serial>/ 隔离。参数（JSON body 或 query）：
+//
+//	dir        备份根目录，默认 exe 同目录 backup/
+//	device     设备代号、serial 序列号：限定到对应子目录
+//	partitions 本次核验清单，如 ["init_boot","vbmeta"]，默认 boot/init_boot/vbmeta
+//
+// 无 device/serial 且根目录下有多个含镜像的子目录时拒绝混选，提示指定。
+// 兼容 boot_a.img 等槽位后缀；校验魔数与最小尺寸，坏文件不放行。
 func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("X-Agent-Token") != token {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -241,13 +298,39 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 	if !guardRemote(w, "校验原厂分区备份") {
 		return
 	}
-	dir := r.URL.Query().Get("dir")
-	if dir == "" && r.Body != nil {
+	q := r.URL.Query()
+	dir, device, serial := q.Get("dir"), q.Get("device"), q.Get("serial")
+	var partitions []string
+	if s := q.Get("partitions"); s != "" {
+		partitions = strings.Split(s, ",")
+	}
+	if r.Body != nil {
 		var req struct {
-			Dir string `json:"dir"`
+			Dir        string   `json:"dir"`
+			Device     string   `json:"device"`
+			Serial     string   `json:"serial"`
+			Partitions []string `json:"partitions"`
 		}
-		json.NewDecoder(r.Body).Decode(&req)
-		dir = req.Dir
+		if json.NewDecoder(r.Body).Decode(&req) == nil {
+			if dir == "" {
+				dir = req.Dir
+			}
+			if device == "" {
+				device = req.Device
+			}
+			if serial == "" {
+				serial = req.Serial
+			}
+			if len(partitions) == 0 {
+				partitions = req.Partitions
+			}
+		}
+	}
+	if len(partitions) == 0 {
+		partitions = []string{"boot", "init_boot", "vbmeta"}
+	}
+	for i := range partitions {
+		partitions[i] = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(partitions[i])), ".img")
 	}
 	if dir == "" {
 		if exe, err := os.Executable(); err == nil {
@@ -263,39 +346,169 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 			dir = filepath.Join(filepath.Dir(exe), dir)
 		}
 	}
-	want := map[string]bool{"boot": true, "init_boot": true, "vbmeta": true}
+	base := dir
+	// 列出根目录下含镜像文件的子目录
+	entries, _ := os.ReadDir(base)
+	var subdirs []string
+	for _, e := range entries {
+		if e.IsDir() && dirHasImage(filepath.Join(base, e.Name())) {
+			subdirs = append(subdirs, e.Name())
+		}
+	}
+	target := base
+	if device != "" || serial != "" {
+		match := ""
+		for _, name := range subdirs {
+			lower := strings.ToLower(name)
+			if serial != "" && !strings.Contains(lower, strings.ToLower(serial)) {
+				continue
+			}
+			if device != "" && !strings.Contains(lower, strings.ToLower(device)) {
+				continue
+			}
+			if match != "" {
+				writeJSON(w, map[string]any{"ok": false, "dir": base, "subdirs": subdirs,
+					"error": "multiple backup subdirectories match, specify exact dir", "files": map[string]any{}, "missing": partitions})
+				return
+			}
+			match = name
+		}
+		// 根目录本身就是该机备份目录时也接受
+		if match == "" && dirHasImage(base) &&
+			(serial == "" || strings.Contains(strings.ToLower(filepath.Base(base)), strings.ToLower(serial))) {
+			match = "."
+		}
+		if match == "" {
+			writeJSON(w, map[string]any{"ok": false, "dir": base, "subdirs": subdirs,
+				"error": "no backup subdirectory matches device/serial", "files": map[string]any{}, "missing": partitions})
+			return
+		}
+		target = filepath.Join(base, match)
+	} else if !dirHasImage(base) {
+		if len(subdirs) == 1 {
+			target = filepath.Join(base, subdirs[0])
+		} else if len(subdirs) > 1 {
+			// 多台手机备份混在一起且未指定：禁止跨目录混选，防拿旧备份救砖
+			writeJSON(w, map[string]any{"ok": false, "dir": base, "subdirs": subdirs,
+				"error": "multiple backup subdirectories, specify device/serial", "files": map[string]any{}, "missing": partitions})
+			return
+		}
+	}
+	// 只扫描目标目录一层，不递归，避免串到其他手机的子目录
+	candidates := map[string][]string{}
+	if files, err := os.ReadDir(target); err == nil {
+		for _, f := range files {
+			if f.IsDir() {
+				continue
+			}
+			name := strings.TrimSuffix(strings.ToLower(f.Name()), ".img")
+			for _, part := range partitions {
+				if name == part || name == part+"_a" || name == part+"_b" {
+					candidates[part] = append(candidates[part], filepath.Join(target, f.Name()))
+				}
+			}
+		}
+	}
 	files := map[string]any{}
-	filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return nil
-		}
-		name := strings.ToLower(info.Name())
-		name = strings.TrimSuffix(name, ".img")
-		if !want[name] {
-			return nil
-		}
-		// 同名多个候选时保留最大的那个
-		if prev, ok := files[name].(map[string]any); ok && prev["size"].(int64) >= info.Size() {
-			return nil
-		}
-		sum := ""
-		if f, err := os.Open(path); err == nil {
-			h := sha256.New()
-			io.Copy(h, f)
-			f.Close()
-			sum = hex.EncodeToString(h.Sum(nil))
-		}
-		files[name] = map[string]any{"path": path, "size": info.Size(), "sha256": sum}
-		return nil
-	})
 	missing := []string{}
-	for name := range want {
-		f, ok := files[name].(map[string]any)
-		if !ok || f["size"].(int64) <= 0 || f["sha256"] == "" {
-			missing = append(missing, name)
+	invalid := []string{}
+	for _, part := range partitions {
+		cands := candidates[part]
+		if len(cands) == 0 {
+			missing = append(missing, part)
+			continue
+		}
+		// 优先无槽位后缀的同名文件；只有 _a/_b 两个候选时视为歧义不放行
+		chosen := ""
+		for _, c := range cands {
+			if strings.TrimSuffix(strings.ToLower(filepath.Base(c)), ".img") == part {
+				chosen = c
+			}
+		}
+		if chosen == "" && len(cands) == 1 {
+			chosen = cands[0]
+		}
+		if chosen == "" {
+			invalid = append(invalid, part)
+			files[part] = map[string]any{"valid": false, "error": "ambiguous slot images, specify dir", "candidates": cands}
+			continue
+		}
+		entry := verifyPartitionImage(part, chosen)
+		files[part] = entry
+		if !entry["valid"].(bool) {
+			invalid = append(invalid, part)
 		}
 	}
 	writeJSON(w, map[string]any{
-		"ok": len(missing) == 0, "dir": dir, "files": files, "missing": missing,
+		"ok": len(missing) == 0 && len(invalid) == 0, "dir": target, "base_dir": base,
+		"device": device, "serial": serial, "partitions": partitions,
+		"files": files, "missing": missing, "invalid": invalid,
 	})
+}
+
+func dirHasImage(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".img") {
+			return true
+		}
+	}
+	return false
+}
+
+// verifyPartitionImage 校验镜像魔数与最小尺寸并算 SHA256。
+func verifyPartitionImage(part, path string) map[string]any {
+	entry := map[string]any{"path": path, "valid": false}
+	f, err := os.Open(path)
+	if err != nil {
+		entry["error"] = err.Error()
+		return entry
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		entry["error"] = err.Error()
+		return entry
+	}
+	entry["size"] = st.Size()
+	head := make([]byte, 8)
+	n, _ := io.ReadFull(f, head)
+	head = head[:n]
+	f.Seek(0, io.SeekStart)
+	h := sha256.New()
+	io.Copy(h, f)
+	entry["sha256"] = hex.EncodeToString(h.Sum(nil))
+	base := strings.TrimSuffix(part, "_a")
+	base = strings.TrimSuffix(base, "_b")
+	switch base {
+	case "boot", "init_boot":
+		if string(head) != "ANDROID!" {
+			entry["error"] = "bad magic, not an Android boot image"
+			return entry
+		}
+		if st.Size() <= 1<<20 {
+			entry["error"] = "image too small"
+			return entry
+		}
+	case "vbmeta":
+		if len(head) < 4 || string(head[:4]) != "AVB0" {
+			entry["error"] = "bad magic, not a vbmeta image"
+			return entry
+		}
+		if st.Size() <= 4<<10 {
+			entry["error"] = "image too small"
+			return entry
+		}
+	default:
+		if st.Size() <= 0 {
+			entry["error"] = "empty file"
+			return entry
+		}
+	}
+	entry["magic_ok"] = true
+	entry["valid"] = true
+	return entry
 }

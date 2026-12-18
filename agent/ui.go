@@ -28,6 +28,13 @@ var activationCh = make(chan string, 1)
 var retryCh = make(chan struct{})
 
 func setUIStatus(s string) { uiMu.Lock(); uiStatus = s; uiMu.Unlock() }
+
+// setUIRetry 重连开始时清零失败标记，避免按钮在重连期间反复出现。
+func setUIRetry() {
+	uiMu.Lock()
+	uiStatus, uiFailed = "正在重新连接，请稍候…", false
+	uiMu.Unlock()
+}
 func setUIFailed(status string) {
 	uiMu.Lock()
 	uiStatus, uiFailed = status, true
@@ -79,7 +86,7 @@ func checkAdminWarning() {
 }
 
 func startUI() {
-	go checkAdminWarning()
+	checkAdminWarning() // 同步执行，首屏即显示管理员警告
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		snap := snapshotUI()
@@ -113,6 +120,7 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 <p><button id="reconnectBtn" onclick="reconnect()" style="display:none;background:#07c160;color:#fff;border:0">重新连接</button>
 <button id="exitBtn" onclick="exitProgram()">退出程序</button></p>
 <p class="tip">暂停后客服无法远程操作这台电脑，恢复后才能继续。</p>
+<p class="tip" id="download"></p>
 <div style="text-align:left"><p style="font-weight:bold">最近操作记录</p><ul id="ops" style="color:#555;font-size:14px;line-height:1.7;padding-left:20px"></ul></div>`)
 		fmt.Fprintf(w, `<p class="tip">版本 %s</p>
 <div id="mask" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99">
@@ -122,7 +130,7 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 <button id="mok" style="font-size:19px;padding:14px 44px;border-radius:10px;background:#07c160;color:#fff;border:0;cursor:pointer"></button>
 </div></div>
 <script>
-let shownId=0, wasActivation=%v;
+let shownId=0, wasActivation=%v, exited=false;
 async function copyCode(btn){
  const text=document.getElementById('code').innerText;
  try{ await navigator.clipboard.writeText(text); btn.innerText='已复制'; return; }catch(e){}
@@ -152,6 +160,7 @@ async function reconnect(){
 }
 async function exitProgram(){
  if(!confirm('确定要退出程序吗？退出后客服将无法远程操作。')) return;
+ exited=true;
  try{ await fetch('/exit',{method:'POST'}); }catch(e){}
  document.body.innerHTML='<h1>程序已退出</h1><p>可以关闭这个页面了。需要时重新双击程序即可。</p>';
 }
@@ -164,6 +173,7 @@ function updateDangerBtn(){
  ok.style.opacity=ok.disabled?'0.5':'1';
 }
 async function poll(){
+ if(exited) return;
  try{
   const s=await (await fetch('/uistatus')).json();
   document.getElementById('status').innerText=s.status;
@@ -174,9 +184,15 @@ async function poll(){
   if(rc) rc.style.display=s.failed?'':'none';
   const ul=document.getElementById('ops');
   if(ul && s.ops){ ul.innerHTML=''; s.ops.forEach(function(o){ const li=document.createElement('li'); li.innerText=o; ul.appendChild(li); }); }
+  const dl=document.getElementById('download');
+  if(dl && s.download && s.download.state && s.download.state!=='idle'){
+    dl.innerText = s.download.state==='running' ? '正在下载文件：'+s.download.percent+'%%'
+      : s.download.state==='done' ? '文件下载完成' : '文件下载失败：'+(s.download.error||'');
+  }
   if(wasActivation && !s.need_activation){ location.reload(); return; }
   const d=await (await fetch('/instruct')).json();
   if(d.id>shownId && !d.acked){
+    if(dangerTimer){ clearInterval(dangerTimer); dangerTimer=null; }
     shownId=d.id;
     document.getElementById('mt').innerText=d.title;
     document.getElementById('mb').innerText=d.body;
@@ -191,6 +207,7 @@ async function poll(){
       clearInterval(dangerTimer);
       dangerTimer=setInterval(()=>{ dangerLeft--; if(dangerLeft<=0) clearInterval(dangerTimer); updateDangerBtn(); },1000);
     }else{
+      dangerLeft=0;
       box.style.border=''; mt.style.color=''; ok.style.background='#07c160';
       document.getElementById('mcheckWrap').style.display='none';
       ok.disabled=false; ok.style.opacity='1';
@@ -201,6 +218,8 @@ async function poll(){
  setTimeout(poll,2000);
 }
 document.getElementById('mok').onclick=async()=>{
+ if(dangerTimer){ clearInterval(dangerTimer); dangerTimer=null; }
+ dangerLeft=0;
  await fetch('/instruct/ack',{method:'POST'});
  document.getElementById('mask').style.display='none';
 };
@@ -209,7 +228,7 @@ poll();
 	})
 	mux.HandleFunc("/uistatus", func(w http.ResponseWriter, r *http.Request) {
 		snap := snapshotUI()
-		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "remote_enabled": remoteIsEnabled(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning})
+		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "remote_enabled": remoteIsEnabled(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning, "download": downloadStatus()})
 	})
 	mux.HandleFunc("/reconnect", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -217,6 +236,9 @@ poll();
 			return
 		}
 		addOp("您点击了重新连接")
+		if snapshotUI().Failed {
+			setUIRetry()
+		}
 		select {
 		case retryCh <- struct{}{}:
 		default:

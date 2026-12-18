@@ -98,7 +98,7 @@ func main() {
 			}
 			setUIFailed("连接失败，请检查网线或 Wi-Fi 是否联网，然后点下面的“重新连接”。错误：" + err.Error())
 			<-retryCh
-			setUIStatus("正在重新连接，请稍候…")
+			setUIRetry()
 			continue
 		}
 		ips := []string{}
@@ -121,7 +121,7 @@ func main() {
 			}
 			setUIFailed("启动失败，请点下面的“重新连接”，或退出程序后重新打开。错误：" + err.Error())
 			<-retryCh
-			setUIStatus("正在重新连接，请稍候…")
+			setUIRetry()
 			continue
 		}
 		mux := http.NewServeMux()
@@ -129,6 +129,8 @@ func main() {
 			writeJSON(w, map[string]any{"ok": true, "hostname": *hostname, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": version})
 		})
 		mux.HandleFunc("/exec", handleExec)
+		mux.HandleFunc("/download", handleDownload)
+		mux.HandleFunc("/download/status", handleDownloadStatus)
 		mux.HandleFunc("/detect", handleDetect)
 		mux.HandleFunc("/phone/instruct", handleInstruct)
 		mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
@@ -140,7 +142,7 @@ func main() {
 		log.Printf("serve failed: %v", err)
 		setUIFailed("连接中断，请点下面的“重新连接”。错误：" + err.Error())
 		<-retryCh
-		setUIStatus("正在重新连接，请稍候…")
+		setUIRetry()
 	}
 }
 
