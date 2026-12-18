@@ -4,6 +4,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -22,8 +23,10 @@ func relaunchAsAdmin() error {
 	if err != nil {
 		return err
 	}
-	dir, _ := os.Getwd()
-	cwd, _ := syscall.UTF16PtrFromString(dir)
+	cwd, err := syscall.UTF16PtrFromString(filepath.Dir(exe))
+	if err != nil {
+		return err
+	}
 	var params *uint16
 	if len(os.Args) > 1 {
 		quoted := make([]string, len(os.Args)-1)

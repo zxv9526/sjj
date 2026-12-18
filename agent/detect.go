@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -79,6 +80,27 @@ echo SystemDriveFreeGB=$(df -BG / 2>/dev/null | awk 'NR==2{gsub("G","",$4); prin
 echo FastStartup=n/a
 `
 
+func parseDetectValue(k, v string) any {
+	switch k {
+	case "Cores":
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	case "RAM_GB", "SystemDriveFreeGB":
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
+	case "IsAdmin", "HasWiredEthernet", "HasWiFi", "FastStartup", "SecureBoot", "UEFI":
+		if strings.EqualFold(v, "true") {
+			return true
+		}
+		if strings.EqualFold(v, "false") {
+			return false
+		}
+	}
+	return v
+}
+
 func parseDetectReport(out string) map[string]any {
 	multiKeys := map[string]bool{"Disk": true, "NIC": true, "BitLocker": true, "DiskStyle": true}
 	parsed := map[string]any{}
@@ -97,7 +119,7 @@ func parseDetectReport(out string) map[string]any {
 			arr, _ := parsed[k].([]string)
 			parsed[k] = append(arr, v)
 		} else {
-			parsed[k] = v
+			parsed[k] = parseDetectValue(k, v)
 		}
 	}
 	return parsed

@@ -19,7 +19,7 @@ import (
 // 专用下载接口：大文件（固件/ISO）异步下载，进度显示在客户界面，
 // 完成后校验 SHA256，避免靠 /exec 拼命令下载超时或输出截断。
 type downloadState struct {
-	State      string `json:"state"` // idle / running / done / error
+	State      string `json:"state"` // idle / running / done / cancelled / error
 	URL        string `json:"url,omitempty"`
 	Path       string `json:"path,omitempty"`
 	Downloaded int64  `json:"downloaded"`
@@ -30,9 +30,10 @@ type downloadState struct {
 }
 
 var (
-	downloadMu     sync.Mutex
-	downloadSt     = downloadState{State: "idle"}
-	downloadCancel context.CancelFunc
+	downloadMu           sync.Mutex
+	downloadSt           = downloadState{State: "idle"}
+	downloadCancel       context.CancelFunc
+	downloadCancelReason string
 )
 
 func downloadStatus() downloadState {
@@ -55,6 +56,19 @@ func handleDownloadStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, downloadStatus())
 }
 
+func cancelDownloadByPause() {
+	downloadMu.Lock()
+	cancel := downloadCancel
+	running := downloadSt.State == "running"
+	if running && downloadCancelReason == "" {
+		downloadCancelReason = "paused"
+	}
+	downloadMu.Unlock()
+	if running && cancel != nil {
+		cancel()
+	}
+}
+
 func handleDownloadCancel(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("X-Agent-Token") != token {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -64,9 +78,15 @@ func handleDownloadCancel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !guardRemote(w, "取消文件下载") {
+		return
+	}
 	downloadMu.Lock()
 	cancel := downloadCancel
 	running := downloadSt.State == "running"
+	if running {
+		downloadCancelReason = "cancelled"
+	}
 	downloadMu.Unlock()
 	if running && cancel != nil {
 		cancel()
@@ -149,6 +169,7 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	downloadCancel = cancel
+	downloadCancelReason = ""
 	downloadSt = downloadState{State: "running", URL: req.URL, Path: dest}
 	downloadMu.Unlock()
 	go runDownload(ctx, cancel, req.URL, req.SHA256, dest)
@@ -165,9 +186,7 @@ type countingWriter struct {
 
 func (c *countingWriter) Write(p []byte) (int, error) {
 	if !remoteIsEnabled() {
-		if c.cancel != nil {
-			c.cancel()
-		}
+		cancelDownloadByPause()
 		return 0, errors.New("remote control paused by customer")
 	}
 	n, err := c.w.Write(p)
@@ -189,36 +208,50 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, url, expectSHA,
 		cancel()
 		downloadMu.Lock()
 		downloadCancel = nil
+		downloadCancelReason = ""
 		downloadMu.Unlock()
 	}()
-	fail := func(err error) {
-		setDownload(downloadState{State: "error", URL: url, Path: dest, Error: err.Error()})
+	fail := func(err error, written, total int64) {
+		downloadMu.Lock()
+		reason := downloadCancelReason
+		downloadMu.Unlock()
+		if reason == "paused" || !remoteIsEnabled() {
+			setDownload(downloadState{State: "cancelled", URL: url, Path: dest, Downloaded: written, Total: total, Error: "已由您暂停并取消下载"})
+			addOp("已暂停取消下载：" + filepath.Base(dest))
+			return
+		}
+		if reason == "cancelled" {
+			setDownload(downloadState{State: "cancelled", URL: url, Path: dest, Downloaded: written, Total: total, Error: "客服已取消下载"})
+			addOp("已取消文件下载：" + filepath.Base(dest))
+			return
+		}
+		setDownload(downloadState{State: "error", URL: url, Path: dest, Downloaded: written, Total: total, Error: err.Error()})
 		addOp("文件下载失败：" + filepath.Base(dest))
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		fail(err)
+		fail(err, 0, 0)
 		return
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		fail(err)
+		fail(err, 0, 0)
 		return
 	}
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-		fail(err)
+		fail(err, 0, 0)
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		fail(fmt.Errorf("http status %d", resp.StatusCode))
+		fail(fmt.Errorf("http status %d", resp.StatusCode), 0, 0)
 		return
 	}
 	part := dest + ".part"
 	f, err := os.Create(part)
 	if err != nil {
-		fail(err)
+		fail(err, 0, resp.ContentLength)
 		return
 	}
 	h := sha256.New()
@@ -230,23 +263,23 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, url, expectSHA,
 	closeErr := f.Close()
 	if copyErr != nil {
 		os.Remove(part)
-		fail(copyErr)
+		fail(copyErr, cw.done, resp.ContentLength)
 		return
 	}
 	if closeErr != nil {
 		os.Remove(part)
-		fail(closeErr)
+		fail(closeErr, cw.done, resp.ContentLength)
 		return
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	if expectSHA != "" && sum != expectSHA {
 		os.Remove(part)
-		fail(fmt.Errorf("sha256 mismatch: got %s want %s", sum, expectSHA))
+		fail(fmt.Errorf("sha256 mismatch: got %s want %s", sum, expectSHA), cw.done, resp.ContentLength)
 		return
 	}
 	if err := os.Rename(part, dest); err != nil {
 		os.Remove(part)
-		fail(err)
+		fail(err, cw.done, resp.ContentLength)
 		return
 	}
 	setDownload(downloadState{State: "done", URL: url, Path: dest,

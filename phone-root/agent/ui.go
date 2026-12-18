@@ -85,6 +85,8 @@ func checkAdminWarning() {
 	}
 }
 
+var uiLn net.Listener
+
 func startUI() {
 	checkAdminWarning() // 同步执行，首屏即显示管理员警告
 	mux := http.NewServeMux()
@@ -163,7 +165,7 @@ async function relaunchAdmin(btn){
  btn.disabled=true; btn.innerText='请在弹出的系统窗口点“是”…';
  try{
   const r=await (await fetch('/relaunch-admin',{method:'POST'})).json();
-  if(r.ok){ exited=true; document.body.innerHTML='<h1>正在以管理员身份重启…</h1><p>新窗口会自动打开，可以关闭这个页面了。</p>'; return; }
+  if(r.ok){ exited=true; document.body.innerHTML='<h1>正在以管理员身份重启…</h1><p>请在新弹出的系统提示中点“是”，新页面会自动打开，可以关闭这个页面了。</p>'; return; }
   btn.innerText='提权已取消或失败，可点此重试';
  }catch(e){ btn.innerText='请求失败，可点此重试'; }
  setTimeout(()=>{ btn.disabled=false; btn.innerText='一键以管理员身份重启'; },2500);
@@ -210,6 +212,8 @@ async function poll(){
       dl.innerText = s.download.total>0 ? '正在下载文件：'+s.download.percent+'%%（'+mb+' / '+(s.download.total/1048576).toFixed(1)+' MB）' : '正在下载文件：已下载 '+mb+' MB';
     }else if(s.download.state==='done'){
       dl.innerText = '文件下载完成（'+mb+' MB）';
+    }else if(s.download.state==='cancelled'){
+      dl.innerText = '文件下载已取消'+(s.download.error?'（'+s.download.error+'）':'');
     }else{
       dl.innerText = '文件下载失败：'+(s.download.error||'');
     }
@@ -277,7 +281,11 @@ poll();
 		}
 		writeJSON(w, map[string]any{"ok": true})
 		go func() {
-			time.Sleep(300 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
+			closeActiveTsnet()
+			if uiLn != nil {
+				uiLn.Close()
+			}
 			cleanupSingleInstance()
 			os.Exit(0)
 		}()
@@ -293,9 +301,16 @@ poll();
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		closeActiveTsnet()
 		writeJSON(w, map[string]any{"ok": true})
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
 		go func() {
-			time.Sleep(200 * time.Millisecond)
+			time.Sleep(150 * time.Millisecond)
+			if uiLn != nil {
+				uiLn.Close()
+			}
 			os.Exit(0)
 		}()
 	})
@@ -309,6 +324,7 @@ poll();
 			addOp("您已恢复远程控制")
 		} else {
 			addOp("您已暂停远程控制")
+			cancelDownloadByPause()
 		}
 		writeJSON(w, map[string]any{"ok": true, "remote_enabled": enabled})
 	})
@@ -353,6 +369,7 @@ poll();
 	for _, port := range []string{"18080", "18081", "18082", "18083"} {
 		ln, err = net.Listen("tcp", "127.0.0.1:"+port)
 		if err == nil {
+			uiLn = ln
 			go http.Serve(ln, mux)
 			if runtime.GOOS == "windows" {
 				exec.Command("rundll32", "url.dll,FileProtocolHandler", "http://127.0.0.1:"+port).Start()

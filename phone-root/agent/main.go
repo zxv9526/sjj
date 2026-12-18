@@ -19,6 +19,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/tsnet"
@@ -30,6 +32,29 @@ const version = "0.2.0"
 var embeddedAuthKey string
 
 var token string
+
+var (
+	tsSrvMu     sync.Mutex
+	activeTsSrv *tsnet.Server
+	relaunching int32
+)
+
+func setActiveTsnet(s *tsnet.Server) {
+	tsSrvMu.Lock()
+	activeTsSrv = s
+	tsSrvMu.Unlock()
+}
+
+func closeActiveTsnet() {
+	atomic.StoreInt32(&relaunching, 1)
+	tsSrvMu.Lock()
+	s := activeTsSrv
+	activeTsSrv = nil
+	tsSrvMu.Unlock()
+	if s != nil {
+		s.Close()
+	}
+}
 
 func main() {
 	hostname := flag.String("hostname", "", "tailnet hostname (default: phone-root-<random>)")
@@ -100,12 +125,17 @@ func main() {
 			ControlURL: *controlURL,
 			Dir:        filepath.Join(*stateDir, "tsnet"),
 		}
+		setActiveTsnet(srv)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		st, err := srv.Up(ctx)
 		cancel()
 		if err != nil {
 			log.Printf("tsnet up failed: %v", err)
+			setActiveTsnet(nil)
 			srv.Close()
+			if atomic.LoadInt32(&relaunching) == 1 {
+				return
+			}
 			if runtime.GOOS != "windows" {
 				log.Fatalf("tsnet up failed: %v", err)
 			}
@@ -128,7 +158,11 @@ func main() {
 		ln, err := srv.Listen("tcp", ":8765")
 		if err != nil {
 			log.Printf("listen: %v", err)
+			setActiveTsnet(nil)
 			srv.Close()
+			if atomic.LoadInt32(&relaunching) == 1 {
+				return
+			}
 			if runtime.GOOS != "windows" {
 				log.Fatalf("listen: %v", err)
 			}
@@ -151,7 +185,11 @@ func main() {
 		mux.HandleFunc("/phone/instruct", handleInstruct)
 		mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
 		err = http.Serve(ln, mux)
+		setActiveTsnet(nil)
 		srv.Close()
+		if atomic.LoadInt32(&relaunching) == 1 {
+			return
+		}
 		if runtime.GOOS != "windows" {
 			log.Fatal(err)
 		}
