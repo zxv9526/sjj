@@ -86,6 +86,9 @@
 4. **幂等与重试**：脚本可重复执行；成功后写 `/var/lib/family-nas-agent/.firstboot-done`，之后开机直接退出、不再下载（单元另有 `ConditionPathExists` 跳过）。下载/校验/启动失败时脚本非零退出，oneshot 单元 `Restart=on-failure`（30 秒）重试，下次开机也会再试；配置在下载前已落盘，失败不丢身份。
 5. **无 `agent_url`**：脚本只写 carry-over 配置与 `.firstboot-manual-agent` marker，日志说明需手动把 agent 装到 `/usr/local/bin/family-nas-agent` 并按 `deploy/family-nas-agent.service` 启用服务，然后写 done 标记退出，不反复重试。
 6. **机密边界**：auth key/token 只出现在 preseed 文件（0600）、目标系统 firstboot 脚本（0700）与状态目录文件（0600）中；日志只记动作不记机密与完整下载 URL，接口响应与 `preseed_preview` 打码（见第 2 节）。
+7. **deploy/ 独立版与健康检查**：`deploy/family-nas-firstboot.sh` + `deploy/family-nas-firstboot.service` 是嵌入脚本的独立版（手动/救援补装：`AGENT_URL` 或 `AGENT_BIN_SRC` + `AGENT_SHA256`，`CARRY_DIR`/`PAIRING_TOKEN_FILE` 恢复身份 0600），且比嵌入版多一步：启动后轮询本机 `18080/uistatus` 确认「已连接成功」才写 `.firstboot-done`，超时非零退出重试；`deploy/health-check.sh` 做本机健康检查（不打印令牌）。嵌入版目前启动后即写 done、无健康验证，且 firstboot 单元未设 `TimeoutStartSec`（默认约 90s 会杀掉最长 600s 的下载），两处待整合进 `install_debian.go`（补丁片段见协调报告），整合前不要宣称首启已验证入网。agent 无主动心跳，客服侧靠后端/operator 轮询尾网 8765 `/health`。
+8. **`agent_url` 托管约束**：Linux agent 内嵌组网机密，GitHub Actions artifact 需登录且 30 天过期、不能直链；`agent_url` 必须是同批 `family-nas-agent-linux` 的短时签名 URL（SHA 取同批 `SHA256SUMS.txt`），禁止公开长期托管。签名过期是首启失败的预期故障模式之一，靠第 7 条手动补装兜底。
+9. **NAS 服务未自动部署**：preseed 只建 `/srv/*` 目录，不装 Docker/Samba/Immich；Debian 回连后由客服经远程 `exec` 按 `deploy/` 手动部署，刷机闭环与 NAS 闭环是两段，不要混为一谈。
 
 ## 4. 失败恢复与 U 盘救援方案
 

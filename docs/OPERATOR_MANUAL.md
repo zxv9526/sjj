@@ -54,17 +54,115 @@ python operator.py --host 客户组网地址100.x debian-check
 5. `exec "命令"` 是高权限后门，只在确有必要时用，
    客户界面会留操作记录，暂停远程控制后拒绝执行。
 
+## Debian 刷好后接管流程
+
+前提说清：当前版本只到 `staged`，ESP/BCD 引导写入与重启未实现，
+下面是引导写入启用后的接管闭环，**未经真机验证前不要对客户承诺**。
+设计细节见 `docs/DEBIAN_INSTALL_DESIGN.md` 第 3 节。
+
+### 刷机前先备好 agent 下载源（最容易断的一环）
+
+Debian 首启靠 `agent_url` 下载 Linux agent（构建时已写死组网机密，
+双击 exe 同批产物 `family-nas-agent-linux`）并校验 `agent_sha256`。
+
+- GitHub Actions artifact 需登录才能下载、30 天过期，**不能直接当
+  `agent_url`**。客服需把同批 linux 二进制放到短时签名 URL
+  （如对象存储 presigned，几小时内过期），`agent_sha256` 取同批
+  `SHA256SUMS.txt` 里 `family-nas-agent-linux` 那行。
+- 二进制内嵌组网机密：禁止公开长期托管、禁止发公开链接；
+  签名 URL 过期后首启下载失败会重试，换新 URL 需人工介入（见下）。
+- `agent_url` 留空 = 首启只预置身份、不装 agent，必须人工补装，
+  不要在无人值守场景留空。
+
+### 首启自动回连（无需客户操作）
+
+1. preseed `late_command` 预置 firstboot 脚本+oneshot 单元；
+   首次开机脚本先把 carry-over 的 hostname/配对令牌/`tailscale.json`
+   写进 `/var/lib/family-nas-agent/`（目录 0700、文件 0600），
+   再下载校验 agent、写 `family-nas-agent.service`
+   （开机自启、`Restart=always`），启动后自动加入组网。
+2. 身份延续：hostname 与配对令牌与刷机前相同，客服不用重新配对；
+   但 tsnet 节点是新注册，**尾网 100.x 地址可能变**，以 hostname
+   为准在 Tailscale 后台找新设备，旧同名 Windows 设备确认离线后删除
+   （不删新设备名可能被加后缀）。
+3. `carry_over_config=false` 时令牌/hostname 都是新生成的，
+   客户无显示器就拿不到新令牌——无人值守刷机不要关 carry-over。
+
+### 拿到尾网地址+令牌注册后端
+
+令牌用刷机前已登记的那个（carry-over 不变）；地址用新设备的 100.x：
+
+```bash
+# 后端同名登记会覆盖旧地址（令牌不变）
+curl -X POST http://127.0.0.1:8899/customers \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"客户名","host":"新100.x","token":"刷机前配对令牌","kind":"nas"}'
+curl -X POST http://127.0.0.1:8899/customers/客户名/health
+# 或 operator.py 直连：health 应回 os=linux；再 detect/exec 验令牌（401=令牌不对）
+python operator.py --host 新100.x health
+python operator.py --host 新100.x exec "uname -a; systemctl is-enabled family-nas-agent"
+```
+
+`health` 通 + `exec` 能跑 = 远程控制闭环接管成功。之后 NAS 服务
+（Docker/Samba/Immich）**不会自动部署**：preseed 只建了 `/srv/*` 目录，
+需客服经 `exec` 按 `deploy/` 手动装 Docker、`init-nas-dirs.sh`、
+填 `.env` 强密码再 `docker compose up -d`，不要跟客户说刷完即是 NAS。
+
+### 健康检查 / 心跳
+
+- agent **没有主动心跳上报**。客服侧心跳 = 后端或 operator.py
+  轮询尾网 8765 `/health`（不验令牌）；令牌有效性看 `detect`/`exec`。
+- 本机侧（经 exec 或客户显示器）：`bash deploy/health-check.sh`
+  查自启/运行/标记/权限/本地 `/health`/入网状态与尾网 IP，
+  不打印令牌；退出码 0 才算健康。
+- 断电重启自恢复靠三件套：systemd 开机自启 + `Restart=always`
+  （含 `StartLimitIntervalSec=0` 防崩溃循环被打入 failed）+
+  状态目录持久 tsnet 身份；Linux 版断网后进程内 10 秒自动重试。
+  验收时真断电/重启一次，重启后 `health` 恢复才算过。
+
+### 首启失败与回滚边界（如实跟客户说）
+
+- **staged 前失败**：没改引导、没重启，Windows 无损，修好重试。
+- **重启后没进安装器**：原 Windows 引导保留，启动热键
+  （F12/F11/F8/ESC）选 Windows Boot Manager 回 Windows。
+- **已清盘后失败**（安装中断/首启连不上）：Windows 与数据已删，
+  **没有回滚到 Windows 的入口**，只能救援：先看
+  `journalctl -u family-nas-firstboot -u family-nas-agent`；
+  常见因：网线/DHCP、签名 URL 过期、组网机密过期或非 reusable、
+  旧同名设备冲突。能进 Debian 本地终端时按
+  `deploy/family-nas-firstboot.sh` 头部说明手动补装
+  （`/etc/family-nas-firstboot.env` 写新签名 URL+SHA，chmod 600，
+  或 U 盘拷贝二进制走 `AGENT_BIN_SRC`）；进不了系统用 Debian
+  U 盘救援重装后再补装 agent。不要删状态目录/tsnet 强行重连，
+  那会换身份、令牌作废。
+
 ## 手机刷 root 流程
 
 1. 客户双击 phone-root exe、手机开 USB 调试插线。
-2. `phone-status` 看 adb/fastboot 设备（多台设备必须只留一台）。
-3. `phone-detect` 看型号/版本/解锁状态。不可解锁机型直接停，
-   售前确认；小米解锁约 7 天且清数据，先备份。
-4. 刷入前必须有与手机完全同版本官方固件提取的原版
-   boot/init_boot/vbmeta 备份并校验（`phone-backup-verify --device 代号 --serial 序列号`），
-   版本不一致停手，不要强刷。Magisk 安装/patch/刷入自动化
-   **尚未实现**，现阶段靠 `exec` 手动跑 adb/fastboot 命令，
-   命令逐条确认型号和槽位，错镜像会变砖。
+2. `phone-status` 看 adb/fastboot 设备与电量：adb+fastboot 合计
+   必须恰好一台（第二台任何状态/模式都拒绝校验/刷机登记），
+   多台先拔掉多余设备。
+3. `phone-detect` 看型号/版本/fingerprint/解锁状态/电量。
+   不可解锁机型直接停，售前确认；小米解锁约 7 天且清数据，
+   先备份。电量读不到或低于 50% 时备份校验拒绝，先充电
+   再重新 detect（快照 30 分钟内有效，过期重新 detect）。
+4. 刷入前必须有与手机完全同版本官方固件提取的原版备份，
+   放客户电脑 `backup/<device>_<serial>/`（目录名与 detect
+   精确一致）：boot/init_boot/vbmeta 必需，vendor_boot/dtbo
+   能备尽备，双槽放 `*_a.img`/`*_b.img` 两槽都备。首次校验
+   确认版本一致后 `phone-backup-verify --device 代号 --serial 序列号 --create-manifest`
+   生成 manifest.json（fingerprint+每分区哈希/大小）；之后
+   校验逐项复核，fingerprint/哈希不一致拒绝且不能覆盖盖章，
+   版本不一致停手，不要强刷。校验通过自动生成同级 `.copy`
+   第二副本与 flash-journal.json，任一步失败不放行。
+5. Magisk 安装/patch/刷入自动化**尚未实现**，现阶段靠 `exec`
+   手动跑 adb/fastboot 命令，命令逐条确认型号和槽位，错镜像
+   会变砖；每刷完一个分区登记 journal 步骤状态。刷坏时
+   `phone-flash-journal` 查 rescue_plan，按顺序手工刷回原厂
+   镜像（dtbo→vendor_boot→init_boot→boot→recovery→vbmeta
+   最后，双槽对应刷，主副本坏用 `.copy`），全部成功后才重启。
+   **自动回滚未实现**；半刷绝不重启、绝不拔线，保持 fastboot
+   重试同一分区，不要 erase/format、不要改 vbmeta 验证标志。
 
 ## 给其他 AI 的交接话术
 
