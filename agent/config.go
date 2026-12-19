@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,11 +27,21 @@ type tailscaleConfig struct {
 }
 
 var (
-	cfgMu               sync.Mutex
-	cfgDir              string
-	cfgCurrent          tailscaleConfig
-	cfgModTime          time.Time
-	cfgHash             string
+	cfgMu      sync.Mutex
+	cfgDir     string
+	cfgCurrent tailscaleConfig
+	cfgModTime time.Time
+	cfgHash    string
+	// cfgSeenFile：本进程已见过 tailscale.json（或已成功保存过）。
+	// 区分“首次运行还没有配置文件”（客服远程默认开，客户才能连上客服
+	// 求助配置）和“配置文件存在过却损坏/被删/读不了”（fail closed，
+	// 远程默认暂停，绝不能因文件损坏把客户已暂停的状态洗成开启）。
+	cfgSeenFile bool
+	// cfgFailClosed：当前正因配置损坏/缺失/不可读而强制暂停。同一份
+	// 损坏内容只暂停一次（不反复取消下载/操作），客户在本地界面点
+	// 恢复时 currentConfig 重读同一损坏文件也不会把恢复又顶回去；
+	// 文件被修复为合法内容或本地保存成功后清除。
+	cfgFailClosed       bool
 	configReloadPending int32
 	wipeTsnetPending    int32
 )
@@ -54,6 +66,20 @@ func watchConfigFile() {
 		}
 	}
 }
+
+// failClosedLocked 配置损坏/缺失/不可读时强制暂停远程（fail closed）。
+// 调用方须持有 cfgMu。已在 fail-closed 状态时不重复暂停，避免每次
+// currentConfig 重读都反复取消正在跑的操作。
+func failClosedLocked(reason string) bool {
+	if cfgFailClosed {
+		return false
+	}
+	cfgFailClosed = true
+	log.Printf("tailscale.json %s, remote assist paused (fail closed)", reason)
+	setRemoteEnabled(false)
+	return true
+}
+
 func reloadTailscaleConfig() bool {
 	cfgMu.Lock()
 	defer cfgMu.Unlock()
@@ -62,24 +88,35 @@ func reloadTailscaleConfig() bool {
 	}
 	b, err := os.ReadFile(configPath())
 	if err != nil {
-		return false
+		if os.IsNotExist(err) && !cfgSeenFile {
+			return false // 首次运行还没配置文件：保持可连客服，不暂停
+		}
+		// 配置存在过却被删/读不了：不能当首次运行放行，暂停。
+		// 保留内存中最后一份合法配置，客户本地恢复/保存时不丢 auth key。
+		return failClosedLocked("missing or unreadable")
 	}
+	cfgSeenFile = true
 	sum := sha256.Sum256(b)
 	h := hex.EncodeToString(sum[:])
-	if h == cfgHash {
-		return false
+	if h == cfgHash && !cfgFailClosed {
+		return false // 内容没变（含同一份损坏内容，不重复暂停）
 	}
+	// 内容与上次相同但正处于 fail-closed（如文件被删/读不了后又原样
+	// 恢复）：仍要重新解析并按文件内容恢复，不能卡在暂停里出不来。
 	var c tailscaleConfig
 	if json.Unmarshal(b, &c) != nil {
-		return false
+		cfgHash = h // 记住损坏内容哈希，去重；不采用部分解析出的字段
+		return failClosedLocked("corrupt")
 	}
 	cfgCurrent = c
 	cfgHash = h
+	cfgFailClosed = false
 	if st, err := os.Stat(configPath()); err == nil {
 		cfgModTime = st.ModTime()
 	}
 	// 外部改 tailscale.json 里的 remote_assist 也要立即生效，
-	// 不能只在启动 loadTailscaleConfig 时恢复一次。
+	// 不能只在启动 loadTailscaleConfig 时恢复一次。文件从损坏被修复
+	// 为合法内容时也走这里，按文件内容恢复开关。
 	setRemoteEnabled(c.RemoteAssist == nil || *c.RemoteAssist)
 	return true
 }
@@ -92,18 +129,55 @@ func loadTailscaleConfig(stateDir string) tailscaleConfig {
 	cfgDir = stateDir
 	cfgCurrent = tailscaleConfig{}
 	cfgHash = ""
-	if b, err := os.ReadFile(configPath()); err == nil {
-		sum := sha256.Sum256(b)
-		cfgHash = hex.EncodeToString(sum[:])
-		json.Unmarshal(b, &cfgCurrent)
-		if st, err := os.Stat(configPath()); err == nil {
-			cfgModTime = st.ModTime()
-		}
+	cfgSeenFile = false
+	cfgFailClosed = false
+	b, err := os.ReadFile(configPath())
+	switch {
+	case os.IsNotExist(err):
+		// 首次无配置文件：保持可连客服（客户还没配组网，正需要客服）。
+		setRemoteEnabled(true)
+		return cfgCurrent
+	case err != nil:
+		cfgSeenFile = true
+		failClosedLocked("unreadable")
+		return cfgCurrent
 	}
-	if cfgCurrent.RemoteAssist != nil && !*cfgCurrent.RemoteAssist {
-		setRemoteEnabled(false)
+	cfgSeenFile = true
+	sum := sha256.Sum256(b)
+	cfgHash = hex.EncodeToString(sum[:])
+	// 先解析到临时变量：损坏文件不能把部分字段（尤其 auth key）
+	// 塞进当前配置，更不能因 RemoteAssist 解析不出来就默认开启。
+	var c tailscaleConfig
+	if json.Unmarshal(b, &c) != nil {
+		failClosedLocked("corrupt")
+		return cfgCurrent
 	}
+	cfgCurrent = c
+	if st, err := os.Stat(configPath()); err == nil {
+		cfgModTime = st.ModTime()
+	}
+	setRemoteEnabled(c.RemoteAssist == nil || *c.RemoteAssist)
 	return cfgCurrent
+}
+
+// syncConfigDir fsync 目录本身，让 rename 产生的目录项落盘；只 fsync
+// 文件不 fsync 目录，断电后 rename 仍可能丢失，暂停状态会回滚成旧的
+// “开启”。Windows 不支持对目录句柄 FlushFileBuffers，跳过（文件本身
+// 仍 fsync）。与 chat.go 的 syncDir 区别：这里错误要上报调用方，
+// 暂停落盘失败不能假装成功。
+func syncConfigDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		d.Close()
+		return err
+	}
+	return d.Close()
 }
 
 func saveTailscaleConfig(c tailscaleConfig) error {
@@ -112,24 +186,62 @@ func saveTailscaleConfig(c tailscaleConfig) error {
 	if cfgDir == "" {
 		return errors.New("config dir not ready")
 	}
-	os.MkdirAll(cfgDir, 0o700)
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		return err
+	}
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
+	// 原子写 + 双 fsync：临时文件写完 fsync 再 rename，rename 后
+	// fsync 目录。客户点暂停后立刻断电，重启读到的也必须是暂停。
 	tmp := configPath() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	// 临时文件若残留自旧版本且权限更宽，OpenFile 不会收紧，显式收紧
+	// （里面有 auth key 机密）。
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, configPath()); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := syncConfigDir(cfgDir); err != nil {
+		// rename 已生效但目录项未确认落盘：上报失败让调用方回滚/提示。
+		// 不更新 cfgHash，下一次 reload 会读到新文件并按文件内容
+		// 自愈内存状态，不会长期与磁盘不一致。
 		return err
 	}
 	cfgCurrent = c
+	cfgSeenFile = true
+	cfgFailClosed = false
 	sum := sha256.Sum256(b)
 	cfgHash = hex.EncodeToString(sum[:])
 	if st, err := os.Stat(configPath()); err == nil {
 		cfgModTime = st.ModTime()
 	}
+	// 保存成功即以文件内容为准同步开关：修复损坏配置后保存的
+	// remote_assist 立即生效，不留“文件已开启、内存还暂停”的不一致。
+	setRemoteEnabled(c.RemoteAssist == nil || *c.RemoteAssist)
 	return nil
 }
 
