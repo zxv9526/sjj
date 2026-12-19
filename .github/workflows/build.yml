@@ -1,5 +1,5 @@
 name: build
-on: [push, workflow_dispatch]
+on: [push, workflow_dispatch, pull_request]
 # 构建只需读仓库；产物里含注入了 TS_AUTHKEY 的 exe/APK，不要给多余写权限。
 permissions:
   contents: read
@@ -42,6 +42,7 @@ jobs:
           diff github/workflows/build.yml .github/workflows/build.yml
           docker compose -f deploy/docker-compose.yml config -q
   binaries:
+    if: github.event_name != 'pull_request'
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -84,15 +85,15 @@ jobs:
         run: |
           sha256sum family-nas-agent.exe family-nas-agent-linux \
             family-nas-agent-android-arm64 phone-root-agent.exe \
-            phone-root-agent-windows.zip > SHA256SUMS.txt
+            phone-root-agent-windows.zip > binaries-SHA256SUMS.txt
           {
             echo "commit: ${{ github.sha }}"
             echo "ref: ${{ github.ref }}"
             echo "go: $(go version)"
             echo "platform-tools: r37.0.1 (sha256 verified in workflow)"
             echo "signing: exe unsigned (no code-signing certificate yet)"
-          } > BUILD_INFO.txt
-          cat SHA256SUMS.txt BUILD_INFO.txt
+          } > binaries-BUILD_INFO.txt
+          cat binaries-SHA256SUMS.txt binaries-BUILD_INFO.txt
       - uses: actions/upload-artifact@v4
         with:
           name: agent-binaries
@@ -105,9 +106,10 @@ jobs:
             family-nas-agent-android-arm64
             phone-root-agent.exe
             phone-root-agent-windows.zip
-            SHA256SUMS.txt
-            BUILD_INFO.txt
+            binaries-SHA256SUMS.txt
+            binaries-BUILD_INFO.txt
   apk:
+    if: github.event_name != 'pull_request'
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -151,13 +153,13 @@ jobs:
       - name: Checksums and build info
         working-directory: android/app/build/outputs/apk/debug
         run: |
-          sha256sum *.apk > SHA256SUMS.txt
+          sha256sum *.apk > apk-SHA256SUMS.txt
           {
             echo "commit: ${{ github.sha }}"
             echo "ref: ${{ github.ref }}"
             echo "signing: debug-signed test APK (not for formal distribution)"
-          } > BUILD_INFO.txt
-          cat SHA256SUMS.txt BUILD_INFO.txt
+          } > apk-BUILD_INFO.txt
+          cat apk-SHA256SUMS.txt apk-BUILD_INFO.txt
       - uses: actions/upload-artifact@v4
         with:
           name: agent-apk
@@ -165,5 +167,5 @@ jobs:
           retention-days: 30
           path: |
             android/app/build/outputs/apk/debug/*.apk
-            android/app/build/outputs/apk/debug/SHA256SUMS.txt
-            android/app/build/outputs/apk/debug/BUILD_INFO.txt
+            android/app/build/outputs/apk/debug/apk-SHA256SUMS.txt
+            android/app/build/outputs/apk/debug/apk-BUILD_INFO.txt
