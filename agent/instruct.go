@@ -18,6 +18,11 @@ var (
 	instructAcked   bool
 	instructDanger  bool
 	instructBinding string
+	// instructRejected 客户在弹窗点“拒绝”：与 acked 互斥，客服查
+	// /phone/instruct/status 能看到 rejected/state=rejected；
+	// 被拒后 ack/consume 一律失败，必须重新推送新弹窗。
+	instructRejected   bool
+	instructRejectedAt time.Time
 )
 
 func handleInstruct(w http.ResponseWriter, r *http.Request) {
@@ -53,6 +58,8 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 	instructID++
 	instructTitle, instructBody, instructConfirm, instructDanger, instructBinding = req.Title, req.Body, req.Confirm, req.Danger, req.Binding
 	instructAcked = false
+	instructRejected = false
+	instructRejectedAt = time.Time{}
 	instructConsumed = false
 	instructCreatedAt = time.Now()
 	instructAckedAt = time.Time{}
@@ -94,14 +101,31 @@ func instructExpiredLocked(now time.Time) bool {
 }
 
 func instructAckedLocked(now time.Time) bool {
-	return instructAcked && !instructConsumed && !instructExpiredLocked(now)
+	return instructAcked && !instructRejected && !instructConsumed && !instructExpiredLocked(now)
+}
+
+// rejectInstruct 本地 UI 点击拒绝时调用。已确认但尚未消费时拒绝
+// 同样生效（撤销确认）；已消费的不能事后拒绝。重复拒绝幂等。
+func rejectInstruct(id int) (string, bool) {
+	instructMu.Lock()
+	defer instructMu.Unlock()
+	if id <= 0 || id != instructID || instructConsumed {
+		return instructTitle, false
+	}
+	if !instructRejected {
+		instructRejected = true
+		instructRejectedAt = time.Now()
+	}
+	instructAcked = false
+	instructAckedAt = time.Time{}
+	return instructTitle, true
 }
 
 // ackInstruct 本地 UI 点击确认时调用；danger 过期/已消费则拒绝。
 func ackInstruct(id int) (string, bool) {
 	instructMu.Lock()
 	defer instructMu.Unlock()
-	if id <= 0 || id != instructID || instructExpiredLocked(time.Now()) {
+	if id <= 0 || id != instructID || instructRejected || instructExpiredLocked(time.Now()) {
 		return instructTitle, false
 	}
 	if !instructAcked {
@@ -116,7 +140,7 @@ func consumeDangerConfirmation(id int, binding string) bool {
 	instructMu.Lock()
 	defer instructMu.Unlock()
 	now := time.Now()
-	if id <= 0 || id != instructID || !instructDanger || binding == "" || binding != instructBinding || !instructAckedLocked(now) {
+	if id <= 0 || id != instructID || !instructDanger || instructRejected || binding == "" || binding != instructBinding || !instructAckedLocked(now) {
 		return false
 	}
 	instructConsumed = true
@@ -127,9 +151,28 @@ func instructStatusFields() map[string]any {
 	instructMu.Lock()
 	defer instructMu.Unlock()
 	now := time.Now()
+	state := "pending"
+	switch {
+	case instructID == 0:
+		state = "none"
+	case instructRejected:
+		state = "rejected"
+	case instructConsumed:
+		state = "consumed"
+	case instructExpiredLocked(now):
+		state = "expired"
+	case instructAckedLocked(now):
+		state = "acked"
+	}
+	rejectedAt := ""
+	if instructRejected && !instructRejectedAt.IsZero() {
+		rejectedAt = instructRejectedAt.Format(time.RFC3339)
+	}
 	return map[string]any{
 		"id": instructID, "acked": instructAckedLocked(now),
 		"danger": instructDanger, "consumed": instructConsumed,
 		"expired": instructExpiredLocked(now), "binding": instructBinding,
+		"rejected": instructRejected, "rejected_at": rejectedAt,
+		"state": state,
 	}
 }
