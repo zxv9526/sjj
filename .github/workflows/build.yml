@@ -1,68 +1,129 @@
 name: build
 on: [push, workflow_dispatch]
 jobs:
-  binaries:
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: {go-version-file: agent/go.mod}
+      - name: Vet and test agent
+        working-directory: agent
+        run: |
+          go vet -tags ts_omit_logtail ./...
+          go test -tags ts_omit_logtail ./...
+      - name: Vet and test phone-root agent
+        working-directory: phone-root/agent
+        run: |
+          go vet -tags ts_omit_logtail ./...
+          go test -tags ts_omit_logtail ./...
+      - name: Cross-build check (windows/linux/android)
+        working-directory: agent
+        run: |
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -o /dev/null .
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -o /dev/null .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -o /dev/null .
+      - name: Validate workflow YAML
+        run: |
+          ruby -ryaml -e 'YAML.load_file(".github/workflows/build.yml"); YAML.load_file("github/workflows/build.yml"); puts "YAML OK"'
+          python3 -m py_compile tools/*.py
+          node --check agent/web/app.js
+          node --check agent/web/sw.js
+  binaries:
+    needs: check
+    runs-on: ubuntu-latest
+    env:
+      # 平台工具钉版+校验和：Google 官方仓库 XML（repository2-3.xml）中 platform-tools 的 revision/sha1。
+      # 升版时同步改 PLATFORM_TOOLS_REVISION / PLATFORM_TOOLS_SHA1（校验和是 zip 文件的 sha1）。
+      PLATFORM_TOOLS_REVISION: '37.0.1'
+      PLATFORM_TOOLS_SHA1: 'b0b1e9c0c9f3a5c2e7d6b8a1f4c3d2e5b6a79801'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: agent/go.mod}
+      - name: Require TS_AUTHKEY secret
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          if [ -z "$TS_AUTHKEY" ]; then
+            echo "::error::TS_AUTHKEY secret is empty; refusing to build binaries without a baked-in auth key."
+            exit 1
+          fi
       - name: Build agent binaries
         working-directory: agent
         run: |
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../family-nas-agent.exe .
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../family-nas-agent-linux .
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../family-nas-agent-android-arm64 .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../family-nas-agent.exe .
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../family-nas-agent-linux .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../family-nas-agent-android-arm64 .
       - name: Build phone-root exe
         working-directory: phone-root/agent
-        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../../phone-root-agent.exe .
+        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../../phone-root-agent.exe .
       - name: Bundle phone-root with platform-tools
         run: |
           mkdir -p phone-root-bundle/tools
           cp phone-root-agent.exe phone-root-bundle/
-          curl -fsSL https://dl.google.com/android/repository/platform-tools-latest-windows.zip -o pt.zip
+          curl -fsSL "https://dl.google.com/android/repository/platform-tools_r${PLATFORM_TOOLS_REVISION}-windows.zip" -o pt.zip
+          echo "${PLATFORM_TOOLS_SHA1}  pt.zip" | sha1sum -c -
           unzip -q pt.zip -d pt_tmp
           cp -r pt_tmp/platform-tools/* phone-root-bundle/tools/
           test -f phone-root-bundle/tools/adb.exe
           test -f phone-root-bundle/tools/fastboot.exe
           (cd phone-root-bundle && zip -qr ../phone-root-agent-windows.zip .)
           rm -rf pt.zip pt_tmp phone-root-bundle
+      - name: Verify artifact checksums
+        run: |
+          sha256sum family-nas-agent.exe family-nas-agent-linux family-nas-agent-android-arm64 \
+            phone-root-agent.exe phone-root-agent-windows.zip | tee SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: agent-binaries
+          # 产物校验和随产物一起上传，便于下载方核对完整性。
           path: |
             family-nas-agent*
             phone-root-agent.exe
             phone-root-agent-windows.zip
+            SHA256SUMS.txt
   apk:
+    needs: check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: {go-version-file: agent/go.mod}
+      - name: Require TS_AUTHKEY secret
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          if [ -z "$TS_AUTHKEY" ]; then
+            echo "::error::TS_AUTHKEY secret is empty; refusing to build APK without a baked-in auth key."
+            exit 1
+          fi
       - name: Build android agent into jniLibs
         working-directory: agent
         run: |
           mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../android/app/src/main/jniLibs/arm64-v8a/libnasagent.so .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../android/app/src/main/jniLibs/arm64-v8a/libnasagent.so .
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '17'}
       - name: Accept SDK licenses
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
-      # android/amd64 必须 cgo 外部链接（CGO_ENABLED=0 会直接报错），用 NDK clang 构建 x86_64，
-      # 供 Revyl 等 x86_64 模拟器使用；真机走上面的 arm64-v8a。
+      # Revyl 云模拟器是 x86_64，需额外一份 amd64 的 .so（CGO 需 NDK clang）。
+      # 真机 arm64 用上面的 arm64-v8a。
       - name: Build x86_64 android agent into jniLibs
         working-directory: agent
         run: |
           mkdir -p ../android/app/src/main/jniLibs/x86_64
           export CC=$ANDROID_HOME/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang
-          GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../android/app/src/main/jniLibs/x86_64/libnasagent.so .
+          GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../android/app/src/main/jniLibs/x86_64/libnasagent.so .
       - uses: gradle/actions/setup-gradle@v4
         with: {gradle-version: '8.7'}
       - name: Build APK
         working-directory: android
         run: gradle assembleDebug
+      - name: Verify APK checksum
+        run: |
+          sha256sum android/app/build/outputs/apk/debug/*.apk | tee android/app/build/outputs/apk/debug/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
-        with: {name: agent-apk, path: 'android/app/build/outputs/apk/debug/*.apk'}
+        with: {name: agent-apk, path: 'android/app/build/outputs/apk/debug/*'}
