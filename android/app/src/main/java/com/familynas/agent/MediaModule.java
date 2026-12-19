@@ -132,7 +132,7 @@ abstract class MediaModule extends AppBase {
         }
         releaseRecorder();
         if (msgInput != null) {
-            msgInput.setBackground(roundBg(BG, 8));
+            msgInput.setBackground(roundBg(cBg, 8));
             msgInput.setHint("长按录制语音聊天，点击输入文本");
         }
         File f = recordFile;
@@ -314,7 +314,7 @@ abstract class MediaModule extends AppBase {
         e.state = "sending";
         if (e.statusView != null) {
             e.statusView.setText("上传中…");
-            e.statusView.setTextColor(GRAY);
+            e.statusView.setTextColor(cSub);
             e.statusView.setOnClickListener(null);
         }
         persistChatCache();
@@ -399,7 +399,7 @@ abstract class MediaModule extends AppBase {
                     e.state = "failed";
                     if (e.statusView != null) {
                         e.statusView.setText("上传失败，点这里重发");
-                        e.statusView.setTextColor(Color.parseColor("#B00020"));
+                        e.statusView.setTextColor(cDanger);
                         e.statusView.setOnClickListener(v -> uploadMedia(
                                 e, kind, name, size, mime, durationSec, supplier));
                     }

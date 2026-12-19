@@ -72,11 +72,11 @@ abstract class SettingsModule extends NetModule {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(24), dp(8), dp(24), dp(32));
-        root.setBackgroundColor(BG);
+        root.setBackgroundColor(cBg);
         root.addView(pageTitle("设置"));
         root.addView(sectionTitle("家庭服务器"));
         TextView serverLabel = text("服务器地址（小主机聊天服务）：", 16,
-                Color.parseColor("#333333"), false);
+                cText, false);
         serverLabel.setPadding(0, dp(28), 0, dp(8));
         root.addView(serverLabel);
 
@@ -84,12 +84,12 @@ abstract class SettingsModule extends NetModule {
         serverInput.setHint("如 http://192.168.1.10:8766");
         serverInput.setTextSize(16);
         serverInput.setSingleLine(true);
-        serverInput.setBackground(roundBg(Color.WHITE, 8));
+        serverInput.setBackground(roundBg(cInput, RADIUS_INPUT));
         serverInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         serverInput.setText(serverBase());
         root.addView(serverInput);
 
-        discoverBtn = button("🔍 自动查找小主机", Color.WHITE, GREEN);
+        discoverBtn = button("自动查找小主机", cCard, GREEN);
         discoverBtn.setOnClickListener(v -> discoverHosts());
         root.addView(discoverBtn);
 
@@ -99,13 +99,13 @@ abstract class SettingsModule extends NetModule {
 
         root.addView(sectionTitle("加入家庭聊天"));
         TextView joinLabel = text("你的名字 + 小主机配对令牌：", 16,
-                Color.parseColor("#333333"), false);
+                cText, false);
         joinLabel.setPadding(0, dp(28), 0, dp(8));
         root.addView(joinLabel);
         nameInput = new EditText(this);
         nameInput.setHint("你的名字，如：爸爸");
         nameInput.setTextSize(16); nameInput.setSingleLine(true);
-        nameInput.setBackground(roundBg(Color.WHITE, 8));
+        nameInput.setBackground(roundBg(cInput, RADIUS_INPUT));
         nameInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         nameInput.setText(pref(KEY_NAME));
         root.addView(nameInput);
@@ -113,7 +113,7 @@ abstract class SettingsModule extends NetModule {
         tokenInput.setHint("配对令牌（已保存则留空不变）");
         tokenInput.setInputType(0x00000081); // textPassword，不回显已保存令牌
         tokenInput.setTextSize(16); tokenInput.setSingleLine(true);
-        tokenInput.setBackground(roundBg(Color.WHITE, 8));
+        tokenInput.setBackground(roundBg(cInput, RADIUS_INPUT));
         tokenInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         root.addView(tokenInput);
         Button joinBtn = button("加入家庭", GREEN, Color.WHITE);
@@ -122,7 +122,7 @@ abstract class SettingsModule extends NetModule {
         TextView addrTip = text("点“自动查找小主机”可自动填入地址（手机要和小主机连同一 WiFi）；"
                 + "也可手动填小主机局域网地址，如 http://小主机局域网IP:8766，"
                 + "同机 Termux 后端填 http://127.0.0.1:8766；组网对端填 http://100.x.x.x:8765（组网成功后会自动填）。聊天服务由小主机 agent 自带，不用另装。",
-                14, GRAY, false);
+                14, cSub, false);
         addrTip.setPadding(0, dp(12), 0, 0);
         root.addView(addrTip);
 
@@ -134,7 +134,7 @@ abstract class SettingsModule extends NetModule {
                 + "可保存到本机（手机自己组网），也可下发到上方家庭服务器地址的小主机（小主机组网）；"
                 + "HC2 多为一次性码，只能用在一台设备，两处二选一。"
                 + "机密不会明文显示，也不会保存在手机里。控制面留空用官方，自建 Headscale 才填。",
-                14, GRAY, false);
+                14, cSub, false);
         adminTip.setPadding(0, dp(8), 0, dp(8));
         root.addView(adminTip);
         authKeyInput = new EditText(this);
@@ -143,10 +143,10 @@ abstract class SettingsModule extends NetModule {
         authKeyInput.setInputType(0x00020081);
         authKeyInput.setTextSize(16); authKeyInput.setSingleLine(false);
         authKeyInput.setMinLines(2);
-        authKeyInput.setBackground(roundBg(Color.WHITE, 8));
+        authKeyInput.setBackground(roundBg(cInput, RADIUS_INPUT));
         authKeyInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         root.addView(authKeyInput);
-        authInfoView = text("", 14, GRAY, false);
+        authInfoView = text("", 14, cSub, false);
         authInfoView.setPadding(0, dp(8), 0, 0);
         root.addView(authInfoView);
         authKeyInput.addTextChangedListener(new android.text.TextWatcher() {
@@ -159,7 +159,7 @@ abstract class SettingsModule extends NetModule {
         controlInput = new EditText(this);
         controlInput.setHint("控制面地址（可留空）https://...");
         controlInput.setTextSize(16); controlInput.setSingleLine(true);
-        controlInput.setBackground(roundBg(Color.WHITE, 8));
+        controlInput.setBackground(roundBg(cInput, RADIUS_INPUT));
         controlInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         controlInput.setText(pref("ts_control_url"));
         root.addView(controlInput);
@@ -167,7 +167,7 @@ abstract class SettingsModule extends NetModule {
         ownerTokenInput.setHint("机主令牌（已配置过改配置时用）");
         ownerTokenInput.setInputType(0x00000081); // textPassword
         ownerTokenInput.setTextSize(16); ownerTokenInput.setSingleLine(true);
-        ownerTokenInput.setBackground(roundBg(Color.WHITE, 8));
+        ownerTokenInput.setBackground(roundBg(cInput, RADIUS_INPUT));
         ownerTokenInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         LinearLayout.LayoutParams ownerLp = matchWrap(12);
         ownerTokenInput.setLayoutParams(ownerLp);
@@ -176,25 +176,25 @@ abstract class SettingsModule extends NetModule {
         setupCodeInput.setHint("首次配置码（小主机界面上的8位数字，首次下发必填）");
         setupCodeInput.setInputType(2); // number
         setupCodeInput.setTextSize(16); setupCodeInput.setSingleLine(true);
-        setupCodeInput.setBackground(roundBg(Color.WHITE, 8));
+        setupCodeInput.setBackground(roundBg(cInput, RADIUS_INPUT));
         setupCodeInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         setupCodeInput.setLayoutParams(matchWrap(12));
         root.addView(setupCodeInput);
         TextView ownerTip = text("机主令牌只在小主机已配置过、要改配置时才需要；"
                 + "小主机首次配置需填小主机界面上的8位首次配置码（开机 2 小时内、同一局域网）。",
-                14, GRAY, false);
+                14, cSub, false);
         ownerTip.setPadding(0, dp(8), 0, 0);
         root.addView(ownerTip);
-        Button adminSaveBtn = button("保存组网配置到本机", Color.WHITE, GREEN);
+        Button adminSaveBtn = button("保存组网配置到本机", cCard, GREEN);
         adminSaveBtn.setOnClickListener(v -> saveAdminConfig());
         root.addView(adminSaveBtn);
         pushAdminBtn = button("下发组网配置到小主机", GREEN, Color.WHITE);
         pushAdminBtn.setOnClickListener(v -> pushAdminConfigToHost());
         root.addView(pushAdminBtn);
-        statusView = text("本机组网服务未启动", 16, Color.parseColor("#555555"), true);
+        statusView = text("本机组网服务未启动", 16, cSub, true);
         statusView.setGravity(Gravity.CENTER);
         statusView.setPadding(dp(16), dp(14), dp(16), dp(14));
-        statusView.setBackground(roundBg(Color.WHITE, 10));
+        statusView.setBackground(roundBg(cCard, RADIUS_BTN));
         statusView.setLayoutParams(matchWrap(12));
         root.addView(statusView);
         startStopBtn = button("启动本机组网服务", GREEN, Color.WHITE);
@@ -208,7 +208,7 @@ abstract class SettingsModule extends NetModule {
                         + "1. 管理员在管理员选项粘贴自己 Tailscale 机密或 HC2: 授权码：手机组网点“保存到本机”，小主机组网点“下发到小主机”（HC2 一次性码二选一）\n"
                         + "2. 自动查找或填好家庭服务器地址后，到“聊天”页和家人聊天\n"
                         + "3. 请保持本应用运行，不要划掉后台",
-                15, GRAY, false);
+                15, cSub, false);
         root.addView(tip);
 
         ScrollView scroll = new ScrollView(this);
@@ -229,7 +229,7 @@ abstract class SettingsModule extends NetModule {
                 controlInput == null ? "" : controlInput.getText().toString());
         authInfoView.setText(r.ok() ? r.parsed.summary() : r.error);
         authInfoView.setTextColor(r.ok()
-                ? Color.parseColor("#1A7F37") : Color.parseColor("#B00020"));
+                ? Color.parseColor("#1A7F37") : cDanger);
     }
 
     /** 管理员保存组网配置到本机：解析 tskey/HC2 后下发给本地 agent（127.0.0.1:18090）。 */
@@ -412,7 +412,7 @@ abstract class SettingsModule extends NetModule {
         boolean running = AgentService.isRunning();
         startStopBtn.setText(running ? "停止本机组网服务" : "启动本机组网服务");
         startStopBtn.setBackground(roundBg(
-                running ? Color.parseColor("#B00020") : GREEN, 10));
+                running ? cDanger : GREEN, 10));
         if (!running && startRequestedAt == 0) {
             // 进程不在了就别让状态行停留在之前的“已连接/运行中”
             String err = AgentService.lastError();
