@@ -43,6 +43,73 @@ var (
 
 const maxDownloadBytes = 8 << 30
 
+// downloadReserveBytes 下载后必须保留的磁盘空闲下限（防变砖：系统盘
+// 写满会导致小主机/客户电脑起不来、服务起不来）。已知文件大小时
+// 要求 free >= 大小 + 预留；大小未知时先要求 free >= 预留，下载中
+// 再定期复查（见 countingWriter），跌破预留立即中止并删 .part。
+const downloadReserveBytes = 512 << 20
+
+// ensureDownloadDestAbsent 目标已存在（文件/目录/符号链接）直接拒绝，
+// 绝不静默覆盖：固件/备份等既有文件被下载冲掉不可恢复，要覆盖必须
+// 由客服先显式改名/删除或换保存路径。Lstat 其它错误也拒绝（不能
+// 把查不到当不存在放行）。rename 前必须再查一次防下载期间被创建。
+func ensureDownloadDestAbsent(dest string) error {
+	if _, err := os.Lstat(dest); err == nil {
+		return fmt.Errorf("destination already exists, refusing to overwrite: %s (rename/remove it first or choose another path)", filepath.Base(dest))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cannot check destination %s: %w", filepath.Base(dest), err)
+	}
+	return nil
+}
+
+// nearestExistingDir 返回 dir 或其最近的已存在祖先目录（下载子目录
+// 可能尚不存在，查磁盘空间要落到真实存在的目录上）。
+func nearestExistingDir(dir string) string {
+	for {
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return dir
+		}
+		dir = parent
+	}
+}
+
+// checkDownloadSpace 下载前磁盘检查：contentLength>0 时要求可用空间
+// 容得下整个文件且仍剩 downloadReserveBytes；<=0（大小未知）只要求
+// 当前可用 >= 预留。查不到可用空间一律拒绝（防变砖宁可不下）。
+func checkDownloadSpace(dir string, contentLength int64) error {
+	need := int64(downloadReserveBytes)
+	if contentLength > 0 {
+		need += contentLength
+	}
+	free, ok := downloadFreeBytes(nearestExistingDir(dir))
+	if !ok {
+		return errors.New("cannot determine free disk space, refusing download (anti-brick reserve check)")
+	}
+	if free < need {
+		return fmt.Errorf("insufficient disk space: %d MB free, need %d MB (file size plus 512 MB reserve kept free)", free>>20, need>>20)
+	}
+	return nil
+}
+
+// renameDownloadPart 落盘前最后一道防覆盖：下载期间目标被创建（竞态）
+// 时拒绝 rename，保留既有文件不动；调用方负责删除 .part。
+func renameDownloadPart(part, dest string) error {
+	if err := ensureDownloadDestAbsent(dest); err != nil {
+		return err
+	}
+	return os.Rename(part, dest)
+}
+
+// downloadFreeBytes 返回 dir 所在盘可用字节（变量便于测试注入）。
+var downloadFreeBytes = func(dir string) (int64, bool) {
+	_, free, ok := diskSpace(dir)
+	return free, ok
+}
+
 func isCGNAT(ip net.IP) bool {
 	_, n, _ := net.ParseCIDR("100.64.0.0/10")
 	return n.Contains(ip)
@@ -358,6 +425,14 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	if err := ensureDownloadDestAbsent(dest); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if err := checkDownloadSpace(filepath.Dir(dest), 0); err != nil {
+		http.Error(w, err.Error(), http.StatusInsufficientStorage)
+		return
+	}
 	downloadMu.Lock()
 	if downloadSt.State == "running" {
 		st := downloadSt
@@ -405,6 +480,11 @@ type countingWriter struct {
 	gen    int64
 	last   time.Time
 	cancel context.CancelFunc
+	// dir 非空时下载中定期复查磁盘预留（大小未知或他人同时写盘时，
+	// 预检通过也可能中途跌破 512MB 预留，必须中止防写满系统盘）。
+	dir               string
+	lastSpaceCheck    time.Time
+	bytesAtSpaceCheck int64
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
@@ -414,6 +494,14 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	}
 	n, err := c.w.Write(p)
 	done := c.done.Add(int64(n))
+	if err == nil && c.dir != "" &&
+		(done-c.bytesAtSpaceCheck >= 256<<20 || time.Since(c.lastSpaceCheck) >= 30*time.Second) {
+		c.bytesAtSpaceCheck = done
+		c.lastSpaceCheck = time.Now()
+		if serr := checkDownloadSpace(c.dir, 0); serr != nil {
+			return n, serr
+		}
+	}
 	if time.Since(c.last) > 500*time.Millisecond {
 		c.last = time.Now()
 		downloadMu.Lock()
@@ -464,7 +552,15 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url,
 		setDownload(downloadState{State: "error", URL: sanitizeDownloadURL(url), Path: dest, Downloaded: written, Total: total, Error: err.Error()})
 		addOp("文件下载失败：" + filepath.Base(dest))
 	}
+	if err := ensureDownloadDestAbsent(dest); err != nil {
+		fail(err, 0, 0)
+		return
+	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		fail(err, 0, 0)
+		return
+	}
+	if err := checkDownloadSpace(filepath.Dir(dest), 0); err != nil {
 		fail(err, 0, 0)
 		return
 	}
@@ -488,20 +584,23 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url,
 	if total < 0 {
 		total = 0 // 未知大小统一报 0，不把 -1 漏给界面/调用方
 	}
+	if resp.ContentLength > maxDownloadBytes {
+		fail(errors.New("download too large"), 0, total)
+		return
+	}
+	if err := checkDownloadSpace(filepath.Dir(dest), resp.ContentLength); err != nil {
+		fail(err, 0, total)
+		return
+	}
 	part := dest + ".part"
 	f, err := createPartFile(part)
 	if err != nil {
 		fail(err, 0, total)
 		return
 	}
-	if resp.ContentLength > maxDownloadBytes {
-		f.Close()
-		os.Remove(part)
-		fail(errors.New("download too large"), 0, total)
-		return
-	}
 	h := sha256.New()
-	cw := &countingWriter{w: io.MultiWriter(f, h), total: total, gen: gen, cancel: cancel}
+	cw := &countingWriter{w: io.MultiWriter(f, h), total: total, gen: gen, cancel: cancel,
+		dir: filepath.Dir(dest), lastSpaceCheck: time.Now()}
 	downloadMu.Lock()
 	if downloadGen == gen {
 		downloadSt.Total = total
@@ -566,7 +665,7 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url,
 			return
 		}
 	}
-	if err := os.Rename(part, dest); err != nil {
+	if err := renameDownloadPart(part, dest); err != nil {
 		os.Remove(part)
 		fail(err, doneBytes, total)
 		return
