@@ -77,6 +77,7 @@ abstract class CallModule extends MediaModule {
      * 界面显示被邀请人头像与名单；真实邀请信令随 WebRTC 后续接入。
      */
     protected void showCallPlaceholder(boolean video, java.util.List<String> invitees) {
+        if (callDialog != null && callDialog.isShowing()) return;
         java.util.List<String> invited = invitees == null
                 ? new java.util.ArrayList<>() : new java.util.ArrayList<>(invitees);
         java.util.List<String> perms = new java.util.ArrayList<>();

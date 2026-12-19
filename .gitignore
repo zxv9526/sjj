@@ -1,0 +1,18 @@
+# 构建产物（含注入机密的 exe/APK）禁止提交
+*.exe
+*.apk
+*.so
+family-nas-agent-linux
+family-nas-agent-android-arm64
+phone-root-agent-windows.zip
+SHA256SUMS.txt
+BUILD_INFO.txt
+android/app/src/main/jniLibs/
+android/app/build/
+.gradle/
+# 运行状态/机密
+tailscale.json
+*.pid
+agent-state/
+__pycache__/
+*.pyc

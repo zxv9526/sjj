@@ -75,7 +75,7 @@ abstract class NetModule extends FilesModule {
             discoverBtn.setEnabled(false);
             discoverBtn.setText("正在查找小主机…");
         }
-        io.execute(() -> {
+        ioExecute(() -> {
             java.util.Map<String, JSONObject> found = new java.util.LinkedHashMap<>();
             // 同机可能有两台 agent（APK 内置 + Termux 后端），标准端口
             // 8766 与备用端口 8768 各探一次；再合并 UDP 广播结果，
@@ -191,7 +191,7 @@ abstract class NetModule extends FilesModule {
             candidates.add("127.0.0.1");
         }
         if (!candidates.contains(ip)) candidates.add(ip);
-        io.execute(() -> {
+        ioExecute(() -> {
             String chosen = null;
             for (String cand : candidates) {
                 JSONObject probe = fetchDiscover(cand, port, 2000);
@@ -342,8 +342,11 @@ abstract class NetModule extends FilesModule {
         }
         pool.shutdown();
         try {
-            pool.awaitTermination(20, java.util.concurrent.TimeUnit.SECONDS);
+            if (!pool.awaitTermination(20, java.util.concurrent.TimeUnit.SECONDS)) {
+                pool.shutdownNow(); // 超时别留 32 个扫描线程挂着
+            }
         } catch (InterruptedException e) {
+            pool.shutdownNow();
             Thread.currentThread().interrupt();
         }
         synchronized (found) {
@@ -353,23 +356,21 @@ abstract class NetModule extends FilesModule {
 
     /** 裸连 GET /api/discover（不带任何令牌头，避免把令牌发给局域网里每台设备）。 */
     protected JSONObject fetchDiscover(String ip, int port, int timeoutMs) {
+        HttpURLConnection c = null;
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(
+            c = (HttpURLConnection) new URL(
                     "http://" + ip + ":" + port + "/api/discover").openConnection();
             c.setConnectTimeout(timeoutMs);
             c.setReadTimeout(timeoutMs + 200);
-            int code = c.getResponseCode();
-            if (code != 200) {
-                c.disconnect();
-                return null;
-            }
+            if (c.getResponseCode() != 200) return null;
             String body = new String(readAllBytesCompat(c.getInputStream()),
                     StandardCharsets.UTF_8);
-            c.disconnect();
             JSONObject o = new JSONObject(body);
             return "family-nas".equals(o.optString("service")) ? o : null;
         } catch (Exception e) {
             return null;
+        } finally {
+            if (c != null) c.disconnect();
         }
     }
 
@@ -425,6 +426,7 @@ abstract class NetModule extends FilesModule {
      * 机主令牌填了才带 X-Agent-Token（首次配置可留空）。
      */
     protected void pushAdminConfigToHost() {
+        if (serverInput == null || authKeyInput == null || controlInput == null) return;
         String base0 = normalizeServerUrl(serverInput.getText().toString());
         // 先在本机解析 tskey/HC2，解析不过不弹确认、不发请求，避免白烧一次性码
         Hc2.Result r = Hc2.parse(authKeyInput.getText().toString(),
@@ -459,11 +461,12 @@ abstract class NetModule extends FilesModule {
             pushAdminBtn.setText("正在下发到小主机…");
         }
         String target = base;
-        io.execute(() -> {
+        ioExecute(() -> {
             String msg;
             boolean ok = false;
+            HttpURLConnection c = null;
             try {
-HttpURLConnection c = openConn(target + "/api/admin/config");
+                c = openConn(target + "/api/admin/config");
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setConnectTimeout(5000);
@@ -482,7 +485,6 @@ HttpURLConnection c = openConn(target + "/api/admin/config");
                         ? c.getInputStream() : c.getErrorStream();
                 String resp = in == null ? "" : new String(readAllBytesCompat(in),
                         StandardCharsets.UTF_8);
-                c.disconnect();
                 JSONObject r = null;
                 try {
                     r = new JSONObject(resp);
@@ -503,6 +505,8 @@ HttpURLConnection c = openConn(target + "/api/admin/config");
             } catch (Exception e) {
                 msg = "下发失败：连不上小主机，请确认地址正确、"
                         + "与小主机连同一 WiFi 且小主机已开机";
+            } finally {
+                if (c != null) c.disconnect();
             }
             boolean success = ok;
             String m = msg;

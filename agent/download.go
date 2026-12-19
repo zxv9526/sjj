@@ -3,16 +3,20 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,7 +38,205 @@ var (
 	downloadSt           = downloadState{State: "idle"}
 	downloadCancel       context.CancelFunc
 	downloadCancelReason string
+	downloadGen          int64
 )
+
+const maxDownloadBytes = 8 << 30
+
+func isCGNAT(ip net.IP) bool {
+	_, n, _ := net.ParseCIDR("100.64.0.0/10")
+	return n.Contains(ip)
+}
+
+// isPublicIP 判断 IP 是否为可下载的公网地址：私网/CGNAT/回环/
+// 链路本地/组播/未指定一律拒绝，防下载接口被当 SSRF 打内网服务。
+func isPublicIP(ip net.IP) bool {
+	return ip != nil && !ip.IsPrivate() && !isCGNAT(ip) && !ip.IsLoopback() &&
+		!ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() &&
+		!ip.IsMulticast() && !ip.IsUnspecified()
+}
+
+// validateDownloadHost 校验 URL 主机字面量：IP 字面量必须公网，
+// localhost 拒绝。域名在此不解析（解析+校验在拨号时做，见
+// safeDialContext，避免校验时与连接时解析结果不一致的 DNS 重绑定）。
+func validateDownloadHost(host string) error {
+	if host == "" {
+		return errors.New("url host required")
+	}
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		return errors.New("localhost download host not allowed")
+	}
+	if ip := net.ParseIP(host); ip != nil && !isPublicIP(ip) {
+		return errors.New("private/loopback download host not allowed")
+	}
+	return nil
+}
+
+func validateDownloadURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return errors.New("only https url allowed")
+	}
+	if u.User != nil {
+		return errors.New("url with embedded credentials not allowed")
+	}
+	return validateDownloadHost(u.Hostname())
+}
+
+// safeDialContext 先解析域名、逐个校验解析出的 IP 必须公网，再直连
+// 校验过的 IP。只校验 URL 字面量挡不住“域名解析到 192.168.x”的
+// DNS 重绑定 SSRF；直连已校验 IP 后 TLS 仍按 URL 主机名校验证书
+// （Transport 用 URL host 做 ServerName，与拨号地址无关）。
+func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: 15 * time.Second}
+	if ip := net.ParseIP(host); ip != nil {
+		if !isPublicIP(ip) {
+			return nil, fmt.Errorf("refusing to dial non-public address %s", host)
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	tried := 0
+	for _, ipa := range ips {
+		if !isPublicIP(ipa.IP) {
+			continue // 解析结果含私网地址时跳过该地址，绝不拨
+		}
+		tried++
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ipa.IP.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if tried == 0 {
+		return nil, fmt.Errorf("refusing to dial %s: resolves only to non-public addresses", host)
+	}
+	return nil, lastErr
+}
+
+// safeHTTPClient 下载专用客户端：防 SSRF 拨号、重定向逐跳校验、
+// 不走环境代理（代理会绕过拨号校验）、TLS 最低 1.2、响应头超时。
+// allowHTTP 仅 Debian 镜像下载使用（SHA256 钉死内容、danger 确认过，
+// 国内镜像可能只有 http）；初始为 https 时重定向不许降级到 http。
+func safeHTTPClient(allowHTTP bool, initialScheme string) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                  nil,
+			DialContext:            safeDialContext,
+			TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
+			TLSHandshakeTimeout:    15 * time.Second,
+			ResponseHeaderTimeout:  30 * time.Second,
+			ExpectContinueTimeout:  time.Second,
+			MaxIdleConns:           4,
+			IdleConnTimeout:        30 * time.Second,
+			MaxResponseHeaderBytes: 64 << 10,
+			ForceAttemptHTTP2:      true,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if req.URL.User != nil {
+				return errors.New("redirect to url with embedded credentials not allowed")
+			}
+			switch req.URL.Scheme {
+			case "https":
+			case "http":
+				if !allowHTTP || initialScheme == "https" {
+					return errors.New("redirect to http not allowed")
+				}
+			default:
+				return errors.New("redirect scheme not allowed")
+			}
+			return validateDownloadHost(req.URL.Hostname())
+		},
+	}
+}
+
+func sanitizeDownloadURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.User = nil
+	return u.String()
+}
+
+func validateDownloadDest(dest, exeDir, exePath string) error {
+	rel, err := filepath.Rel(exeDir, dest)
+	if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
+		return errors.New("path must be inside exe directory")
+	}
+	if exePath != "" && filepath.Clean(dest) == filepath.Clean(exePath) {
+		return errors.New("path must not overwrite exe")
+	}
+	base := strings.ToLower(filepath.Base(dest))
+	if base == "token" || base == "tailscale.json" || base == "ui-token" ||
+		base == "agent.lock" || base == "setup-code.txt" || base == "hostname" {
+		return errors.New("path must not overwrite agent state")
+	}
+	// 符号链接落盘面：dest 本身是链接、或任一已存在父目录是链接
+	// 指向 exe 目录外时，词法路径在目录内、真实落盘却在目录外
+	// （可覆盖任意文件），必须拒绝。父目录尚不存在的部分逐级上溯
+	// 到最近已存在祖先解析真实路径后再查包含关系。
+	if fi, err := os.Lstat(dest); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return errors.New("path must not be a symlink")
+	}
+	realExeDir, err := filepath.EvalSymlinks(exeDir)
+	if err != nil {
+		realExeDir = filepath.Clean(exeDir)
+	}
+	ancestor := filepath.Dir(dest)
+	suffix := []string{filepath.Base(dest)}
+	for {
+		if real, err := filepath.EvalSymlinks(ancestor); err == nil {
+			realDest := filepath.Join(append([]string{real}, suffix...)...)
+			rel, err := filepath.Rel(realExeDir, realDest)
+			if err != nil || rel == "." || rel == ".." ||
+				strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return errors.New("path must be inside exe directory (symlink escape)")
+			}
+			if exePath != "" {
+				if realExe, err := filepath.EvalSymlinks(exePath); err == nil && realDest == realExe {
+					return errors.New("path must not overwrite exe")
+				}
+			}
+			break
+		}
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			break
+		}
+		suffix = append([]string{filepath.Base(ancestor)}, suffix...)
+		ancestor = parent
+	}
+	return nil
+}
+
+// createPartFile 独占创建 .part 临时文件：残留 .part（上次崩溃）先
+// 清掉，但若它是符号链接只删链接本身、绝不跟随写入目标；O_EXCL
+// 保证不会写进别人预置的文件。
+func createPartFile(part string) (*os.File, error) {
+	if fi, err := os.Lstat(part); err == nil {
+		if fi.IsDir() {
+			return nil, fmt.Errorf("part path is a directory: %s", part)
+		}
+		if err := os.Remove(part); err != nil {
+			return nil, err
+		}
+	}
+	return os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+}
 
 func downloadStatus() downloadState {
 	downloadMu.Lock()
@@ -117,14 +319,18 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: url required", http.StatusBadRequest)
 		return
 	}
-	if !strings.HasPrefix(req.URL, "http://") && !strings.HasPrefix(req.URL, "https://") {
-		http.Error(w, "bad request: only http/https url", http.StatusBadRequest)
+	if err := validateDownloadURL(req.URL); err != nil {
+		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	if req.SHA256 == "" {
 		req.SHA256 = req.AltSHA
 	}
 	req.SHA256 = strings.ToLower(strings.TrimSpace(req.SHA256))
+	if req.SHA256 == "" {
+		http.Error(w, "bad request: sha256 required", http.StatusBadRequest)
+		return
+	}
 	if req.SHA256 != "" {
 		if b, err := hex.DecodeString(req.SHA256); err != nil || len(b) != 32 {
 			http.Error(w, "bad request: invalid sha256", http.StatusBadRequest)
@@ -142,10 +348,15 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: path required", http.StatusBadRequest)
 		return
 	}
+	exePath, _ := os.Executable()
+	exeDir := filepath.Dir(exePath)
 	if !filepath.IsAbs(dest) {
-		if exe, err := os.Executable(); err == nil {
-			dest = filepath.Join(filepath.Dir(exe), dest)
-		}
+		dest = filepath.Join(exeDir, dest)
+	}
+	dest = filepath.Clean(dest)
+	if err := validateDownloadDest(dest, exeDir, exePath); err != nil {
+		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		return
 	}
 	downloadMu.Lock()
 	if downloadSt.State == "running" {
@@ -170,16 +381,28 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	downloadCancel = cancel
 	downloadCancelReason = ""
-	downloadSt = downloadState{State: "running", URL: req.URL, Path: dest}
+	downloadGen++
+	gen := downloadGen
+	downloadSt = downloadState{State: "running", URL: sanitizeDownloadURL(req.URL), Path: dest}
+	paused := !remoteIsEnabled()
+	if paused {
+		// 暂停发生在 guardRemote 检查之后、注册之前：暂停的取消
+		// 没赶上本次注册，必须自取消，绝不在暂停状态下启动下载。
+		downloadCancelReason = "paused"
+	}
 	downloadMu.Unlock()
-	go runDownload(ctx, cancel, req.URL, req.SHA256, dest)
+	if paused {
+		cancel()
+	}
+	go runDownload(ctx, cancel, gen, req.URL, req.SHA256, dest)
 	writeJSON(w, map[string]any{"ok": true, "download": downloadStatus()})
 }
 
 type countingWriter struct {
 	w      io.Writer
 	total  int64 // 预期总大小，<=0 表示未知
-	done   int64
+	done   atomic.Int64
+	gen    int64
 	last   time.Time
 	cancel context.CancelFunc
 }
@@ -190,42 +413,55 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 		return 0, errors.New("remote control paused by customer")
 	}
 	n, err := c.w.Write(p)
-	c.done += int64(n)
+	done := c.done.Add(int64(n))
 	if time.Since(c.last) > 500*time.Millisecond {
 		c.last = time.Now()
 		downloadMu.Lock()
-		downloadSt.Downloaded = c.done
-		if c.total > 0 {
-			downloadSt.Percent = int(c.done * 100 / c.total)
+		// 代际校验：旧下载的进度绝不能串写到新下载的状态上。
+		if downloadGen == c.gen && downloadSt.State == "running" {
+			downloadSt.Downloaded = done
+			if c.total > 0 {
+				pct := int(done * 100 / c.total)
+				if pct > 100 {
+					pct = 100
+				}
+				downloadSt.Percent = pct
+			}
 		}
 		downloadMu.Unlock()
 	}
 	return n, err
 }
 
-func runDownload(ctx context.Context, cancel context.CancelFunc, url, expectSHA, dest string) {
+func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url, expectSHA, dest string) {
 	defer func() {
 		cancel()
 		downloadMu.Lock()
-		downloadCancel = nil
-		downloadCancelReason = ""
+		if downloadGen == gen {
+			downloadCancel = nil
+			downloadCancelReason = ""
+		}
 		downloadMu.Unlock()
 	}()
 	fail := func(err error, written, total int64) {
 		downloadMu.Lock()
+		if downloadGen != gen {
+			downloadMu.Unlock()
+			return // 已有新下载接管状态，旧 goroutine 不得串写
+		}
 		reason := downloadCancelReason
 		downloadMu.Unlock()
 		if reason == "paused" || !remoteIsEnabled() {
-			setDownload(downloadState{State: "cancelled", URL: url, Path: dest, Downloaded: written, Total: total, Error: "已由您暂停并取消下载"})
+			setDownload(downloadState{State: "cancelled", URL: sanitizeDownloadURL(url), Path: dest, Downloaded: written, Total: total, Error: "已由您暂停并取消下载"})
 			addOp("已暂停取消下载：" + filepath.Base(dest))
 			return
 		}
 		if reason == "cancelled" {
-			setDownload(downloadState{State: "cancelled", URL: url, Path: dest, Downloaded: written, Total: total, Error: "客服已取消下载"})
+			setDownload(downloadState{State: "cancelled", URL: sanitizeDownloadURL(url), Path: dest, Downloaded: written, Total: total, Error: "客服已取消下载"})
 			addOp("已取消文件下载：" + filepath.Base(dest))
 			return
 		}
-		setDownload(downloadState{State: "error", URL: url, Path: dest, Downloaded: written, Total: total, Error: err.Error()})
+		setDownload(downloadState{State: "error", URL: sanitizeDownloadURL(url), Path: dest, Downloaded: written, Total: total, Error: err.Error()})
 		addOp("文件下载失败：" + filepath.Base(dest))
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
@@ -237,7 +473,7 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, url, expectSHA,
 		fail(err, 0, 0)
 		return
 	}
-	client := &http.Client{}
+	client := safeHTTPClient(false, "https")
 	resp, err := client.Do(req)
 	if err != nil {
 		fail(err, 0, 0)
@@ -248,41 +484,98 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, url, expectSHA,
 		fail(fmt.Errorf("http status %d", resp.StatusCode), 0, 0)
 		return
 	}
+	total := resp.ContentLength
+	if total < 0 {
+		total = 0 // 未知大小统一报 0，不把 -1 漏给界面/调用方
+	}
 	part := dest + ".part"
-	f, err := os.Create(part)
+	f, err := createPartFile(part)
 	if err != nil {
-		fail(err, 0, resp.ContentLength)
+		fail(err, 0, total)
+		return
+	}
+	if resp.ContentLength > maxDownloadBytes {
+		f.Close()
+		os.Remove(part)
+		fail(errors.New("download too large"), 0, total)
 		return
 	}
 	h := sha256.New()
-	cw := &countingWriter{w: io.MultiWriter(f, h), total: resp.ContentLength, cancel: cancel}
+	cw := &countingWriter{w: io.MultiWriter(f, h), total: total, gen: gen, cancel: cancel}
 	downloadMu.Lock()
-	downloadSt.Total = resp.ContentLength
+	if downloadGen == gen {
+		downloadSt.Total = total
+	}
 	downloadMu.Unlock()
-	_, copyErr := io.Copy(cw, resp.Body)
+	// 停滞看门狗：连接挂住但不传数据时，2 小时总超时太久；
+	// 连续 5 分钟无新数据即取消，避免下载槽被僵尸连接长期占用。
+	stallDone := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		lastDone := int64(-1)
+		lastProgress := time.Now()
+		for {
+			select {
+			case <-stallDone:
+				return
+			case now := <-ticker.C:
+				if d := cw.done.Load(); d != lastDone {
+					lastDone, lastProgress = d, now
+				} else if now.Sub(lastProgress) > 5*time.Minute {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	_, copyErr := io.Copy(cw, io.LimitReader(resp.Body, maxDownloadBytes+1))
+	close(stallDone)
+	doneBytes := cw.done.Load()
+	if copyErr == nil && doneBytes > maxDownloadBytes {
+		copyErr = errors.New("download too large")
+	}
 	closeErr := f.Close()
 	if copyErr != nil {
 		os.Remove(part)
-		fail(copyErr, cw.done, resp.ContentLength)
+		fail(copyErr, doneBytes, total)
 		return
 	}
 	if closeErr != nil {
 		os.Remove(part)
-		fail(closeErr, cw.done, resp.ContentLength)
+		fail(closeErr, doneBytes, total)
 		return
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	if expectSHA != "" && sum != expectSHA {
 		os.Remove(part)
-		fail(fmt.Errorf("sha256 mismatch: got %s want %s", sum, expectSHA), cw.done, resp.ContentLength)
+		fail(fmt.Errorf("sha256 mismatch: got %s want %s", sum, expectSHA), doneBytes, total)
 		return
+	}
+	if !remoteIsEnabled() {
+		os.Remove(part)
+		fail(errors.New("remote control paused by customer"), doneBytes, total)
+		return
+	}
+	// 落盘前复检落盘面：下载期间父目录被换成符号链接时，
+	// rename 会跟随链接把文件落到 exe 目录外，必须拦下。
+	if exePath, err := os.Executable(); err == nil {
+		if err := validateDownloadDest(dest, filepath.Dir(exePath), exePath); err != nil {
+			os.Remove(part)
+			fail(err, doneBytes, total)
+			return
+		}
 	}
 	if err := os.Rename(part, dest); err != nil {
 		os.Remove(part)
-		fail(err, cw.done, resp.ContentLength)
+		fail(err, doneBytes, total)
 		return
 	}
-	setDownload(downloadState{State: "done", URL: url, Path: dest,
-		Downloaded: cw.done, Total: cw.done, Percent: 100, SHA256: sum})
+	downloadMu.Lock()
+	if downloadGen == gen {
+		downloadSt = downloadState{State: "done", URL: sanitizeDownloadURL(url), Path: dest,
+			Downloaded: doneBytes, Total: doneBytes, Percent: 100, SHA256: sum}
+	}
+	downloadMu.Unlock()
 	addOp("文件下载完成：" + filepath.Base(dest))
 }

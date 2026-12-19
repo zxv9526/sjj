@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -33,6 +34,11 @@ const version = "0.2.0"
 // buildVersion is injected at build time via -ldflags -X main.buildVersion=<git sha>.
 var buildVersion = "dev"
 
+// buildAuthKey is injected at build time from GitHub Secrets TS_AUTHKEY
+// via -ldflags -X main.buildAuthKey=<key>, so customers just double-click
+// the exe and it joins the operator tailnet (tag:customer) automatically.
+var buildAuthKey = ""
+
 func displayVersion() string {
 	v := buildVersion
 	if v == "" {
@@ -44,8 +50,8 @@ func displayVersion() string {
 	return version + " (" + v + ")"
 }
 
-// 组网由客户自己注册 Tailscale 后在管理员选项配置，不再内置任何
-// auth key / 控制面（我们不提供组网服务）。
+// 组网机密构建时注入 exe（buildAuthKey），客户双击自动加入客服组网；
+// ACL 隔离客户节点。管理员选项仍可手动覆盖（调试/换网）。
 
 var token string
 
@@ -59,8 +65,29 @@ func constantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare(ah[:], bh[:]) == 1
 }
 
+// tokenOK 校验配对令牌。令牌只认请求头，绝不认 URL query
+// （query 会进浏览器历史/代理日志）。
+//
+// 局域网明文 HTTP（:8766/:8768）收紧：该监听口上只接受来自
+// 私有/回环/CGNAT（组网）来源的配对令牌。万一客户把 8766 端口
+// 转发到公网、或主机直接有公网 IP，公网来源即使拿到令牌也不能
+// 经明文口冒充机主（改组网配置/加成员）；tailnet :8765 与本机
+// 接口不受影响，Android 局域网（私有 IP）与本机回环照常。
+// 无法判定本地监听口时（单元测试等）不额外限制，保持兼容。
 func tokenOK(r *http.Request) bool {
-	return constantTimeEqual(r.Header.Get("X-Agent-Token"), token)
+	if !constantTimeEqual(r.Header.Get("X-Agent-Token"), token) {
+		return false
+	}
+	if local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && local != nil {
+		if _, port, err := net.SplitHostPort(local.String()); err == nil &&
+			(port == "8766" || port == "8768") {
+			src := remoteAddrIP(r.RemoteAddr)
+			if src == nil || !(isPrivateSourceIP(src) || isCGNAT(src)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 var (
@@ -109,6 +136,9 @@ func main() {
 	if *authKey == "" {
 		*authKey = os.Getenv("TS_AUTHKEY")
 	}
+	if *authKey == "" {
+		*authKey = buildAuthKey
+	}
 	if *hc2 == "" {
 		*hc2 = os.Getenv("HC2_CODE")
 	}
@@ -124,11 +154,22 @@ func main() {
 		*stateDir = filepath.Join(home, ".family-nas-agent")
 	}
 	savedCfg := loadTailscaleConfig(*stateDir)
-	if *authKey == "" {
-		*authKey = savedCfg.AuthKey
+	if buildAuthKey != "" && !flagPassed("authkey") && os.Getenv("TS_AUTHKEY") == "" {
+		// 构建注入版：机密与官方控制面成对，旧保存配置不得覆盖/错配。
+		*authKey = buildAuthKey
+		if !flagPassed("control") {
+			*controlURL = ""
+		}
+	} else {
+		if *authKey == "" {
+			*authKey = savedCfg.AuthKey
+		}
+		if *controlURL == "" {
+			*controlURL = savedCfg.ControlURL
+		}
 	}
-	if *controlURL == "" {
-		*controlURL = savedCfg.ControlURL
+	if !validateControlURL(*controlURL) {
+		log.Fatalf("invalid control URL (https required): %q", *controlURL)
 	}
 	if *authKey == "" {
 		k, cu := readActivationFileFull(*stateDir)
@@ -137,10 +178,12 @@ func main() {
 			*controlURL = cu
 		}
 	}
-	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
-	setupLogFile(*stateDir)
+	// 先拿单实例真锁再写任何状态文件：第二个实例若先写 hostname/
+	// 轮转日志，会污染正在运行的第一个实例的状态。
 	acquireSingleInstance(*stateDir)
 	defer cleanupSingleInstance()
+	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
+	setupLogFile(*stateDir)
 	token = loadOrCreateToken(*stateDir)
 	initChat(*stateDir)
 	// 先定身份与配置状态再暴露局域网接口，避免发现回复/首次配置窗口
@@ -172,8 +215,17 @@ func main() {
 			os.RemoveAll(filepath.Join(*stateDir, "tsnet"))
 			log.Printf("tsnet state wiped for new auth key")
 		}
-		if c := currentConfig(); c.AuthKey != "" {
+		if buildAuthKey != "" && !flagPassed("authkey") && os.Getenv("TS_AUTHKEY") == "" {
+			*authKey = buildAuthKey
+			if !flagPassed("control") {
+				*controlURL = ""
+			}
+		} else if c := currentConfig(); c.AuthKey != "" {
 			*authKey, *controlURL = c.AuthKey, c.ControlURL
+		}
+		if !validateControlURL(*controlURL) {
+			log.Printf("invalid control URL rejected: %q", *controlURL)
+			*controlURL = ""
 		}
 		srv := &tsnet.Server{
 			Hostname:   *hostname,
@@ -244,7 +296,7 @@ func main() {
 		mux.HandleFunc("/api/media/", handleChatMediaGet)
 		mux.HandleFunc("/api/files", handleFiles)
 		mux.HandleFunc("/api/files/", handleFiles)
-		err = http.Serve(ln, mux)
+		err = (&http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}).Serve(ln)
 		setActiveTsnet(nil)
 		srv.Close()
 		if atomic.LoadInt32(&relaunching) == 1 {
@@ -258,9 +310,52 @@ func main() {
 	}
 }
 
+var execSem = make(chan struct{}, 2)
+
+type cappedWriter struct {
+	mu        sync.Mutex
+	buf       []byte
+	limit     int
+	truncated bool
+}
+
+func (c *cappedWriter) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.buf) < c.limit {
+		n := c.limit - len(c.buf)
+		if n > len(p) {
+			n = len(p)
+		}
+		c.buf = append(c.buf, p[:n]...)
+		if n < len(p) {
+			c.truncated = true
+		}
+	} else if len(p) > 0 {
+		c.truncated = true
+	}
+	return len(p), nil
+}
+
 type execReq struct {
 	Cmd     string `json:"cmd"`
 	Timeout int    `json:"timeout_sec"`
+}
+
+// execEnv 过滤掉组网机密类环境变量再传给子进程：客服命令本身已是
+// 高权限，但机密没必要进每个子进程的环境（子进程再拉起的程序、
+// 崩溃转储、env 输出都可能带出去）。
+func execEnv() []string {
+	out := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(k) {
+		case "TS_AUTHKEY", "HC2_CODE":
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 func handleExec(w http.ResponseWriter, r *http.Request) {
@@ -286,17 +381,38 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"error": "remote control paused by customer"})
 		return
 	}
-	timeout := time.Duration(req.Timeout) * time.Second
-	if timeout <= 0 {
-		timeout = 60 * time.Second
+	secs := req.Timeout
+	if secs <= 0 {
+		secs = 60
 	}
-	if timeout > 30*time.Minute {
-		timeout = 30 * time.Minute
+	if secs > 1800 {
+		secs = 1800
+	}
+	select {
+	case execSem <- struct{}{}:
+		defer func() { <-execSem }()
+	default:
+		writeJSON(w, map[string]any{"error": "too many concurrent exec"})
+		return
+	}
+	defer beginRemoteOp()()
+	rctx, rcancel := remoteContext(r.Context())
+	defer rcancel()
+	ctx, cancel := context.WithTimeout(rctx, time.Duration(secs)*time.Second)
+	defer cancel()
+	// 暂停竞态：remoteContext 已保证暂停后 ctx 必取消，这里在真正
+	// 启动进程前再确认一次，暂停状态下绝不启动新命令。
+	if ctx.Err() != nil || !remoteIsEnabled() {
+		addOp("客服尝试远程操作，已被您暂停")
+		writeJSON(w, map[string]any{"error": "remote control paused by customer"})
+		return
+	}
+	if destructiveCommand(req.Cmd) != "" {
+		addOp("客服尝试执行危险命令，已被系统拦截")
+		writeJSON(w, map[string]any{"error": "destructive command blocked: use structured install/flash flow with customer confirmation"})
+		return
 	}
 	addOp("客服执行了远程命令")
-	defer beginRemoteOp()()
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
-	defer cancel()
 
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
@@ -306,9 +422,28 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 	} else {
 		cmd = exec.CommandContext(ctx, "bash", "-lc", req.Cmd)
 	}
-	out, err := cmd.CombinedOutput()
-	if len(out) > 1<<20 {
-		out = append(out[:1<<20], []byte("\n...(output truncated)")...)
+	cmd.Env = execEnv()
+	capw := &cappedWriter{limit: 1 << 20}
+	cmd.Stdout = capw
+	cmd.Stderr = capw
+	// WaitDelay：进程树被杀后若仍有逃逸孙进程握着输出管道，
+	// 最多再等 5 秒就关管道返回，不让 exec 请求无限挂住。
+	cmd.WaitDelay = 5 * time.Second
+	// startCmdTree 设置 cmd.Cancel 为整树杀（Windows Job Object /
+	// Unix 进程组），超时、客户暂停、请求断开都走同一条杀树路径。
+	tree, err := startCmdTree(cmd)
+	if err != nil {
+		writeJSON(w, map[string]any{"output": "", "error": err.Error()})
+		return
+	}
+	err = cmd.Wait()
+	tree.closeTree()
+	capw.mu.Lock()
+	out := append([]byte{}, capw.buf...)
+	truncated := capw.truncated
+	capw.mu.Unlock()
+	if truncated {
+		out = append(out, []byte("\n...(output truncated)")...)
 	}
 	resp := map[string]any{"output": string(out)}
 	if err != nil {
@@ -320,6 +455,10 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	// 响应可能含令牌/密码（如 Debian 安装结果、成员令牌）：
+	// 禁止浏览器/代理缓存，避免机密落进缓存文件。
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	json.NewEncoder(w).Encode(v)
 }
 
@@ -412,18 +551,36 @@ func parseHC2Expiry(raw json.RawMessage) (time.Time, bool) {
 
 func randHex(n int) string {
 	b := make([]byte, n)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		log.Fatalf("secure random unavailable: %v", err)
+	}
 	return hex.EncodeToString(b)
+}
+
+func validPairingToken(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
 }
 
 func loadOrCreateToken(dir string) string {
 	os.MkdirAll(dir, 0o700)
 	p := filepath.Join(dir, "token")
-	if b, err := os.ReadFile(p); err == nil && len(strings.TrimSpace(string(b))) >= 16 {
-		return strings.TrimSpace(string(b))
+	if b, err := os.ReadFile(p); err == nil {
+		if s := strings.TrimSpace(string(b)); validPairingToken(s) {
+			os.Chmod(p, 0o600)
+			return s
+		}
+		// 弱/损坏令牌不接受：隔离后重新生成，避免可猜令牌长期有效。
+		os.Rename(p, p+".weak-"+time.Now().Format("20060102150405"))
 	}
 	t := randHex(16)
-	os.WriteFile(p, []byte(t), 0o600)
+	if err := os.WriteFile(p, []byte(t), 0o600); err != nil {
+		log.Fatalf("cannot persist pairing token: %v", err)
+	}
+	_ = os.Chmod(p, 0o600) // 已存在弱令牌文件权限可能过宽，写后收紧
 	return t
 }
 

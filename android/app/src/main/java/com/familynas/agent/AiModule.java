@@ -174,6 +174,7 @@ abstract class AiModule extends SettingsModule {
     }
 
     protected void askAi(String question) {
+        if (question == null || aiMsgList == null) return;
         if (aiBusy) {
             Toast.makeText(this, "AI 正在回答，稍等一下", Toast.LENGTH_SHORT).show();
             return;
@@ -187,7 +188,7 @@ abstract class AiModule extends SettingsModule {
         aiBusy = true;
         addAiBubble("思考中…", false);
         final int thinkingIdx = aiMsgList.getChildCount() - 1;
-        io.execute(() -> {
+        ioExecute(() -> {
             String answer;
             try {
                 answer = onlineAnswer(url, question);
@@ -219,28 +220,31 @@ abstract class AiModule extends SettingsModule {
         msgs.put(new JSONObject().put("role", "user").put("content", question));
         body.put("messages", msgs);
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(8000);
-        c.setReadTimeout(30000);
-        c.setRequestMethod("POST");
-        c.setDoOutput(true);
-        c.setRequestProperty("Content-Type", "application/json");
-        String key = pref(KEY_AI_KEY);
-        if (!key.isEmpty()) c.setRequestProperty("Authorization", "Bearer " + key);
-        try (OutputStream os = c.getOutputStream()) {
-            os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+        try {
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(30000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            String key = pref(KEY_AI_KEY);
+            if (!key.isEmpty()) c.setRequestProperty("Authorization", "Bearer " + key);
+            try (OutputStream os = c.getOutputStream()) {
+                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            int code = c.getResponseCode();
+            java.io.InputStream in = code >= 200 && code < 300
+                    ? c.getInputStream() : c.getErrorStream();
+            String resp = in == null ? ""
+                    : new String(readAllBytesCompat(in), StandardCharsets.UTF_8);
+            if (code < 200 || code >= 300) throw new Exception("http " + code);
+            JSONObject j = new JSONObject(resp);
+            String content = j.getJSONArray("choices").getJSONObject(0)
+                    .getJSONObject("message").getString("content").trim();
+            if (content.isEmpty()) throw new Exception("empty answer");
+            return content;
+        } finally {
+            c.disconnect();
         }
-        int code = c.getResponseCode();
-        java.io.InputStream in = code >= 200 && code < 300
-                ? c.getInputStream() : c.getErrorStream();
-        String resp = in == null ? ""
-                : new String(readAllBytesCompat(in), StandardCharsets.UTF_8);
-        c.disconnect();
-        if (code < 200 || code >= 300) throw new Exception("http " + code);
-        JSONObject j = new JSONObject(resp);
-        String content = j.getJSONArray("choices").getJSONObject(0)
-                .getJSONObject("message").getString("content").trim();
-        if (content.isEmpty()) throw new Exception("empty answer");
-        return content;
     }
 
     protected void showAiConfig() {
@@ -261,7 +265,7 @@ abstract class AiModule extends SettingsModule {
                     SharedPreferences.Editor e =
                             getSharedPreferences(PREFS, MODE_PRIVATE).edit();
                     e.putString(KEY_AI_URL, urlIn.getText().toString().trim());
-                    e.putString(KEY_AI_KEY, keyIn.getText().toString().trim());
+                    putSecret(e, KEY_AI_KEY, keyIn.getText().toString().trim());
                     e.putString(KEY_AI_MODEL, modelIn.getText().toString().trim());
                     e.apply();
                     refreshAiStatus();
@@ -394,6 +398,7 @@ abstract class AiModule extends SettingsModule {
 
     /** 简单四则运算：只认数字和 + - * / ( ) %，其余不算。 */
     protected String tryCalc(String q) {
+        if (q == null || q.length() > 100) return null; // 防超长表达式递归爆栈
         String expr = q.replaceAll("[=＝？?。\\s]", "")
                 .replace("×", "*").replace("÷", "/")
                 .replace("加", "+").replace("减", "-")

@@ -3,19 +3,42 @@
 set -eu
 cd "$(dirname "$0")"
 [ -f .env ] || { echo "缺少 deploy/.env：请复制 .env.example 并设置强密码" >&2; exit 1; }
-# 只读取需要的键，不执行 .env 内容
-get() { sed -n "s/^$1=//p" .env | tail -n 1 | tr -d '\r'; }
+# .env 含明文密码，权限必须 600（stat 在 GNU/BusyBox 上格式不同，取不到就跳过）
+perm="$(stat -c %a .env 2>/dev/null || stat -f %Lp .env 2>/dev/null || echo '')"
+case "$perm" in
+  ''|600|400) ;;
+  *) echo "deploy/.env 权限为 $perm，请先 chmod 600 deploy/.env" >&2; exit 1 ;;
+esac
+# 只读取需要的键，不执行 .env 内容；同名键重复时 compose 取值不确定，直接拒绝
+get() {
+  count="$(grep -c "^$1=" .env || true)"
+  [ "$count" -le 1 ] || { echo "$1 在 .env 里重复出现 $count 次，请只保留一行" >&2; exit 1; }
+  sed -n "s/^$1=//p" .env | tr -d '\r'
+}
 check() {
   name="$1"; value="$2"
   [ -n "$value" ] || { echo "$name 未设置" >&2; exit 1; }
   [ "${#value}" -ge 16 ] || { echo "$name 至少 16 位" >&2; exit 1; }
-  case "$value" in *请改*|*ChangeMe*|*change-me*|*password*) echo "$name 不能用示例/弱密码" >&2; exit 1;; esac
+  # $ # 引号 反斜杠 空格会被 compose 插值/注释/转义改掉，实际密码与填写不一致，禁用
+  case "$value" in
+    *'$'*|*'#'*|*'"'*|*"'"*|*'\'*|*' '*)
+      echo "$name 不能含 \$ # 引号 反斜杠 空格（会被 docker compose 改写）" >&2; exit 1 ;;
+  esac
+  lower="$(printf '%s' "$value" | tr 'A-Z' 'a-z')"
+  case "$lower" in *请改*|*changeme*|*change-me*|*password*|*qwerty*|*123456*)
+    echo "$name 不能用示例/弱密码" >&2; exit 1;; esac
   printf '%s' "$value" | grep -q '[a-z]' && printf '%s' "$value" | grep -q '[A-Z]' && printf '%s' "$value" | grep -q '[0-9]' || { echo "$name 需同时包含大写、小写字母和数字" >&2; exit 1; }
   printf '%s' "$value" | grep -q '[^A-Za-z0-9]' || { echo "$name 需包含符号" >&2; exit 1; }
   [ "$(printf '%s' "$value" | fold -w1 | sort -u | wc -l)" -ge 8 ] || { echo "$name 不同字符太少" >&2; exit 1; }
 }
-smb="$(get NAS_SMB_PASS)"; db="$(get IMMICH_DB_PASSWORD)"
+smb="$(get NAS_SMB_PASS)"; db="$(get IMMICH_DB_PASSWORD)"; user="$(get NAS_SMB_USER)"
 check NAS_SMB_PASS "$smb"
 check IMMICH_DB_PASSWORD "$db"
 [ "$smb" != "$db" ] || { echo "NAS_SMB_PASS 与 IMMICH_DB_PASSWORD 不能相同" >&2; exit 1; }
+if [ -n "$user" ]; then
+  case "$user" in
+    root|admin|administrator) echo "NAS_SMB_USER 不要用 $user" >&2; exit 1 ;;
+    *[!a-z0-9_-]*|[0-9-]*) echo "NAS_SMB_USER 只能用小写字母/数字/下划线/连字符且不以数字或连字符开头" >&2; exit 1 ;;
+  esac
+fi
 echo ".env 密码强度校验通过"

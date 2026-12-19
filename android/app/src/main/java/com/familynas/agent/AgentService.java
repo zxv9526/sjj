@@ -11,23 +11,49 @@ import android.os.Build;
 import android.os.IBinder;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 
+/**
+ * 本机 agent（jniLibs 里的 libnasagent.so）的前台服务。
+ *
+ * 状态一致性约定（通知不许假装 running）：
+ * - 启动失败（缺组件/exec 失败）：通知改成失败原因、撤前台、停服务；
+ * - agent 进程意外退出：通知改成已退出+原因、撤前台、停服务；
+ * - 用户主动停止：撤通知、停服务。
+ *
+ * App 进程被杀后服务 START_STICKY 重启时，旧 agent 子进程可能还活着：
+ * 启动时先按 pid 文件接管存活的旧进程（校验 /proc/<pid>/cmdline），
+ * 不再重复拉起第二个 agent 抢端口；接管的进程用轮询线程监视其退出。
+ */
 public class AgentService extends Service {
     public static final String ACTION_START = "com.familynas.agent.START";
     public static final String ACTION_STOP = "com.familynas.agent.STOP";
     private static final String CHANNEL_ID = "agent";
-    private static Process process;
+    private static final int NOTIFICATION_ID = 1;
+
+    private static volatile Process process;
+    private static volatile int adoptedPid;
     private static volatile String lastError = "";
     private static volatile boolean stopping;
 
     public static boolean isRunning() {
-        return process != null && process.isAlive();
+        Process p = process;
+        if (p != null && p.isAlive()) return true;
+        int pid = adoptedPid;
+        return pid > 0 && pidAlive(pid);
     }
 
-    /** 最近一次启动失败原因（界面展示用），成功启动后清空。 */
+    /** 最近一次启动失败/退出原因（界面展示用），成功启动后清空。 */
     public static String lastError() {
         return lastError;
+    }
+
+    private static String firstAbi() {
+        String[] abis = Build.SUPPORTED_ABIS;
+        return abis != null && abis.length > 0 ? abis[0] : "unknown";
     }
 
     @Override
@@ -38,17 +64,26 @@ public class AgentService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            stopping = true;
             stopAgent();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }
-        startForegroundWithNotification();
-        startAgent();
+        // 先进前台（系统要求 startForegroundService 后尽快调用），
+        // 启动结果出来后立刻按真实状态刷新/撤销通知
+        startForegroundWithNotification(buildNotification(
+                "家庭 NAS 助手运行中",
+                "保持运行，客服才能远程检测。点此打开界面。", true));
+        if (!startAgent()) {
+            failAndStop();
+            return START_NOT_STICKY;
+        }
         return START_STICKY;
     }
 
-    private void startForegroundWithNotification() {
+    private Notification buildNotification(String title, String text,
+                                           boolean ongoing) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
             nm.createNotificationChannel(new NotificationChannel(
@@ -57,35 +92,74 @@ public class AgentService extends Service {
         Intent open = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification n = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("家庭 NAS 助手运行中")
-                .setContentText("保持运行，客服才能远程检测。点此打开界面。")
+        return new Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(new Notification.BigTextStyle().bigText(text))
                 .setSmallIcon(android.R.drawable.stat_sys_upload_done)
                 .setContentIntent(pi)
-                .setOngoing(true)
+                .setOngoing(ongoing)
+                .setAutoCancel(!ongoing)
                 .build();
+    }
+
+    private void startForegroundWithNotification(Notification n) {
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            startForeground(NOTIFICATION_ID, n,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } else {
-            startForeground(1, n);
+            startForeground(NOTIFICATION_ID, n);
         }
     }
 
-    private void startAgent() {
-        if (isRunning()) return;
+    /**
+     * agent 没跑起来/已退出：通知改成真实状态（可划掉），撤前台并停服务，
+     * 不留一个写着“运行中”的假通知和空转的前台服务。
+     */
+    private void failAndStop() {
+        String err = lastError;
+        Notification n = buildNotification(
+                "家庭 NAS 助手已停止",
+                err.isEmpty() ? "本机组网服务未运行，点此打开界面重新启动。"
+                        : err + "。点此打开界面处理。",
+                false);
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) nm.notify(NOTIFICATION_ID, n);
+        stopForeground(STOP_FOREGROUND_DETACH);
+        stopSelf();
+    }
+
+    /** 返回 agent 是否在运行（新拉起或接管旧进程）。 */
+    private synchronized boolean startAgent() {
+        if (isRunning()) {
+            lastError = "";
+            return true;
+        }
+        process = null;
+        adoptedPid = 0;
         stopping = false;
         lastError = "";
+
+        // 接管 App 进程重启前还活着的旧 agent，避免双开抢 18090/18091 端口
+        int oldPid = readPidFile();
+        if (oldPid > 0 && pidAlive(oldPid)) {
+            adoptedPid = oldPid;
+            watchAdopted(oldPid);
+            return true;
+        }
+
         File bin = new File(getApplicationInfo().nativeLibraryDir, "libnasagent.so");
         if (!bin.exists()) {
             // 常见原因：APK 里没有本机 CPU 架构的 agent（如 x86_64 模拟器装了只有 arm64 的包）
             lastError = "缺少本机架构的 agent 组件（"
-                    + android.os.Build.SUPPORTED_ABIS[0] + "），请安装完整版 APK";
-            return;
+                    + firstAbi() + "），请安装完整版 APK";
+            return false;
         }
         File state = new File(getFilesDir(), "agent-state");
         //noinspection ResultOfMethodCallIgnored
         state.mkdirs();
         try {
+            //noinspection ResultOfMethodCallIgnored
             bin.setExecutable(true, false);
             ProcessBuilder pb = new ProcessBuilder(bin.getAbsolutePath(),
                     "-state", state.getAbsolutePath(), "-uiport", "18090");
@@ -93,42 +167,136 @@ public class AgentService extends Service {
             pb.environment().put("HOME", getFilesDir().getAbsolutePath());
             pb.redirectErrorStream(true);
             pb.redirectOutput(new File(getFilesDir(), "agent.log"));
-            process = pb.start();
-            final Process p = process;
-            // 进程秒退（如架构不匹配 exec format error）时记录原因，界面据此报错而不是一直“正在启动”
+            Process p = pb.start();
+            process = p;
+            writePidFile(processPid(p));
+            // 进程秒退（如架构不匹配 exec format error）时记录原因并同步通知，
+            // 界面/通知据此报错而不是一直“正在启动/运行中”
             new Thread(() -> {
                 try {
                     int code = p.waitFor();
-                    if (process == p) {
-                        process = null;
-                        if (!stopping && lastError.isEmpty()) {
-                            String tail = logTail();
-                            lastError = "agent 已退出（代码 " + code + "）"
-                                    + (tail.isEmpty() ? "，可能是架构不匹配或组件损坏，请重装完整版 APK"
-                                                      : "：" + tail);
+                    boolean unexpected;
+                    synchronized (AgentService.this) {
+                        unexpected = process == p && !stopping;
+                        if (process == p) {
+                            process = null;
+                            clearPidFile(processPid(p));
                         }
+                    }
+                    if (unexpected) {
+                        String tail = logTail();
+                        lastError = "agent 已退出（代码 " + code + "）"
+                                + (tail.isEmpty()
+                                        ? "，可能是架构不匹配或组件损坏，请重装完整版 APK"
+                                        : "：" + tail);
+                        failAndStop();
                     }
                 } catch (InterruptedException ignored) {
                 }
-            }).start();
+            }, "agent-watcher").start();
+            return true;
         } catch (IOException e) {
             process = null;
             lastError = "agent 启动失败：" + e.getMessage()
-                    + "（本机架构 " + android.os.Build.SUPPORTED_ABIS[0] + "）";
+                    + "（本机架构 " + firstAbi() + "）";
+            return false;
         }
     }
 
-    /** agent.log 最后几行（退出原因），供界面显示真错误而不是猜。 */
+    /** 接管的进程没有 waitFor，轮询 /proc 监视退出并同步通知。 */
+    private void watchAdopted(final int pid) {
+        new Thread(() -> {
+            while (!stopping && adoptedPid == pid && pidAlive(pid)) {
+                try {
+                    Thread.sleep(5000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+            boolean unexpected;
+            synchronized (AgentService.this) {
+                unexpected = adoptedPid == pid && !stopping;
+                if (adoptedPid == pid) {
+                    adoptedPid = 0;
+                    clearPidFile(pid);
+                }
+            }
+            if (unexpected) {
+                String tail = logTail();
+                lastError = "agent 已退出"
+                        + (tail.isEmpty() ? "" : "：" + tail);
+                failAndStop();
+            }
+        }, "agent-adopted-watcher").start();
+    }
+
+    /** Android 的 Process 没有 pid()（Java 9 API），反射读内部 pid 字段。 */
+    private static int processPid(Process p) {
+        try {
+            java.lang.reflect.Field f = p.getClass().getDeclaredField("pid");
+            f.setAccessible(true);
+            return f.getInt(p);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private File pidFile() {
+        return new File(getFilesDir(), "agent.pid");
+    }
+
+    private int readPidFile() {
+        try (FileInputStream in = new FileInputStream(pidFile())) {
+            byte[] buf = new byte[32];
+            int n = in.read(buf);
+            if (n <= 0) return 0;
+            return Integer.parseInt(
+                    new String(buf, 0, n, StandardCharsets.UTF_8).trim());
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private void writePidFile(int pid) {
+        try (FileOutputStream out = new FileOutputStream(pidFile())) {
+            out.write(String.valueOf(pid).getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void clearPidFile(int pid) {
+        if (readPidFile() == pid) {
+            //noinspection ResultOfMethodCallIgnored
+            pidFile().delete();
+        }
+    }
+
+    /** pid 存活且确实是本应用的 agent（防 pid 被系统复用给别的进程）。 */
+    private static boolean pidAlive(int pid) {
+        if (pid <= 0) return false;
+        try (FileInputStream in = new FileInputStream("/proc/" + pid + "/cmdline")) {
+            byte[] buf = new byte[512];
+            int n = in.read(buf);
+            if (n <= 0) return false;
+            String cmd = new String(buf, 0, n, StandardCharsets.UTF_8);
+            return cmd.contains("libnasagent.so");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** agent.log 最后几行（退出原因），供界面/通知显示真错误而不是猜。 */
     private String logTail() {
         try {
-            java.io.File f = new java.io.File(getFilesDir(), "agent.log");
+            File f = new File(getFilesDir(), "agent.log");
             if (!f.exists() || f.length() == 0) return "";
             byte[] buf = new byte[(int) Math.min(f.length(), 2048)];
-            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+            try (java.io.RandomAccessFile raf =
+                         new java.io.RandomAccessFile(f, "r")) {
                 raf.seek(f.length() - buf.length);
                 raf.readFully(buf);
             }
-            String[] lines = new String(buf, java.nio.charset.StandardCharsets.UTF_8)
+            String[] lines = new String(buf, StandardCharsets.UTF_8)
                     .trim().split("\n");
             return lines[lines.length - 1].trim();
         } catch (Exception e) {
@@ -136,16 +304,25 @@ public class AgentService extends Service {
         }
     }
 
-    private void stopAgent() {
-        stopping = true;
-        if (process != null) {
-            process.destroy();
-            process = null;
+    private synchronized void stopAgent() {
+        Process p = process;
+        process = null;
+        if (p != null) {
+            clearPidFile(processPid(p));
+            p.destroy();
+        }
+        int pid = adoptedPid;
+        adoptedPid = 0;
+        if (pid > 0) {
+            clearPidFile(pid);
+            // 接管的进程没有 Process 对象，同 uid 可直接发信号
+            android.os.Process.killProcess(pid);
         }
     }
 
     @Override
     public void onDestroy() {
+        stopping = true;
         stopAgent();
         super.onDestroy();
     }

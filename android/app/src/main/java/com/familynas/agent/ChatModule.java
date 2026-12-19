@@ -238,6 +238,7 @@ abstract class ChatModule extends CallModule {
     }
 
     protected void addSystemMsg(String s) {
+        if (msgList == null) return;
         TextView t = text(s, 13, Color.WHITE, false);
         t.setGravity(Gravity.CENTER);
         t.setBackground(roundBg(Color.parseColor("#C9C9C9"), 6));
@@ -268,7 +269,7 @@ abstract class ChatModule extends CallModule {
         }
     }
 
-    /** 返回状态 TextView（仅自己消息），供发送中/已发送/失败更新。 */
+    /** 兼容旧调用：建一条本机条目并渲染，返回状态 TextView。 */
     protected TextView addBubble(String name, String body, boolean mine) {
         return addBubble(name, body, mine, System.currentTimeMillis());
     }
@@ -279,6 +280,26 @@ abstract class ChatModule extends CallModule {
 
     protected TextView addBubble(String name, String body, boolean mine, long ms,
                                Runnable onBubbleClick) {
+        ChatEntry e = new ChatEntry();
+        e.localId = java.util.UUID.randomUUID().toString();
+        e.from = name == null ? "" : name;
+        e.text = body == null ? "" : body;
+        e.serverText = e.text;
+        e.unixMs = ms;
+        e.mine = mine;
+        e.state = mine ? "local" : "sent";
+        chatEntries.add(e);
+        renderEntry(e, onBubbleClick);
+        trimChatEntries();
+        return e.statusView;
+    }
+
+    /** 把一条条目渲染成气泡（新消息、缓存恢复共用）；状态行绑回 entry。 */
+    protected void renderEntry(ChatEntry e, Runnable onBubbleClick) {
+        String name = e.from;
+        String body = e.text;
+        boolean mine = e.mine;
+        long ms = e.unixMs > 0 ? e.unixMs : System.currentTimeMillis();
         maybeDivider(ms);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -309,7 +330,13 @@ abstract class ChatModule extends CallModule {
                     }).show();
             return true;
         });
-        if (onBubbleClick != null) bubble.setOnClickListener(v -> onBubbleClick.run());
+        if (onBubbleClick != null) {
+            bubble.setOnClickListener(v -> onBubbleClick.run());
+        } else if (!e.mediaId.isEmpty()) {
+            // 缓存恢复的媒体消息：点气泡重新下载打开
+            final String mediaId = e.mediaId, kind = e.kind, mediaName = e.mediaName;
+            bubble.setOnClickListener(v -> openRemoteMedia(mediaId, kind, mediaName));
+        }
         col.addView(bubble);
         TextView status = null;
         if (mine) {
@@ -317,6 +344,7 @@ abstract class ChatModule extends CallModule {
             status.setPadding(dp(4), dp(3), dp(4), 0);
             col.addView(status);
         }
+        e.statusView = status;
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(mine ? Gravity.END : Gravity.START);
@@ -337,15 +365,208 @@ abstract class ChatModule extends CallModule {
         recordRows.add(row);
         recordTexts.add((mine ? "我" : name) + " " + body);
         scrollToBottom();
-        return status;
     }
 
+    /** 渲染条目上限：只裁最旧的已确认消息，待发送/失败的本机消息永不裁。 */
+    protected void trimChatEntries() {
+        while (chatEntries.size() > 500) {
+            ChatEntry first = chatEntries.get(0);
+            if (!"sent".equals(first.state)) break;
+            chatEntries.remove(0);
+            if (!recordRows.isEmpty()) {
+                View row = recordRows.remove(0);
+                if (msgList != null) msgList.removeView(row);
+            }
+            if (!recordTexts.isEmpty()) recordTexts.remove(0);
+        }
+    }
+
+    /** 服务器切换/服务端数据重置时清掉全部聊天状态（含落盘缓存）。 */
+    @Override
+    protected void clearChatState() {
+        chatEntries.clear();
+        seenMsgIds.clear();
+        recordRows.clear();
+        recordTexts.clear();
+        lastMsgId = 0;
+        lastDividerMs = 0;
+        if (msgList != null) msgList.removeAllViews();
+        persistChatCache();
+    }
+
+    // ---------- 消息缓存持久化 ----------
+    // filesDir/chat-cache.json：{v,server,last_msg_id,entries[]}。
+    // 最近 300 条已确认 + 全部未确认本机消息；重启恢复气泡与游标，
+    // 轮询只拉游标之后的新消息，不再全量重拉、不重复渲染。
+    // 写盘走进程级单线程 + 临时文件 rename，Activity 销毁也不丢最后一笔。
+
+    private static final java.util.concurrent.ExecutorService CACHE_IO =
+            Executors.newSingleThreadExecutor();
+    private static final java.util.concurrent.atomic.AtomicLong CACHE_GEN =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    protected void persistChatCache() {
+        final String server = serverBase();
+        final long cursor = lastMsgId;
+        final org.json.JSONArray arr = new org.json.JSONArray();
+        int sentKept = 0;
+        for (int i = chatEntries.size() - 1; i >= 0; i--) {
+            if ("sent".equals(chatEntries.get(i).state)) sentKept++;
+        }
+        int sentSkip = Math.max(0, sentKept - 300);
+        int localTotal = 0;
+        for (ChatEntry e : chatEntries) {
+            if (!"sent".equals(e.state)) localTotal++;
+        }
+        int localSkip = Math.max(0, localTotal - 100);
+        try {
+            for (ChatEntry e : chatEntries) {
+                if ("sent".equals(e.state)) {
+                    if (sentSkip > 0) { sentSkip--; continue; }
+                } else if (localSkip > 0) {
+                    localSkip--;
+                    continue;
+                }
+                JSONObject o = new JSONObject();
+                o.put("id", e.id);
+                o.put("local_id", e.localId);
+                o.put("from", e.from);
+                o.put("text", e.text);
+                o.put("server_text", e.serverText);
+                o.put("kind", e.kind);
+                o.put("media_id", e.mediaId);
+                o.put("media_name", e.mediaName);
+                o.put("unix_ms", e.unixMs);
+                o.put("mine", e.mine);
+                o.put("state", e.state);
+                arr.put(o);
+            }
+        } catch (Exception ignored) {
+            return;
+        }
+        final long gen = CACHE_GEN.incrementAndGet();
+        final java.io.File dir = getFilesDir();
+        CACHE_IO.execute(() -> {
+            if (gen != CACHE_GEN.get()) return; // 已有更新的快照，旧的丢弃
+            try {
+                JSONObject root = new JSONObject();
+                root.put("v", 1);
+                root.put("server", server);
+                root.put("last_msg_id", cursor);
+                root.put("entries", arr);
+                java.io.File tmp = new java.io.File(dir, "chat-cache.json.tmp");
+                try (FileOutputStream out = new FileOutputStream(tmp)) {
+                    out.write(root.toString().getBytes(StandardCharsets.UTF_8));
+                    out.getFD().sync();
+                }
+                java.io.File dst = new java.io.File(dir, "chat-cache.json");
+                if (!tmp.renameTo(dst)) {
+                    // rename 失败（极少见）退化为直接覆盖写
+                    try (FileOutputStream out = new FileOutputStream(dst)) {
+                        out.write(root.toString().getBytes(StandardCharsets.UTF_8));
+                    }
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
+            } catch (Exception ignored) {
+                // 缓存写失败不影响聊天本身，下次状态变化会再写
+            }
+        });
+    }
+
+    /**
+     * 启动时恢复缓存：服务器地址一致才恢复（换了服务器的旧缓存不用）。
+     * 返回是否渲染了任何历史消息。未确认的本机消息恢复为失败态可重发；
+     * 若其实已送达服务端，随后轮询会按原文对账改成已发送，不会重复。
+     */
+    protected boolean loadChatCache() {
+        try {
+            java.io.File f = new java.io.File(getFilesDir(), "chat-cache.json");
+            if (!f.exists() || f.length() == 0 || f.length() > 4L * 1024 * 1024) {
+                return false;
+            }
+            String body;
+            try (FileInputStream in = new FileInputStream(f)) {
+                body = new String(readAllBytesCompat(in), StandardCharsets.UTF_8);
+            }
+            JSONObject root = new JSONObject(body);
+            if (!serverBase().equals(root.optString("server"))) return false;
+            org.json.JSONArray arr = root.optJSONArray("entries");
+            if (arr == null) return false;
+            lastMsgId = Math.max(0, root.optLong("last_msg_id"));
+            boolean any = false;
+            bulkRendering = true;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                ChatEntry e = new ChatEntry();
+                e.id = o.optLong("id");
+                e.localId = o.optString("local_id");
+                e.from = o.optString("from");
+                e.text = o.optString("text");
+                e.serverText = o.optString("server_text", e.text);
+                e.kind = o.optString("kind");
+                e.mediaId = o.optString("media_id");
+                e.mediaName = o.optString("media_name");
+                e.unixMs = o.optLong("unix_ms");
+                e.mine = o.optBoolean("mine");
+                e.state = o.optString("state", "sent");
+                if (e.id > 0) {
+                    e.state = "sent";
+                    seenMsgIds.add(e.id);
+                    // 不用条目 id 抬游标：POST 对账的 id 可能大于游标，
+                    // 中间还有家人消息没拉，抬了就会永久跳过它们；
+                    // 游标只信落盘的 last_msg_id，重复消息靠 seenMsgIds 去重
+                } else if ("sending".equals(e.state)) {
+                    e.state = "failed"; // 发送途中被杀：送达与否未知，按未确认处理
+                }
+                chatEntries.add(e);
+                renderEntry(e, null);
+                if (e.mine && e.statusView != null) {
+                    if ("failed".equals(e.state)) {
+                        boolean isText = e.kind.isEmpty() || "text".equals(e.kind);
+                        e.statusView.setText(isText
+                                ? "发送未确认，点这里重发"
+                                : "未发送（重启后请重新发送）");
+                        e.statusView.setTextColor(Color.parseColor("#B00020"));
+                        if (isText) {
+                            e.statusView.setOnClickListener(v -> doSend(e));
+                        }
+                    } else if ("local".equals(e.state)) {
+                        e.statusView.setText("未连接，仅本机预览");
+                    } else if ("sent".equals(e.state)) {
+                        e.statusView.setText("已发送");
+                    }
+                }
+                any = true;
+            }
+            bulkRendering = false;
+            trimChatEntries();
+            scrollToBottom();
+            return any;
+        } catch (Exception e) {
+            bulkRendering = false;
+            // 缓存损坏：从零开始全量拉取，不崩溃
+            chatEntries.clear();
+            seenMsgIds.clear();
+            recordRows.clear();
+            recordTexts.clear();
+            lastMsgId = 0;
+            if (msgList != null) msgList.removeAllViews();
+            return false;
+        }
+    }
+
+    private boolean bulkRendering;
+
     protected void scrollToBottom() {
+        if (msgScroll == null || bulkRendering) return;
         msgScroll.post(() -> msgScroll.fullScroll(View.FOCUS_DOWN));
     }
 
     protected void setChatConn(boolean ok, String label) {
         chatConnected = ok;
+        if (chatConnView == null) return;
         chatConnView.setText(label);
         chatConnView.setTextColor(ok ? GREEN : Color.parseColor("#B00020"));
     }
@@ -356,73 +577,161 @@ abstract class ChatModule extends CallModule {
         return n.isEmpty() ? "机主" : n;
     }
 
+    /**
+     * 轮询新消息（前台每 3 秒，后台不轮询）。
+     * 去重/对账三层：① id 已在 seenMsgIds（POST 响应已对账或已渲染）跳过；
+     * ② 自己未确认的本机消息按原文 FIFO 匹配，命中则就地改已发送不新增气泡
+     *    （覆盖 POST 响应丢失、重启恢复后服务端其实已收到等情况）；
+     * ③ 其余渲染新气泡。游标只按轮询顺序推进，POST 拿到的 id 不直接推进
+     *    游标，避免跳过中间家人发的消息。
+     */
     protected void pollMessages() {
         String base = serverBase();
-        if (base.isEmpty() || pollingMessages || io.isShutdown()) return;
+        if (base.isEmpty() || pollingMessages || !polling) return;
         pollingMessages = true;
         final long reqSince = lastMsgId;
         final String expectedBase = base;
-        io.execute(() -> {
+        ioExecute(() -> {
             try {
-                JSONObject o = new JSONObject(httpGet(expectedBase + "/api/messages?since=" + reqSince));
+                JSONObject o = new JSONObject(
+                        httpGet(expectedBase + "/api/messages?since=" + reqSince));
                 org.json.JSONArray arr = o.optJSONArray("messages");
                 handler.post(() -> {
                     pollingMessages = false;
                     if (!expectedBase.equals(serverBase())) return;
-                    setChatConn(true, "已连接家庭服务器");
-                    if (o.optBoolean("has_more")) handler.postDelayed(
-                            this::pollMessages, 300);
-                    if (arr == null) return;
-                    String me = mySenderName();
-                    for (int i = 0; i < arr.length(); i++) {
-                        JSONObject m = arr.optJSONObject(i);
-                        if (m == null) continue;
-                        long id = m.optLong("id");
-                        if (id <= lastMsgId) continue;
-                        lastMsgId = id;
-                        String from = m.optString("from");
-                        String txt = m.optString("text");
-                        boolean mine = from.equals(me);
-                        int pi = mine ? pendingTexts.indexOf(txt) : -1;
-                        if (pi >= 0) {
-                            pendingTexts.remove(pi);
-                            TextView st = pendingStatus.remove(pi);
-                            if (st != null) st.setText("已发送");
-                        } else {
-                            String mediaId = m.optString("media_id");
-                            String kind = m.optString("kind");
-                            String mediaName = m.optString("media_name");
-                            Runnable click = mediaId.isEmpty() ? null
-                                    : () -> openRemoteMedia(mediaId, kind, mediaName);
-                            addBubble(from, txt, mine, m.optLong("unix_ms"), click);
+                    // 服务端 last_id 比游标还小 = 小主机数据被重置/换了存储，
+                    // id 从头编号；不清游标会永远跳过新消息
+                    long serverLast = o.optLong("last_id", -1);
+                    if (serverLast >= 0 && serverLast < reqSince) {
+                        // 保留本机未确认消息（它们本来就不在服务端），其余清掉重拉
+                        java.util.List<ChatEntry> locals =
+                                new java.util.ArrayList<>();
+                        for (ChatEntry e : chatEntries) {
+                            if (e.id == 0 && !"sent".equals(e.state)) locals.add(e);
                         }
+                        clearChatState();
+                        for (ChatEntry e : locals) {
+                            chatEntries.add(e);
+                            renderEntry(e, null);
+                            if (e.statusView != null
+                                    && "failed".equals(e.state)) {
+                                e.statusView.setText("发送失败，点这里重发");
+                                e.statusView.setTextColor(
+                                        Color.parseColor("#B00020"));
+                                e.statusView.setOnClickListener(v -> doSend(e));
+                            }
+                        }
+                        persistChatCache();
+                        setChatConn(true, "已连接家庭服务器");
+                        handler.postDelayed(this::pollMessages, 300);
+                        return;
+                    }
+                    setChatConn(true, "已连接家庭服务器");
+                    boolean changed = false;
+                    if (arr != null) {
+                        String me = mySenderName();
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject m = arr.optJSONObject(i);
+                            if (m == null) continue;
+                            long id = m.optLong("id");
+                            if (id <= 0) continue;
+                            if (id > lastMsgId) { lastMsgId = id; changed = true; }
+                            if (seenMsgIds.contains(id)) continue;
+                            seenMsgIds.add(id);
+                            changed = true;
+                            String from = m.optString("from");
+                            String txt = m.optString("text");
+                            boolean mine = from.equals(me);
+                            ChatEntry pending = mine ? findPendingEntry(txt) : null;
+                            if (pending != null) {
+                                pending.id = id;
+                                pending.kind = m.optString("kind", pending.kind);
+                                pending.mediaId = m.optString("media_id",
+                                        pending.mediaId);
+                                pending.mediaName = m.optString("media_name",
+                                        pending.mediaName);
+                                pending.state = "sent";
+                                if (pending.statusView != null) {
+                                    pending.statusView.setText("已发送");
+                                    pending.statusView.setTextColor(GRAY);
+                                    pending.statusView.setOnClickListener(null);
+                                }
+                            } else {
+                                ChatEntry e = new ChatEntry();
+                                e.id = id;
+                                e.from = from;
+                                e.text = txt;
+                                e.serverText = txt;
+                                e.kind = m.optString("kind");
+                                e.mediaId = m.optString("media_id");
+                                e.mediaName = m.optString("media_name");
+                                e.unixMs = m.optLong("unix_ms");
+                                e.mine = mine;
+                                e.state = "sent";
+                                chatEntries.add(e);
+                                renderEntry(e, null);
+                                if (mine && e.statusView != null) {
+                                    e.statusView.setText("已发送");
+                                }
+                            }
+                        }
+                    }
+                    if (changed) {
+                        trimChatEntries();
+                        persistChatCache();
+                    }
+                    if (o.optBoolean("has_more") && polling) {
+                        handler.postDelayed(this::pollMessages, 300);
                     }
                 });
             } catch (Exception e) {
                 handler.post(() -> {
                     pollingMessages = false;
-                    setChatConn(false, "未连接家庭服务器，请确认小主机已开机");
+                    if (expectedBase.equals(serverBase())) {
+                        setChatConn(false, "未连接家庭服务器，请确认小主机已开机");
+                    }
                 });
             }
         });
     }
 
-    /** 拉取家庭联系人并刷新家庭页列表；失败时保留已有列表，无列表则显示空状态说明。 */
+    /** 找一条自己未确认（发送中/失败）且原文相同的本机消息，FIFO。 */
+    protected ChatEntry findPendingEntry(String serverText) {
+        for (ChatEntry e : chatEntries) {
+            if (e.mine && e.id == 0
+                    && ("sending".equals(e.state) || "failed".equals(e.state))
+                    && e.serverText.equals(serverText)) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    /** 探测聊天连接；结果回来时服务器已切换则丢弃，避免旧结果覆盖新状态。 */
+    private boolean checkingConnection;
+
     protected void checkChatConnection() {
         String base = serverBase();
+        if (checkingConnection) return;
         if (base.isEmpty()) {
             setChatConn(false, "未连接家庭服务器（去“设置”填写服务器地址）");
             return;
         }
-        io.execute(() -> {
+        checkingConnection = true;
+        ioExecute(() -> {
             boolean ok = httpOk(base + "/health") || httpOk(base + "/api/messages");
-            handler.post(() -> setChatConn(ok, ok
-                    ? "已连接家庭服务器"
-                    : "连不上小主机（" + base + "），确认小主机在线、组网服务已启动"));
+            handler.post(() -> {
+                checkingConnection = false;
+                if (!base.equals(serverBase())) return;
+                setChatConn(ok, ok
+                        ? "已连接家庭服务器"
+                        : "连不上小主机（" + base + "），确认小主机在线、组网服务已启动");
+            });
         });
     }
 
     protected void sendMessage() {
+        if (msgInput == null) return;
         String body = msgInput.getText().toString().trim();
         if (body.isEmpty()) return;
         if (body.length() > 2000) {
@@ -433,48 +742,88 @@ abstract class ChatModule extends CallModule {
         String full = quotedBody.isEmpty() ? body
                 : "「引用 " + quotedName + "：" + snippet(quotedBody) + "」\n" + body;
         clearQuote();
-        TextView status = addBubble("我", full, true);
-        doSend(full, status);
+        ChatEntry e = new ChatEntry();
+        e.localId = java.util.UUID.randomUUID().toString();
+        e.from = mySenderName();
+        e.text = full;
+        e.serverText = full;
+        e.kind = "text";
+        e.unixMs = System.currentTimeMillis();
+        e.mine = true;
+        e.state = "local";
+        chatEntries.add(e);
+        renderEntry(e, null);
+        trimChatEntries();
+        doSend(e);
     }
 
-    protected void doSend(String body, TextView status) {
+    /**
+     * 发送一条本机文本消息。POST 响应带服务端 message.id（现有协议已支持），
+     * 拿到就对账标记已发送；响应丢失/失败则保留条目为失败态可重发，
+     * 并立刻轮询一次——若服务端其实已收到，轮询按原文对账，不会重复发送。
+     * 注：协议无 client_msg_id，无法做到服务端幂等：响应丢失且轮询也失败时
+     * 手动重发仍可能在服务端产生重复消息，需 agent 端支持 client_msg_id
+     * 去重后才能根除（客户端不单方面改协议字段）。
+     */
+    protected void doSend(ChatEntry e) {
+        if ("sending".equals(e.state) || "sent".equals(e.state)) return;
         String base = serverBase();
         if (base.isEmpty()) {
-            if (status != null) status.setText("未连接，仅本机预览");
+            e.state = "local";
+            if (e.statusView != null) e.statusView.setText("未连接，仅本机预览");
+            persistChatCache();
             return;
         }
-        if (status != null) {
-            status.setText("发送中…");
-            status.setTextColor(GRAY);
-            status.setOnClickListener(null);
+        e.state = "sending";
+        if (e.statusView != null) {
+            e.statusView.setText("发送中…");
+            e.statusView.setTextColor(GRAY);
+            e.statusView.setOnClickListener(null);
         }
-        pendingTexts.add(body);
-        pendingStatus.add(status);
-        io.execute(() -> {
-            boolean ok = postMessage(base, body);
+        persistChatCache();
+        ioExecute(() -> {
+            long serverId = postMessage(base, e.serverText);
             handler.post(() -> {
-                if (ok) {
+                if (!chatEntries.contains(e) || !base.equals(serverBase())) {
+                    return; // 期间切换了服务器，条目已随旧状态清掉
+                }
+                if (serverId >= 0) {
+                    if (serverId > 0) {
+                        e.id = serverId;
+                        seenMsgIds.add(serverId);
+                        e.state = "sent";
+                        if (e.statusView != null) e.statusView.setText("已发送");
+                        persistChatCache();
+                    }
+                    // serverId==0：旧服务端没回 id，保持 sending 靠轮询原文对账
+                    if (serverId == 0 && e.statusView != null) {
+                        e.statusView.setText("已发送");
+                    }
                     setChatConn(true, "已连接家庭服务器");
                     pollMessages();
                 } else {
-                    int pi = pendingTexts.indexOf(body);
-                    if (pi >= 0) { pendingTexts.remove(pi); pendingStatus.remove(pi); }
+                    e.state = "failed";
                     setChatConn(false, "未连接家庭服务器，请确认小主机已开机");
-                    if (status != null) {
-                        status.setText("发送失败，点这里重发");
-                        status.setTextColor(Color.parseColor("#B00020"));
-                        status.setOnClickListener(v -> doSend(body, status));
+                    if (e.statusView != null) {
+                        e.statusView.setText("发送失败，点这里重发");
+                        e.statusView.setTextColor(Color.parseColor("#B00020"));
+                        e.statusView.setOnClickListener(v -> doSend(e));
                     }
+                    persistChatCache();
+                    pollMessages(); // 响应可能丢了但服务端已收到，先对账再等用户重发
                 }
             });
         });
     }
 
-    /** 发送到小主机聊天服务（HTTP 占位协议，服务端就绪后对齐字段）。 */
-    protected boolean postMessage(String base, String body) {
+    /**
+     * POST 文本消息。返回服务端 message.id（>0）；0=成功但响应无 id；
+     * -1=失败。字段与现有协议一致（from/text），不新增协议字段。
+     */
+    protected long postMessage(String base, String body) {
+        HttpURLConnection c = null;
         try {
-            HttpURLConnection c = openConn(
-                    base + "/api/messages");
+            c = openConn(base + "/api/messages");
             c.setRequestMethod("POST");
             c.setConnectTimeout(3000);
             c.setReadTimeout(3000);
@@ -488,10 +837,21 @@ abstract class ChatModule extends CallModule {
                 out.write(o.toString().getBytes(StandardCharsets.UTF_8));
             }
             int code = c.getResponseCode();
-            c.disconnect();
-            return code >= 200 && code < 300;
+            InputStream in = code >= 200 && code < 300
+                    ? c.getInputStream() : c.getErrorStream();
+            String resp = in == null ? ""
+                    : new String(readAllBytesCompat(in), StandardCharsets.UTF_8);
+            if (code < 200 || code >= 300) return -1;
+            try {
+                JSONObject msg = new JSONObject(resp).optJSONObject("message");
+                return msg == null ? 0 : msg.optLong("id");
+            } catch (Exception ignored) {
+                return 0;
+            }
         } catch (Exception e) {
-            return false;
+            return -1;
+        } finally {
+            if (c != null) c.disconnect();
         }
     }
 
@@ -503,6 +863,7 @@ abstract class ChatModule extends CallModule {
 
     /** 搜索过滤：只显示名字或内容含关键词的消息，空关键词恢复全部。 */
     protected void filterMessages(String keyword) {
+        if (keyword == null) keyword = "";
         int hits = 0;
         for (int i = 0; i < recordRows.size(); i++) {
             boolean hit = keyword.isEmpty()
@@ -511,7 +872,7 @@ abstract class ChatModule extends CallModule {
             recordRows.get(i).setVisibility(hit ? View.VISIBLE : View.GONE);
             if (hit && !keyword.isEmpty()) hits++;
         }
-        chatConnView.setText(keyword.isEmpty()
+        if (chatConnView != null) chatConnView.setText(keyword.isEmpty()
                 ? (chatConnected ? "已连接家庭服务器" : "未连接家庭服务器")
                 : "搜索“" + keyword + "”：找到 " + hits + " 条");
     }
