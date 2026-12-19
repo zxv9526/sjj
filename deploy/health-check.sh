@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Debian 小主机本机健康检查（客服经远程 exec 或客户在显示器前运行）。
-# 只报状态与尾网 IP，绝不打印配对令牌/auth key（/uistatus 原文含令牌，
-# 只在管道内匹配）。退出码 0=健康，1=不健康（逐项打印原因）。
+# 只报状态与尾网 IP，绝不打印配对令牌/auth key（用无机密的 /healthz）。
+# 退出码 0=健康，1=不健康（逐项打印原因）。
 #
 # 注意：agent 没有主动心跳上报。客服侧“心跳”是后端/operator.py 轮询
 # 尾网 8765 的 /health；本脚本是本机侧等价检查（systemd + 本地口）。
@@ -51,21 +51,19 @@ done
   && ok "agent 二进制存在" \
   || bad "agent 二进制 /usr/local/bin/family-nas-agent 不存在或不可执行"
 
-# 3) 本地接口：8766/8768 /health（无机密）+ 18080 /uistatus 入网状态
+# 3) 本地接口：8766/8768 /health + 18080 /healthz 入网状态（均无机密）
 if curl -fsS --max-time 5 http://127.0.0.1:8766/health >/dev/null 2>&1 \
    || curl -fsS --max-time 5 http://127.0.0.1:8768/health >/dev/null 2>&1; then
   ok "本地 /health 响应正常"
 else
   bad "本地 /health 无响应（agent 进程可能未起或端口被占）"
 fi
-status="$(curl -fsS --max-time 5 http://127.0.0.1:18080/uistatus 2>/dev/null \
-  | sed -n 's/.*"status":"\([^"]*\)".*/\1/p')"
-ip="$(curl -fsS --max-time 5 http://127.0.0.1:18080/uistatus 2>/dev/null \
-  | sed -n 's/.*"self_ips":\["\([^"]*\)".*/\1/p')"
-if [ "$status" = "已连接成功！" ]; then
+hz="$(curl -fsS --max-time 5 http://127.0.0.1:18080/healthz 2>/dev/null)"
+ip="$(printf '%s' "$hz" | sed -n 's/.*"tailnet_ip":"\([^"]*\)".*/\1/p')"
+if printf '%s' "$hz" | grep -q '"connected":true'; then
   ok "已加入组网${ip:+，尾网地址 $ip}（客服以此地址连 8765）"
 else
-  bad "未确认入网（UI 状态：${status:-无响应}）；查网线/DHCP、组网机密过期或非 reusable、旧同名设备冲突"
+  bad "未确认入网（/healthz：${hz:-无响应}）；查网线/DHCP、组网机密过期或非 reusable、旧同名设备冲突"
 fi
 
 # 4) 磁盘空间（NAS 数据盘满会连带 agent/日志异常）

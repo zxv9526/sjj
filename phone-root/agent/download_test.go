@@ -170,3 +170,22 @@ func TestDiskFreeBytesExecRealDir(t *testing.T) {
 		t.Errorf("真实目录应查到可用空间: %d %v", free, ok)
 	}
 }
+
+func TestValidateDownloadDestRootToolsAndBackup(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "phone-root-agent.exe")
+	for _, rel := range []string{
+		"adb.exe", "fastboot.exe", "ADB.EXE", "adb", "fastboot",
+		"AdbWinApi.dll", "backup/boot.img", "backup/pixel_123/boot.img",
+		"BACKUP/x.img",
+	} {
+		if err := validateDownloadDest(filepath.Join(dir, rel), dir, exe); err == nil {
+			t.Errorf("should reject %s", rel)
+		}
+	}
+	for _, rel := range []string{"boot.img", "downloads/boot.img", "downloads/adb.exe"} {
+		if err := validateDownloadDest(filepath.Join(dir, rel), dir, exe); err != nil {
+			t.Errorf("should allow %s: %v", rel, err)
+		}
+	}
+}

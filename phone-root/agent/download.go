@@ -215,9 +215,24 @@ func validateDownloadDest(dest, exeDir, exePath string) error {
 	}
 	// tools/、platform-tools/ 里的 adb/fastboot 会被手机接口直接执行，
 	// 下载接口不许覆盖它们（客服要换工具走 exec 并自负其责）。
-	first := strings.ToLower(strings.Split(rel, string(filepath.Separator))[0])
+	parts := strings.Split(rel, string(filepath.Separator))
+	first := strings.ToLower(parts[0])
 	if first == "tools" || first == "platform-tools" {
 		return errors.New("path must not overwrite bundled tools")
+	}
+	// backup/ 是刷机备份预置区：下载不许往里塞/覆盖镜像，防预置
+	// 假备份骗过校验（备份只能由备份流程生成）。
+	if first == "backup" {
+		return errors.New("path must not write into backup directory")
+	}
+	// exe 根目录的 adb/fastboot（及配套 DLL）会被手机接口直接执行，
+	// 下载不许在根目录预置同名工具冒充。
+	if len(parts) == 1 {
+		switch base {
+		case "adb", "adb.exe", "fastboot", "fastboot.exe",
+			"adbwinapi.dll", "adbwinusbapi.dll":
+			return errors.New("path must not place adb/fastboot in exe root")
+		}
 	}
 	return nil
 }

@@ -78,19 +78,17 @@ write_secret_value() { # $1=目标 $2=值（调用方保证不回显）
   mv -f "$tmp" "$1"
 }
 
-# 本机健康检查：服务 active + 本地聊天口 /health + UI 状态已连接。
-# /uistatus 含配对令牌，只在管道内匹配状态/提取尾网 IP，绝不打印原文。
+# 本机健康检查：服务 active + 本地聊天口 /health + /healthz 已入网。
+# /healthz 无机密（ok/connected/tailnet_ip），裸 curl 即可，不碰令牌。
 health_check_once() {
   systemctl is-active --quiet family-nas-agent.service || return 1
   curl -fsS --max-time 5 http://127.0.0.1:8766/health >/dev/null 2>&1 \
     || curl -fsS --max-time 5 http://127.0.0.1:8768/health >/dev/null 2>&1 \
     || return 1
-  local status ip
-  status="$(curl -fsS --max-time 5 http://127.0.0.1:18080/uistatus 2>/dev/null \
-    | sed -n 's/.*"status":"\([^"]*\)".*/\1/p')" || return 1
-  [ "$status" = "已连接成功！" ] || return 1
-  ip="$(curl -fsS --max-time 5 http://127.0.0.1:18080/uistatus 2>/dev/null \
-    | sed -n 's/.*"self_ips":\["\([^"]*\)".*/\1/p')" || ip=""
+  local hz ip
+  hz="$(curl -fsS --max-time 5 http://127.0.0.1:18080/healthz 2>/dev/null)" || return 1
+  printf '%s' "$hz" | grep -q '"connected":true' || return 1
+  ip="$(printf '%s' "$hz" | sed -n 's/.*"tailnet_ip":"\([^"]*\)".*/\1/p')"
   log "健康检查通过：agent 已入网${ip:+，尾网地址 $ip}（客服用此地址+原配对令牌注册后端）"
 }
 
