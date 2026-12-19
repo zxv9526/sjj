@@ -39,6 +39,7 @@ jobs:
           sh -n deploy/check-env.sh
           ruby -ryaml -e 'ARGV.each { |f| YAML.load_file(f) }' \
             github/workflows/build.yml deploy/docker-compose.yml
+          diff github/workflows/build.yml .github/workflows/build.yml
           docker compose -f deploy/docker-compose.yml config -q
   binaries:
     needs: check
