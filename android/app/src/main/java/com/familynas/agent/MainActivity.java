@@ -90,9 +90,46 @@ public class MainActivity extends AiModule {
     // ---------- 基础控件 ----------
 
     protected View buildLayout() {
+        initTheme();
+        // 状态栏颜色跟随主题；浅色模式用深色状态栏图标
+        getWindow().setStatusBarColor(cCard);
+        getWindow().setNavigationBarColor(cCard);
+        // 边到边：内容延伸到状态栏/导航栏下，安全区由下方 WindowInsets 还原
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+        if (!darkMode && Build.VERSION.SDK_INT >= 23) {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    getWindow().getDecorView().getSystemUiVisibility()
+                            | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        }
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.WHITE);
+        root.setBackgroundColor(cBg);
+        // 全面屏适配：用 WindowInsets 给根布局加上下安全区，
+        // 替代原来导航文字固定 dp(32) 底部留白（手势条/挖孔都准）。
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            v.setPadding(insets.getSystemWindowInsetLeft(),
+                    insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(),
+                    insets.getSystemWindowInsetBottom());
+            return insets;
+        });
+
+        // 断线横幅：未连接时顶部醒目提示，点击去设置；恢复自动消失
+        connBanner = text("", SP_SUB, Color.WHITE, true);
+        connBanner.setGravity(Gravity.CENTER);
+        connBanner.setBackgroundColor(0xFFE65100);
+        connBanner.setPadding(dp(16), dp(10), dp(16), dp(10));
+        connBanner.setMinHeight(dp(TOUCH_MIN));
+        connBanner.setVisibility(View.GONE);
+        connBanner.setOnClickListener(v -> showPage(4));
+        root.addView(connBanner);
 
         FrameLayout content = new FrameLayout(this);
         content.setLayoutParams(new LinearLayout.LayoutParams(
@@ -108,29 +145,51 @@ public class MainActivity extends AiModule {
         content.addView(aiPage);
         content.addView(settingsPage);
         root.addView(content);
+        styleInputs(root);
 
         View divider = new View(this);
-        divider.setBackgroundColor(Color.parseColor("#E5E5E5"));
+        divider.setBackgroundColor(cDivider);
         divider.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
         root.addView(divider);
 
+        // 底部导航：纯文字 + 选中胶囊底（去掉 emoji，图标风格统一），
+        // 每项触控高度 56dp；聊天项右上角未读角标。
         LinearLayout nav = new LinearLayout(this);
         nav.setOrientation(LinearLayout.HORIZONTAL);
-        nav.setBackgroundColor(Color.WHITE);
-        String[] labels = {"💬 聊天", "🏠 家庭", "📁 文件", "🤖 AI", "⚙ 设置"};
+        nav.setBackgroundColor(cCard);
+        nav.setPadding(dp(6), dp(6), dp(6), dp(6));
+        String[] labels = {"聊天", "家庭", "文件", "AI", "设置"};
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
-            TextView item = text(labels[i], 16, GRAY, false);
+            FrameLayout cell = new FrameLayout(this);
+            cell.setLayoutParams(new LinearLayout.LayoutParams(0, dp(56), 1f));
+            TextView item = text(labels[i], SP_HEAD, cSub, false);
             item.setGravity(Gravity.CENTER);
-            // 底部多留 padding 把按钮文字抬高，避开全面屏手势区；
-            // padding 区域仍可点击，手指不用精准点到文字。
-            item.setPadding(0, dp(12), 0, dp(32));
-            item.setLayoutParams(new LinearLayout.LayoutParams(0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            item.setOnClickListener(v -> showPage(idx));
+            FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT);
+            ilp.setMargins(dp(4), dp(4), dp(4), dp(4));
+            item.setLayoutParams(ilp);
+            cell.addView(item);
+            if (i == 0) {
+                navBadge = text("", 11, Color.WHITE, true);
+                navBadge.setGravity(Gravity.CENTER);
+                navBadge.setBackground(roundBg(0xFFFA5151, 10));
+                navBadge.setMinWidth(dp(20));
+                navBadge.setPadding(dp(5), dp(1), dp(5), dp(1));
+                FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.TOP | Gravity.END);
+                blp.setMargins(0, dp(2), dp(10), 0);
+                navBadge.setLayoutParams(blp);
+                navBadge.setVisibility(View.GONE);
+                cell.addView(navBadge);
+            }
+            cell.setOnClickListener(v -> showPage(idx));
             navItems[i] = item;
-            nav.addView(item);
+            nav.addView(cell);
         }
         root.addView(nav);
         return root;
@@ -143,10 +202,15 @@ public class MainActivity extends AiModule {
         filesPage.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
         aiPage.setVisibility(idx == 3 ? View.VISIBLE : View.GONE);
         settingsPage.setVisibility(idx == 4 ? View.VISIBLE : View.GONE);
+        currentPage = idx;
+        if (idx == 0) setUnread(0);
         for (int i = 0; i < navItems.length; i++) {
-            navItems[i].setTextColor(i == idx ? GREEN : GRAY);
-            navItems[i].setTypeface(i == idx
+            boolean sel = i == idx;
+            navItems[i].setTextColor(sel ? GREEN : cSub);
+            navItems[i].setTypeface(sel
                     ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            // 选中胶囊底，未选中透明
+            navItems[i].setBackground(sel ? roundBg(cNavSel, 22) : null);
         }
         if (idx == 0) checkChatConnection();
         if (idx == 1) loadMembers();
