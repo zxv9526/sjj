@@ -106,7 +106,7 @@ func validateDownloadDest(dest, exeDir, exePath string) error {
 // validateDownloadDestResolved 解析父目录符号链接后再查一遍边界，
 // 防 exe 目录内的链接把下载写到目录外。父目录不存在时向上找已存在的祖先。
 func validateDownloadDestResolved(dest, exeDir, exePath string) error {
-	if err := validateDownloadDestResolved(dest, exeDir, exePath); err != nil {
+	if err := validateDownloadDest(dest, exeDir, exePath); err != nil {
 		return err
 	}
 	realExeDir, err := filepath.EvalSymlinks(exeDir)
