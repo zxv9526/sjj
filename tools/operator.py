@@ -20,7 +20,8 @@
   # 手机刷 root exe（同一套令牌鉴权，端口同为 8765）：
   python operator.py --host 100.x.x.x phone-status
   python operator.py --host 100.x.x.x phone-detect
-  python operator.py --host 100.x.x.x phone-backup-verify --device 代号 --serial 序列号
+  python operator.py --host 100.x.x.x phone-backup-verify --device 代号 --serial 序列号 --create-manifest  # 仅首次且确认版本一致
+  python operator.py --host 100.x.x.x phone-flash-journal  # 查 journal/救援顺序
 
 语义对齐 agent 现行接口：
 - health 不验令牌（只探活）；令牌对不对要看 detect 等命令是否 401。
@@ -150,6 +151,11 @@ def main():
     bv.add_argument("--partitions", default="",
                     help="逗号分隔清单，默认 boot,init_boot,vbmeta")
     bv.add_argument("--dir", default="", help="备份根目录，默认 exe 同目录 backup/")
+    bv.add_argument("--create-manifest", action="store_true",
+                    help="首次校验且无 manifest.json 时显式生成（须先确认备份与手机版本一致；已有 manifest 不一致时不能覆盖）")
+    fj = sub.add_parser("phone-flash-journal",
+                        help="刷 root exe：查刷写 journal 与回滚/救援命令顺序（只读，不执行刷机）")
+    fj.add_argument("--dir", default="", help="备份目录 backup/<device>_<serial>，默认查当前校验绑定")
     e = sub.add_parser("exec", help="在客户机执行命令（高权限，慎用）")
     e.add_argument("command")
     e.add_argument("--timeout", type=int, default=60, help="秒，1~1800（agent 上限）")
@@ -195,7 +201,15 @@ def main():
                    (("device", a.device), ("serial", a.serial), ("dir", a.dir)) if v}
         if a.partitions:
             payload["partitions"] = [s.strip() for s in a.partitions.split(",") if s.strip()]
+        if a.create_manifest:
+            payload["create_manifest"] = True
         call(host, token, "POST", "/phone/backup/verify", payload)
+    elif a.cmd == "phone-flash-journal":
+        path = "/phone/flash/journal"
+        if a.dir:
+            from urllib.parse import quote
+            path += "?dir=" + quote(a.dir)
+        call(host, token, "GET", path, None, timeout=60)
     else:
         method, path, payload, timeout = routes[a.cmd]
         call(host, token, method, path, payload, timeout=timeout)
