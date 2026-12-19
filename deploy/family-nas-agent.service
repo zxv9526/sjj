@@ -7,11 +7,16 @@ Wants=network-online.target
 #   hostname       持久 tailnet 主机名（ExecStart 不带 -hostname 时读取，
 #                  刷机 carry_over 预置后 Debian 仍以同一 hostname 回连）
 #   token          配对令牌（carry_over 预置后配对码不变）
-#   tailscale.json 客户自己的 auth_key / control_url / remote_assist
+#   tailscale.json 保存的 auth_key / control_url / remote_assist
+#                  （构建注入版可能为空，靠 exe 内嵌机密入网）
 #   tsnet/         tsnet 节点状态
+# 以 root 运行是设计决定：客服远程命令需要完整权限；靠 ACL + 配对令牌
+# + 客户暂停开关控制访问，不要把 8765 暴露到组网以外。
 StateDirectory=family-nas-agent
 StateDirectoryMode=0700
 ExecStart=/usr/local/bin/family-nas-agent -state /var/lib/family-nas-agent
+UMask=0077
+PrivateTmp=true
 Restart=always
 RestartSec=5
 [Install]

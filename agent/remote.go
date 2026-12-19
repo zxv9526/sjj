@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
@@ -22,13 +23,54 @@ var activeRemoteOps int32
 
 func remoteIsEnabled() bool { return atomic.LoadInt32(&remoteEnabled) == 1 }
 
+// 暂停远程控制时统一取消正在运行的远程操作（exec 等）。
+var (
+	remoteCtxMu     sync.Mutex
+	remoteCtx       context.Context
+	remoteCtxCancel context.CancelFunc
+)
+
+func remoteContext(parent context.Context) (context.Context, context.CancelFunc) {
+	remoteCtxMu.Lock()
+	if remoteCtx == nil {
+		remoteCtx, remoteCtxCancel = context.WithCancel(context.Background())
+	}
+	base := remoteCtx
+	remoteCtxMu.Unlock()
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(base, cancel)
+	// 暂停竞态收口：暂停先置 remoteEnabled=0 再换新 base。若本次捕获的
+	// 是暂停后的新 base，enabled 检查必为 false；若捕获的是旧 base，
+	// 暂停的 cancel 会经 AfterFunc 传导。两种顺序都不会漏放已暂停的操作。
+	if !remoteIsEnabled() {
+		cancel()
+	}
+	return ctx, func() { stop(); cancel() }
+}
+
+func cancelRemoteOps() {
+	remoteCtxMu.Lock()
+	if remoteCtxCancel != nil {
+		remoteCtxCancel()
+	}
+	remoteCtx, remoteCtxCancel = context.WithCancel(context.Background())
+	remoteCtxMu.Unlock()
+}
+
 func beginRemoteOp() func() {
 	atomic.AddInt32(&activeRemoteOps, 1)
 	return func() { atomic.AddInt32(&activeRemoteOps, -1) }
 }
 
 func isRemoteBusy() bool {
-	return atomic.LoadInt32(&activeRemoteOps) > 0 || downloadStatus().State == "running"
+	if atomic.LoadInt32(&activeRemoteOps) > 0 || downloadStatus().State == "running" {
+		return true
+	}
+	switch getDebianState().State {
+	case "checking", "downloading":
+		return true
+	}
+	return false
 }
 
 // guardRemote 统一拦截远程接口：暂停时拒绝并记录尝试，正常时记录操作摘要。
@@ -48,6 +90,8 @@ func setRemoteEnabled(on bool) {
 		atomic.StoreInt32(&remoteEnabled, 1)
 	} else {
 		atomic.StoreInt32(&remoteEnabled, 0)
+		cancelRemoteOps()
+		cancelDownloadByPause()
 	}
 }
 
@@ -59,6 +103,10 @@ func toggleRemote() bool {
 			next = 0
 		}
 		if atomic.CompareAndSwapInt32(&remoteEnabled, cur, next) {
+			if next == 0 {
+				cancelRemoteOps()
+				cancelDownloadByPause()
+			}
 			return next == 1
 		}
 	}
@@ -92,48 +140,116 @@ func recentOps() []string {
 	return out
 }
 
-// 单实例锁：状态目录锁文件。已有实例在运行时，打开已有界面并退出新进程，
-// 避免客户反复双击导致两个进程争抢 tsnet 状态目录。
-// 锁文件残留（上次崩溃/被强杀）时界面探活失败，会自动接管。
-var instanceLockPath string
+// 单实例真锁：对状态目录 agent.lock 持有内核文件锁（Unix flock /
+// Windows LockFileEx，见 platform_*.go），进程存活期间一直持有打开的
+// 文件句柄。崩溃/被强杀时内核自动释放，不存在残留锁需要探活接管，
+// 也不会出现旧版“界面探活失败就删锁接管”导致的双实例争抢 tsnet
+// 状态目录。锁文件本身不删除：删除后新实例会创建新文件加锁，
+// 与旧实例持有的已删除文件互不排斥，真锁即失效。
+var (
+	instanceMu       sync.Mutex
+	instanceLockPath string
+	instanceLockFile *os.File
+	instanceSigOnce  sync.Once
+)
 
-// cleanupSingleInstance 正常退出时删除锁文件，下次双击秒开不用探活等待。
+// holdInstanceLockLocked 调用方须持有 instanceMu。记录句柄并写 pid
+// （pid 仅供人工排查，排斥靠内核锁不靠 pid 探活）。
+func holdInstanceLockLocked(f *os.File) {
+	instanceLockFile = f
+	_ = f.Truncate(0)
+	_, _ = f.Seek(0, 0)
+	fmt.Fprintf(f, "%d\n", os.Getpid())
+}
+
+// cleanupSingleInstance 释放文件锁并关闭句柄（不删锁文件，理由见上）。
+// 提权重开（ui.go /relaunch-admin）靠它先放锁，新进程才能拿到。
 func cleanupSingleInstance() {
-	if instanceLockPath != "" {
-		os.Remove(instanceLockPath)
+	instanceMu.Lock()
+	defer instanceMu.Unlock()
+	if instanceLockFile != nil {
+		unlockFile(instanceLockFile)
+		instanceLockFile.Close()
+		instanceLockFile = nil
 	}
 }
 
+// recreateSingleInstanceLock 提权重开失败后重新拿回单实例锁。
+// 若放锁窗口内已有别的实例抢先拿到，只能记日志告警（本进程已在运行、
+// 界面已打开，强行退出更伤客户），不再假装仍是单实例。
 func recreateSingleInstanceLock() {
+	instanceMu.Lock()
+	defer instanceMu.Unlock()
 	if instanceLockPath == "" {
 		return
 	}
-	if f, err := os.OpenFile(instanceLockPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
-		fmt.Fprintf(f, "%d\n", os.Getpid())
-		f.Close()
+	if instanceLockFile != nil {
+		return
 	}
+	f, err := os.OpenFile(instanceLockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		log.Printf("re-acquire single instance lock failed: %v", err)
+		return
+	}
+	locked, err := tryLockFile(f)
+	if err != nil {
+		log.Printf("re-acquire single instance lock failed: %v", err)
+		f.Close()
+		return
+	}
+	if !locked {
+		log.Printf("WARNING: another instance took the single-instance lock during relaunch; two instances may be running")
+		f.Close()
+		return
+	}
+	holdInstanceLockLocked(f)
 }
 
 func acquireSingleInstance(stateDir string) {
 	os.MkdirAll(stateDir, 0o700)
 	lockPath := filepath.Join(stateDir, "agent.lock")
+	instanceMu.Lock()
 	instanceLockPath = lockPath
-	// Ctrl+C / SIGTERM 正常退出时清理锁
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		cleanupSingleInstance()
-		os.Exit(0)
-	}()
-	for attempt := 0; attempt < 3; attempt++ {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			fmt.Fprintf(f, "%d\n", os.Getpid())
+	instanceMu.Unlock()
+	// 等待上限：已有实例刚启动、界面还没起来时给它几秒，
+	// 期间反复试锁+探活；超时仍被占就明确退出，绝不删锁抢占。
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			// 状态目录不可写时后续 token/tsnet 状态也写不了，
+			// 但先不因锁文件本身把客户挡在门外：告警后无锁运行。
+			log.Printf("WARNING: cannot open single instance lock %s: %v (continuing without lock)", lockPath, err)
+			return
+		}
+		locked, err := tryLockFile(f)
+		if err != nil {
+			// 文件系统不支持锁（如某些网络/特殊挂载）：告警降级，
+			// 不因锁机制把程序变成打不开。
+			log.Printf("WARNING: single instance lock unsupported on %s: %v (continuing without lock)", lockPath, err)
 			f.Close()
 			return
 		}
-		// 锁已存在：探活已有实例的本地界面
+		if locked {
+			instanceMu.Lock()
+			holdInstanceLockLocked(f)
+			instanceMu.Unlock()
+			// Ctrl+C / SIGTERM 正常退出时释放锁（内核也会自动释放，
+			// 这里主要是走统一清理路径）。只在真正拿到锁后安装，
+			// 第二个实例不装，避免它退出时误清。
+			instanceSigOnce.Do(func() {
+				sigCh := make(chan os.Signal, 1)
+				signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+				go func() {
+					<-sigCh
+					cleanupSingleInstance()
+					os.Exit(0)
+				}()
+			})
+			return
+		}
+		f.Close()
+		// 锁被其他实例持有：探活其本地界面，能打开就打开并退出新进程。
 		if port := probeExistingUI(); port != "" {
 			fmt.Println("程序已经在运行，已为你打开已有界面，请不要重复双击。")
 			log.Printf("another instance already running, opened UI on port %s", port)
@@ -142,20 +258,29 @@ func acquireSingleInstance(stateDir string) {
 			}
 			os.Exit(0)
 		}
-		// 界面还没起来（刚启动）或锁残留：等一下再探，仍无则接管
-		if st, err := os.Stat(lockPath); err == nil && time.Since(st.ModTime()) < 5*time.Second && attempt < 2 {
-			time.Sleep(2 * time.Second)
-			continue
+		if time.Now().After(deadline) {
+			fmt.Println("程序已经在运行（单实例锁被占用），请不要重复双击；若界面打不开，请先在任务管理器结束旧进程再重试。")
+			log.Printf("another instance holds the single-instance lock, exiting")
+			os.Exit(0)
 		}
-		os.Remove(lockPath)
+		time.Sleep(700 * time.Millisecond)
 	}
 }
 
 func probeExistingUI() string {
-	client := &http.Client{Timeout: 600 * time.Millisecond}
+	client := &http.Client{
+		Timeout: 600 * time.Millisecond,
+		// 探活不跟随重定向，避免 UI token 被带去别处。
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	instanceMu.Lock()
+	lockPath := instanceLockPath
+	instanceMu.Unlock()
 	uiTok := ""
-	if instanceLockPath != "" {
-		uiTok = readUITokenFile(filepath.Dir(instanceLockPath))
+	if lockPath != "" {
+		uiTok = readUITokenFile(filepath.Dir(lockPath))
 	}
 	for _, port := range []string{uiPort} { // 只探自己端口：同机 Termux agent 占 18080 时不能误判已有实例退出
 		req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+port+"/uistatus", nil)

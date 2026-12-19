@@ -1,6 +1,7 @@
 # 家庭 NAS 服务部署清单（Debian 上运行）
 #
-# 数据目录（刷机后 preseed 已创建；若手动部署请先运行：sudo bash deploy/init-nas-dirs.sh）：
+# 数据目录（Debian 引导写入未实现前均为手动部署；先运行：sudo bash deploy/init-nas-dirs.sh，
+# 再 cp deploy/.env.example deploy/.env 填强密码、chmod 600 deploy/.env、sh deploy/check-env.sh）：
 #   /srv/nas               NAS 共享文件（Samba 暴露为 \\小主机IP\Data）
 #   /srv/immich/library    Immich 照片库（与 Samba 隔离，避免共享误删系统缩略图/原图）
 #   /srv/immich/postgres   Immich 数据库（严禁放在 Samba 共享目录内）
@@ -11,9 +12,13 @@
 # 然后 systemctl restart docker；或在有网环境 docker save 导出镜像包，
 # 拷到小主机 docker load 离线导入。
 #
-# 强烈建议先创建同目录 .env 设置密码再启动（至少修改 NAS_SMB_PASS 与 IMMICH_DB_PASSWORD）：
+# 必须先创建同目录 .env 设置密码再启动（NAS_SMB_PASS 与 IMMICH_DB_PASSWORD，
+# 缺失时 compose 直接报错拒绝启动，这是故意的）：
 # 启动基础 NAS：docker compose up -d
 # 同时启用 Immich：docker compose --profile immich up -d
+#
+# 端口暴露：139/445（Samba）与 2283（Immich）绑定所有网卡，局域网内可达；
+# 不要在路由器上做端口转发把它们暴露到公网，远程访问走组网。
 
 services:
   samba:
@@ -47,14 +52,21 @@ services:
       - /srv/immich/library:/usr/src/app/upload
       - /etc/localtime:/etc/localtime:ro
     depends_on:
-      - immich-redis
-      - immich-db
+      immich-redis:
+        condition: service_healthy
+      immich-db:
+        condition: service_healthy
 
   immich-redis:
     profiles: ["immich"]
     image: docker.io/valkey/valkey:8-alpine
     container_name: immich-redis
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
   immich-db:
     profiles: ["immich"]
@@ -67,6 +79,12 @@ services:
       POSTGRES_DB: immich
     volumes:
       - /srv/immich/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d immich"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
 
   # 家庭聊天：由小主机 agent 自带（tailnet :8765 的 /api/messages、/api/members），
   # 不用另装聊天服务，也不用在这里编排。消息存 agent 状态目录 chat.json。

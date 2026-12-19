@@ -1,50 +1,132 @@
 name: build
 on: [push, workflow_dispatch]
+# 构建只需读仓库；产物里含注入了 TS_AUTHKEY 的 exe/APK，不要给多余写权限。
+permissions:
+  contents: read
 jobs:
-  binaries:
+  check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: {go-version-file: agent/go.mod}
+      - name: Check gofmt
+        run: |
+          unformatted=$(gofmt -l agent phone-root/agent)
+          if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
+      - name: Vet and test agent
+        working-directory: agent
+        run: |
+          go vet -tags ts_omit_logtail ./...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet -tags ts_omit_logtail ./...
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go vet -tags ts_omit_logtail ./...
+          go test -tags ts_omit_logtail -count=1 -timeout 5m ./...
+      - name: Vet and test phone-root agent
+        working-directory: phone-root/agent
+        run: |
+          go vet -tags ts_omit_logtail ./...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet -tags ts_omit_logtail ./...
+          go test -tags ts_omit_logtail -count=1 -timeout 5m ./...
+      - name: Check tools, deploy scripts and YAML
+        env:
+          # 仅供 compose config 校验插值，不是真密码
+          NAS_SMB_PASS: ci-dummy
+          IMMICH_DB_PASSWORD: ci-dummy
+        run: |
+          python3 -m py_compile tools/operator.py tools/make_customer_exe.py
+          bash -n deploy/init-nas-dirs.sh
+          sh -n deploy/check-env.sh
+          ruby -ryaml -e 'ARGV.each { |f| YAML.load_file(f) }' \
+            github/workflows/build.yml deploy/docker-compose.yml
+          diff github/workflows/build.yml .github/workflows/build.yml
+          docker compose -f deploy/docker-compose.yml config -q
+  binaries:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: agent/go.mod}
+      # 机密缺失时构建会“成功”但 exe 无法自动组网，必须在这里拦下（不打印机密）。
+      - name: Require TS_AUTHKEY secret
+        env: {TS_AUTHKEY: '${{ secrets.TS_AUTHKEY }}'}
+        run: |
+          if [ -z "$TS_AUTHKEY" ]; then
+            echo "::error::仓库 Secret TS_AUTHKEY 为空：构建出的 exe 无法自动组网，已中止。"
+            exit 1
+          fi
       - name: Build agent binaries
         working-directory: agent
         run: |
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../family-nas-agent.exe .
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../family-nas-agent-linux .
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../family-nas-agent-android-arm64 .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../family-nas-agent.exe .
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../family-nas-agent-linux .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../family-nas-agent-android-arm64 .
       - name: Build phone-root exe
         working-directory: phone-root/agent
-        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../../phone-root-agent.exe .
+        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../../phone-root-agent.exe .
       - name: Bundle phone-root with platform-tools
         run: |
           mkdir -p phone-root-bundle/tools
           cp phone-root-agent.exe phone-root-bundle/
-          curl -fsSL https://dl.google.com/android/repository/platform-tools-latest-windows.zip -o pt.zip
+          # 固定版本 + SHA256 校验，不用 latest 浮动包（升级时版本与哈希一起改）。
+          curl -fsSL https://dl.google.com/android/repository/platform-tools_r37.0.1-win.zip -o pt.zip
+          echo "45f4d63113e895ebde0c90f194099a4676b6ac653bd28d54314a9e022bbc1a99  pt.zip" | sha256sum -c -
           unzip -q pt.zip -d pt_tmp
           cp -r pt_tmp/platform-tools/* phone-root-bundle/tools/
           test -f phone-root-bundle/tools/adb.exe
           test -f phone-root-bundle/tools/fastboot.exe
           (cd phone-root-bundle && zip -qr ../phone-root-agent-windows.zip .)
           rm -rf pt.zip pt_tmp phone-root-bundle
+      # exe 目前无代码签名（SmartScreen 会拦截，属已知现状）；校验和供客服核对下载完整性。
+      - name: Checksums and build info
+        run: |
+          sha256sum family-nas-agent.exe family-nas-agent-linux \
+            family-nas-agent-android-arm64 phone-root-agent.exe \
+            phone-root-agent-windows.zip > SHA256SUMS.txt
+          {
+            echo "commit: ${{ github.sha }}"
+            echo "ref: ${{ github.ref }}"
+            echo "go: $(go version)"
+            echo "platform-tools: r37.0.1 (sha256 verified in workflow)"
+            echo "signing: exe unsigned (no code-signing certificate yet)"
+          } > BUILD_INFO.txt
+          cat SHA256SUMS.txt BUILD_INFO.txt
       - uses: actions/upload-artifact@v4
         with:
           name: agent-binaries
+          if-no-files-found: error
+          # 产物含注入机密的 exe，缩短保留期；过期重新跑工作流即可
+          retention-days: 30
           path: |
-            family-nas-agent*
+            family-nas-agent.exe
+            family-nas-agent-linux
+            family-nas-agent-android-arm64
             phone-root-agent.exe
             phone-root-agent-windows.zip
+            SHA256SUMS.txt
+            BUILD_INFO.txt
   apk:
+    needs: check
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: {go-version-file: agent/go.mod}
+      - name: Require TS_AUTHKEY secret
+        env: {TS_AUTHKEY: '${{ secrets.TS_AUTHKEY }}'}
+        run: |
+          if [ -z "$TS_AUTHKEY" ]; then
+            echo "::error::仓库 Secret TS_AUTHKEY 为空：构建出的 APK 无法自动组网，已中止。"
+            exit 1
+          fi
       - name: Build android agent into jniLibs
         working-directory: agent
         run: |
           mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../android/app/src/main/jniLibs/arm64-v8a/libnasagent.so .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../android/app/src/main/jniLibs/arm64-v8a/libnasagent.so .
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '17'}
       - name: Accept SDK licenses
@@ -58,11 +140,30 @@ jobs:
         run: |
           mkdir -p ../android/app/src/main/jniLibs/x86_64
           export CC=$ANDROID_HOME/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang
-          GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }}" -o ../android/app/src/main/jniLibs/x86_64/libnasagent.so .
+          GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../android/app/src/main/jniLibs/x86_64/libnasagent.so .
       - uses: gradle/actions/setup-gradle@v4
         with: {gradle-version: '8.7'}
-      - name: Build APK
+      # assembleDebug = debug 签名测试包：每次构建签名密钥都不同，
+      # 覆盖安装旧版会失败，正式分发前必须换 release 签名（已知现状）。
+      - name: Build APK (debug-signed)
         working-directory: android
         run: gradle assembleDebug
+      - name: Checksums and build info
+        working-directory: android/app/build/outputs/apk/debug
+        run: |
+          sha256sum *.apk > SHA256SUMS.txt
+          {
+            echo "commit: ${{ github.sha }}"
+            echo "ref: ${{ github.ref }}"
+            echo "signing: debug-signed test APK (not for formal distribution)"
+          } > BUILD_INFO.txt
+          cat SHA256SUMS.txt BUILD_INFO.txt
       - uses: actions/upload-artifact@v4
-        with: {name: agent-apk, path: 'android/app/build/outputs/apk/debug/*.apk'}
+        with:
+          name: agent-apk
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/apk/debug/SHA256SUMS.txt
+            android/app/build/outputs/apk/debug/BUILD_INFO.txt

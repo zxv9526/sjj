@@ -240,18 +240,21 @@ abstract class FilesModule extends FamilyModule {
         filesStorageView.setText("正在连接：" + base);
         filesStorageView.setTextColor(GRAY);
         final String reqPath = filesPath;
-        io.execute(() -> {
+        final String expectedBase = base;
+        ioExecute(() -> {
             try {
                 String body = httpGet(base + "/api/files?path="
                         + URLEncoder.encode(reqPath, "UTF-8"));
                 JSONObject o = new JSONObject(body);
                 handler.post(() -> {
                     filesLoading = false;
+                    if (!expectedBase.equals(serverBase())) return;
                     renderFilesList(o);
                 });
             } catch (Exception e) {
                 handler.post(() -> {
                     filesLoading = false;
+                    if (!expectedBase.equals(serverBase())) return;
                     filesStorageView.setText("连不上小主机：" + base);
                     filesStorageView.setTextColor(Color.parseColor("#B00020"));
                     filesCapView.setText("请确认小主机开机、手机与小主机在同一 WiFi，"
@@ -330,12 +333,14 @@ abstract class FilesModule extends FamilyModule {
 
     protected void loadRecentFiles() {
         String base = serverBase();
-        io.execute(() -> {
+        if (base.isEmpty()) return;
+        ioExecute(() -> {
             try {
                 JSONObject o = new JSONObject(httpGet(base + "/api/files/recent?limit=20"));
                 org.json.JSONArray arr = o.optJSONArray("entries");
                 handler.post(() -> {
-                    if (filesRecentView == null || !filesPath.isEmpty()) return;
+                    if (filesRecentView == null || !filesPath.isEmpty()
+                            || !base.equals(serverBase())) return;
                     filesRecentView.removeAllViews();
                     if (arr == null || arr.length() == 0) {
                         filesRecentView.addView(emptyRow("暂无文件，上传后会显示在这里。"));
@@ -359,12 +364,13 @@ abstract class FilesModule extends FamilyModule {
         }
         if (q.isEmpty()) { refreshFiles(); return; }
         filesStorageView.setText("正在搜索…");
-        io.execute(() -> {
+        ioExecute(() -> {
             try {
                 JSONObject o = new JSONObject(httpGet(base + "/api/files/search?q="
                         + URLEncoder.encode(q, "UTF-8")));
                 org.json.JSONArray arr = o.optJSONArray("entries");
                 handler.post(() -> {
+                    if (!base.equals(serverBase())) return;
                     filesSearchMode = true;
                     filesPathView.setText("搜索：“" + q + "”");
                     filesBackBtn.setVisibility(View.VISIBLE);
@@ -393,6 +399,7 @@ abstract class FilesModule extends FamilyModule {
     }
 
     protected void showFilesEmpty(String s) {
+        if (filesListView == null) return;
         filesListView.removeAllViews();
         filesListView.addView(emptyRow(s));
     }
@@ -519,12 +526,13 @@ abstract class FilesModule extends FamilyModule {
         String base = serverBase();
         final String dir = filesSearchMode ? "" : filesPath;
         Toast.makeText(this, "正在上传 " + name + "…", Toast.LENGTH_SHORT).show();
-        io.execute(() -> {
+        ioExecute(() -> {
             String err = null;
+            HttpURLConnection c = null;
             try {
                 String url = base + "/api/files/upload?path="
                         + URLEncoder.encode(dir, "UTF-8");
-                HttpURLConnection c = openConn(url);
+                c = openConn(url);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setConnectTimeout(5000);
@@ -536,7 +544,9 @@ abstract class FilesModule extends FamilyModule {
                 if (size > 0) c.setFixedLengthStreamingMode(size);
                 else c.setChunkedStreamingMode(8192);
                 long sent = 0; int lastPct = -1;
-                try (InputStream in = getContentResolver().openInputStream(uri);
+                InputStream rawIn = getContentResolver().openInputStream(uri);
+                if (rawIn == null) throw new java.io.IOException("no input");
+                try (InputStream in = rawIn;
                      OutputStream out = c.getOutputStream()) {
                     byte[] buf = new byte[16384]; int n;
                     while ((n = in.read(buf)) > 0) {
@@ -560,9 +570,10 @@ abstract class FilesModule extends FamilyModule {
                             : code == 400 ? "这种文件不能存（程序/脚本文件被拒绝）"
                             : "上传失败（" + code + "）";
                 }
-                c.disconnect();
             } catch (Exception e) {
                 err = "上传失败，请确认小主机在线";
+            } finally {
+                if (c != null) c.disconnect();
             }
             final String fErr = err;
             handler.post(() -> {
@@ -584,13 +595,16 @@ abstract class FilesModule extends FamilyModule {
         String base = serverBase();
         if (base.isEmpty()) return;
         Toast.makeText(this, "正在下载 " + name + "…", Toast.LENGTH_SHORT).show();
-        io.execute(() -> {
+        ioExecute(() -> {
+            HttpURLConnection c = null;
+            Uri pendingUri = null;
             try {
                 String dlUrl = mediaId != null && !mediaId.isEmpty()
-                        ? base + "/api/media/" + mediaId
+                        ? base + "/api/media/"
+                                + URLEncoder.encode(mediaId, "UTF-8")
                         : base + "/api/files/download?path="
                                 + URLEncoder.encode(path, "UTF-8");
-                HttpURLConnection c = openConn(dlUrl);
+                c = openConn(dlUrl);
                 c.setConnectTimeout(5000);
                 c.setReadTimeout(600000);
                 authHeaders(c);
@@ -608,9 +622,13 @@ abstract class FilesModule extends FamilyModule {
                     saveUri = getContentResolver().insert(
                             android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
                     if (saveUri == null) throw new Exception("mediastore");
+                    pendingUri = saveUri;
                     fileOut = getContentResolver().openOutputStream(saveUri);
+                    if (fileOut == null) throw new Exception("mediastore out");
                 } else {
-                    File dir = new File(getExternalFilesDir(null), "downloads");
+                    File extDir = getExternalFilesDir(null);
+                    if (extDir == null) throw new Exception("no external dir");
+                    File dir = new File(extDir, "downloads");
                     if (!dir.exists()) dir.mkdirs();
                     saveFile = new File(dir, safe);
                     for (int i = 1; saveFile.exists(); i++) {
@@ -639,7 +657,6 @@ abstract class FilesModule extends FamilyModule {
                         }
                     }
                 }
-                c.disconnect();
                 if (saveUri != null && Build.VERSION.SDK_INT >= 29) {
                     android.content.ContentValues cv = new android.content.ContentValues();
                     cv.put(android.provider.MediaStore.Downloads.IS_PENDING, 0);
@@ -651,15 +668,32 @@ abstract class FilesModule extends FamilyModule {
                         .setTitle("下载完成")
                         .setMessage(name + "\n已保存到手机"
                                 + (doneUri != null ? "「下载」目录"
-                                        : "：" + doneFile.getAbsolutePath()))
+                                        : doneFile != null
+                                                ? "：" + doneFile.getAbsolutePath()
+                                                : ""))
                         .setPositiveButton("打开", (d, w) -> {
                             if (doneUri != null) openDownloadedUri(doneUri, name);
-                            else openDownloadedFile(doneFile);
+                            else if (doneFile != null) openDownloadedFile(doneFile);
+                        })
+                        .setNeutralButton("分享", (d, w) -> {
+                            Uri shareUri = doneUri != null ? doneUri
+                                    : doneFile == null ? null
+                                            : ShareProvider.uriForFile(this, doneFile);
+                            shareFile(shareUri, name);
                         })
                         .setNegativeButton("关闭", null).show());
             } catch (Exception e) {
+                // 下载中断时删掉 MediaStore 的 pending 占位，避免留不可见的残文件
+                if (pendingUri != null) {
+                    try {
+                        getContentResolver().delete(pendingUri, null, null);
+                    } catch (Exception ignored) {
+                    }
+                }
                 handler.post(() -> Toast.makeText(this,
                         "下载失败，请确认小主机在线", Toast.LENGTH_SHORT).show());
+            } finally {
+                if (c != null) c.disconnect();
             }
         });
     }
@@ -678,24 +712,10 @@ abstract class FilesModule extends FamilyModule {
     }
 
     protected void openDownloadedFile(File f) {
-        try {
-            String mime = getContentResolver().getType(Uri.fromFile(f));
-            if (mime == null) {
-                String ext = "";
-                int dot = f.getName().lastIndexOf('.');
-                if (dot > 0) ext = f.getName().substring(dot + 1).toLowerCase(Locale.ROOT);
-                mime = android.webkit.MimeTypeMap.getSingleton()
-                        .getMimeTypeFromExtension(ext);
-            }
-            Intent i = new Intent(Intent.ACTION_VIEW);
-            i.setDataAndType(Uri.fromFile(f),
-                    mime == null ? "application/octet-stream" : mime);
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(i);
-        } catch (Exception e) {
-            Toast.makeText(this, "没有能打开这个文件的应用，文件已保存在下载目录",
-                    Toast.LENGTH_LONG).show();
-        }
+        // 不用 Uri.fromFile：targetSdk 34 下跨应用传 file:// 会抛
+        // FileUriExposedException；走 ShareProvider 的 content:// 授权
+        if (f == null) return;
+        openSharedFile(f);
     }
 
     // ---------- 新建 / 重命名 / 删除 ----------
@@ -748,10 +768,12 @@ abstract class FilesModule extends FamilyModule {
 
     protected void fileOp(String apiPath, String json, String okMsg) {
         String base = serverBase();
-        io.execute(() -> {
+        if (base.isEmpty()) return;
+        ioExecute(() -> {
             String err = null;
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = openConn(base + apiPath);
+                c = openConn(base + apiPath);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setConnectTimeout(5000);
@@ -768,9 +790,10 @@ abstract class FilesModule extends FamilyModule {
                             : code == 403 ? "分类文件夹不能改名或删除"
                             : "操作失败（" + code + "）";
                 }
-                c.disconnect();
             } catch (Exception e) {
                 err = "操作失败，请确认小主机在线";
+            } finally {
+                if (c != null) c.disconnect();
             }
             final String fErr = err;
             handler.post(() -> {

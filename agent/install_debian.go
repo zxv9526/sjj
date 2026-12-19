@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/url"
 	"os"
@@ -65,25 +66,57 @@ var (
 	debianSt           = debianInstallState{State: "idle"}
 	debianCancel       context.CancelFunc
 	debianCancelReason string
+	debianGen          int64
+	// debianInstallMu 安装单飞：整个 handleDebianInstall（含 dry-run）
+	// 持锁，第二个并发安装请求立即拒绝，绝不并发写 preseed/下载
+	// 同一批文件、互相覆盖状态或重复消费 danger 确认。
+	debianInstallMu sync.Mutex
 )
+
+func copyDebianState(st debianInstallState) debianInstallState {
+	if st.Checks != nil {
+		checks := make(map[string]bool, len(st.Checks))
+		for k, v := range st.Checks {
+			checks[k] = v
+		}
+		st.Checks = checks
+	}
+	if st.BlockingReasons != nil {
+		st.BlockingReasons = append([]string{}, st.BlockingReasons...)
+	}
+	return st
+}
 
 func setDebianState(st debianInstallState) {
 	st.UpdatedAt = time.Now().Format("15:04:05")
 	debianMu.Lock()
-	debianSt = st
+	debianSt = copyDebianState(st)
 	debianMu.Unlock()
+}
+
+// setDebianStateGen 代际校验版：旧安装 goroutine 的进度/结果
+// 不得串写到新一次安装的状态上。返回是否写入。
+func setDebianStateGen(gen int64, st debianInstallState) bool {
+	st.UpdatedAt = time.Now().Format("15:04:05")
+	debianMu.Lock()
+	defer debianMu.Unlock()
+	if debianGen != gen {
+		return false
+	}
+	debianSt = copyDebianState(st)
+	return true
 }
 
 func getDebianState() debianInstallState {
 	debianMu.Lock()
 	defer debianMu.Unlock()
-	return debianSt
+	return copyDebianState(debianSt)
 }
 
 func cancelDebianByPause() {
 	debianMu.Lock()
 	cancel := debianCancel
-	downloading := debianSt.State == "downloading"
+	downloading := debianSt.State == "downloading" || debianSt.State == "checking"
 	if downloading && debianCancelReason == "" {
 		debianCancelReason = "paused"
 	}
@@ -249,7 +282,9 @@ func handleDebianCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer beginRemoteOp()()
-	res := evaluateDebianPrecheck(r.Context())
+	rctx, rcancel := remoteContext(r.Context())
+	defer rcancel()
+	res := evaluateDebianPrecheck(rctx)
 	writeJSON(w, res)
 }
 
@@ -262,7 +297,8 @@ func handleDebianStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func isSafeMirrorHost(h string) bool {
-	if h == "" || len(h) > 120 {
+	if h == "" || len(h) > 120 || strings.HasPrefix(h, ".") || strings.HasPrefix(h, "-") ||
+		strings.HasSuffix(h, ".") || strings.HasSuffix(h, "-") || strings.Contains(h, "..") {
 		return false
 	}
 	for _, c := range h {
@@ -271,6 +307,24 @@ func isSafeMirrorHost(h string) bool {
 		}
 	}
 	return true
+}
+
+// validateDebianDownloadURL kernel/initrd/agent 下载地址统一校验：
+// http/https（镜像可能只有 http，内容由 SHA256 钉死）、无内嵌凭据、
+// 无 fragment、主机字面量不得是私网/回环（域名解析面由
+// safeDialContext 在拨号时再校验，防 DNS 重绑定打内网）。
+func validateDebianDownloadURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("valid http/https url required")
+	}
+	if u.User != nil {
+		return errors.New("url with embedded credentials not allowed")
+	}
+	if u.Fragment != "" {
+		return errors.New("url fragment not allowed")
+	}
+	return validateDownloadHost(u.Hostname())
 }
 
 func isValidSHA256Hex(s string) bool {
@@ -284,13 +338,14 @@ func isValidSHA256Hex(s string) bool {
 
 func generatePassword() (string, error) {
 	const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
 	out := make([]byte, 16)
-	for i, v := range b {
-		out[i] = chars[int(v)%len(chars)]
+	for i := range out {
+		// rand.Int 拒绝采样，无取模偏差。
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(chars))))
+		if err != nil {
+			return "", err
+		}
+		out[i] = chars[n.Int64()]
 	}
 	return string(out), nil
 }
@@ -468,7 +523,7 @@ AGENT_URL=$(decode "$AGENT_URL_B64")
 tmp=$(mktemp /usr/local/bin/.family-nas-agent.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
 log "downloading agent binary"
-curl -fL --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 600 -o "$tmp" "$AGENT_URL"
+curl -fL --proto '=http,https' --proto-redir '=http,https' --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 600 -o "$tmp" "$AGENT_URL"
 echo "$AGENT_SHA256  $tmp" | sha256sum -c - > /dev/null
 chmod 0755 "$tmp"
 mv -f "$tmp" "$AGENT_BIN"
@@ -600,6 +655,7 @@ d-i finish-install/reboot_in_progress note
 }
 
 type debianProgressWriter struct {
+	gen        int64
 	w          io.Writer
 	total      int64
 	done       int64
@@ -626,8 +682,11 @@ func (p *debianProgressWriter) Write(b []byte) (int, error) {
 		pct := 0
 		if p.total > 0 {
 			pct = int(p.done * 100 / p.total)
+			if pct > 100 {
+				pct = 100
+			}
 		}
-		setDebianState(debianInstallState{
+		setDebianStateGen(p.gen, debianInstallState{
 			State:       "downloading",
 			File:        p.fileLabel,
 			Downloaded:  p.done,
@@ -646,12 +705,21 @@ func (p *debianProgressWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// maxDebianFileBytes kernel/initrd 单文件上限（initrd 含固件也远
+// 小于此），防异常/恶意响应把磁盘写满。
+const maxDebianFileBytes = 1 << 30
+
 func downloadVerifiedFile(ctx context.Context, rawURL, expectSHA, dest string, prog *debianProgressWriter) error {
+	if err := validateDebianDownloadURL(rawURL); err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
-	resp, err := (&http.Client{}).Do(req)
+	// 安全客户端：防 SSRF 拨号（域名解析到私网也拒绝）、重定向逐跳
+	// 校验、https 不降级。http 镜像仍允许（SHA256 钉死内容）。
+	resp, err := safeHTTPClient(true, req.URL.Scheme).Do(req)
 	if err != nil {
 		return err
 	}
@@ -659,8 +727,11 @@ func downloadVerifiedFile(ctx context.Context, rawURL, expectSHA, dest string, p
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("http status %d", resp.StatusCode)
 	}
+	if resp.ContentLength > maxDebianFileBytes {
+		return errors.New("download too large")
+	}
 	part := dest + ".part"
-	f, err := os.Create(part)
+	f, err := createPartFile(part)
 	if err != nil {
 		return err
 	}
@@ -668,10 +739,16 @@ func downloadVerifiedFile(ctx context.Context, rawURL, expectSHA, dest string, p
 	var dst io.Writer = io.MultiWriter(f, h)
 	if prog != nil {
 		prog.total = resp.ContentLength
+		if prog.total < 0 {
+			prog.total = 0
+		}
 		prog.w = dst
 		dst = prog
 	}
-	_, copyErr := io.Copy(dst, resp.Body)
+	written, copyErr := io.Copy(dst, io.LimitReader(resp.Body, maxDebianFileBytes+1))
+	if copyErr == nil && written > maxDebianFileBytes {
+		copyErr = errors.New("download too large")
+	}
 	closeErr := f.Close()
 	if copyErr != nil {
 		os.Remove(part)
@@ -689,6 +766,33 @@ func downloadVerifiedFile(ctx context.Context, rawURL, expectSHA, dest string, p
 	return os.Rename(part, dest)
 }
 
+// debianBinding danger 确认绑定的全部落盘面：目标盘、镜像、
+// kernel/initrd/agent 的下载 URL（以 SHA256 形式绑定，避免签名
+// URL 原文进确认串）与内容哈希、carry_over（是否把机密带进新
+// 系统）、dry_run、工作目录与 preseed 内容哈希。任一变化都必须
+// 重新推送 danger 确认。preseed 哈希取打码版（随机密码与机密
+// base64 块已打码），同一参数重试时 binding 稳定不变，客服可
+// 按上次返回的 binding 原样推送确认弹窗。
+func debianBinding(targetDisk, mirrorHost, kernelURL, kernelSHA, initrdURL, initrdSHA, agentURL, agentSHA string, carryOver, dryRun bool, workDir, maskedPreseed, carryIDHash string) string {
+	urlHash := func(u string) string {
+		if u == "" {
+			return "-"
+		}
+		sum := sha256.Sum256([]byte(u))
+		return hex.EncodeToString(sum[:])
+	}
+	preseedSum := sha256.Sum256([]byte(maskedPreseed))
+	if carryIDHash == "" {
+		carryIDHash = "-"
+	}
+	return fmt.Sprintf("debian|target=%s|mirror=%s|kernel_url_sha256=%s|kernel_sha=%s|initrd_url_sha256=%s|initrd_sha=%s|agent_url_sha256=%s|agent_sha=%s|carry_over=%v|carry_id_sha256=%s|dry_run=%v|work_dir=%s|preseed_sha256=%s",
+		targetDisk, mirrorHost,
+		urlHash(kernelURL), strings.ToLower(kernelSHA),
+		urlHash(initrdURL), strings.ToLower(initrdSHA),
+		urlHash(agentURL), strings.ToLower(agentSHA),
+		carryOver, carryIDHash, dryRun, workDir, hex.EncodeToString(preseedSum[:]))
+}
+
 // POST /install/debian
 // 前置硬校验 + danger 确认校验 + 国内源 preseed 生成与镜像 SHA256 下载校验骨架。
 // 在测试小主机完成实机验证前，不直接写 ESP/BCD 或执行 shutdown 重启。
@@ -701,6 +805,18 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// 单飞：已有安装（含 dry-run）在进行时立即拒绝，不解析参数、
+	// 不改状态、不消费 danger 确认。并发安装会互相覆盖 preseed/
+	// kernel/initrd 落盘文件与状态，绝不允许。
+	if !debianInstallMu.TryLock() {
+		addOp("客服尝试重复准备安装 Debian，已拒绝（已有安装进行中）")
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "another debian install is in progress", "debian": getDebianState()})
+		return
+	}
+	defer debianInstallMu.Unlock()
 	var req struct {
 		KernelURL    string `json:"kernel_url"`
 		KernelSHA256 string `json:"kernel_sha256"`
@@ -722,6 +838,11 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: invalid json", http.StatusBadRequest)
 		return
 	}
+	req.MirrorHost = strings.TrimSpace(req.MirrorHost)
+	req.KernelURL = strings.TrimSpace(req.KernelURL)
+	req.InitrdURL = strings.TrimSpace(req.InitrdURL)
+	req.KernelSHA256 = strings.ToLower(strings.TrimSpace(req.KernelSHA256))
+	req.InitrdSHA256 = strings.ToLower(strings.TrimSpace(req.InitrdSHA256))
 	if req.MirrorHost == "" {
 		req.MirrorHost = "mirrors.tuna.tsinghua.edu.cn"
 	}
@@ -729,18 +850,18 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: invalid mirror_host", http.StatusBadRequest)
 		return
 	}
-	if strings.TrimSpace(req.KernelURL) == "" {
+	if req.KernelURL == "" {
 		req.KernelURL = fmt.Sprintf("https://%s/debian/dists/bookworm/main/installer-amd64/current/images/netboot/debian-installer/amd64/linux", req.MirrorHost)
 	}
-	if strings.TrimSpace(req.InitrdURL) == "" {
+	if req.InitrdURL == "" {
 		req.InitrdURL = fmt.Sprintf("https://%s/debian/dists/bookworm/main/installer-amd64/current/images/netboot/debian-installer/amd64/initrd.gz", req.MirrorHost)
 	}
-	if !strings.HasPrefix(req.KernelURL, "https://") && !strings.HasPrefix(req.KernelURL, "http://") {
-		http.Error(w, "bad request: valid kernel_url required", http.StatusBadRequest)
+	if err := validateDebianDownloadURL(req.KernelURL); err != nil {
+		http.Error(w, "bad request: kernel_url: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if !strings.HasPrefix(req.InitrdURL, "https://") && !strings.HasPrefix(req.InitrdURL, "http://") {
-		http.Error(w, "bad request: valid initrd_url required", http.StatusBadRequest)
+	if err := validateDebianDownloadURL(req.InitrdURL); err != nil {
+		http.Error(w, "bad request: initrd_url: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	if !isValidSHA256Hex(req.KernelSHA256) || !isValidSHA256Hex(req.InitrdSHA256) {
@@ -750,9 +871,8 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 	req.AgentURL = strings.TrimSpace(req.AgentURL)
 	req.AgentSHA256 = strings.ToLower(strings.TrimSpace(req.AgentSHA256))
 	if req.AgentURL != "" {
-		u, err := url.Parse(req.AgentURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-			http.Error(w, "bad request: agent_url must be an http/https URL without embedded credentials", http.StatusBadRequest)
+		if err := validateDebianDownloadURL(req.AgentURL); err != nil {
+			http.Error(w, "bad request: agent_url: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 		if !isValidSHA256Hex(req.AgentSHA256) {
@@ -768,9 +888,22 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer beginRemoteOp()()
+	// 前置检测与后续下载都挂 remoteContext：客户暂停即取消，
+	// 不再出现暂停后检测/下载照常跑完的情况。
+	rctx, rcancel := remoteContext(r.Context())
+	defer rcancel()
+	if rctx.Err() != nil || !remoteIsEnabled() {
+		writeJSON(w, map[string]any{"ok": false, "error": "remote control paused by customer"})
+		return
+	}
 
 	setDebianState(debianInstallState{State: "checking", MirrorHost: req.MirrorHost, Message: "正在执行安装前置安全校验"})
-	pre := evaluateDebianPrecheck(r.Context())
+	pre := evaluateDebianPrecheck(rctx)
+	if !remoteIsEnabled() {
+		setDebianState(debianInstallState{State: "cancelled", MirrorHost: req.MirrorHost, Message: "已由您暂停并取消 Debian 安装准备"})
+		writeJSON(w, map[string]any{"ok": false, "state": "cancelled", "error": "remote control paused by customer"})
+		return
+	}
 	if !pre.Ready {
 		setDebianState(debianInstallState{
 			State:           "blocked",
@@ -801,13 +934,6 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// danger 绑定具体操作参数，确认后换盘/换镜像/干跑转真刷都必须重新确认。
-	binding := fmt.Sprintf("debian|target=%s|mirror=%s|kernel_sha=%s|initrd_sha=%s|agent_sha=%s|dry_run=%v", targetDisk, req.MirrorHost, strings.ToLower(req.KernelSHA256), strings.ToLower(req.InitrdSHA256), req.AgentSHA256, req.DryRun)
-	if !consumeDangerConfirmation(req.InstructID, binding) {
-		writeJSON(w, map[string]any{"ok": false, "error": "danger确认与本次安装参数不匹配或已过期/已使用，请按 binding 重新推送确认弹窗", "binding": binding})
-		return
-	}
-
 	username := "nas"
 	password, err := generatePassword()
 	if err != nil {
@@ -828,6 +954,36 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		Config:    cfg,
 	}
 	preseed := buildDebianPreseed(req.MirrorHost, username, password, targetDisk, agentOpts)
+	maskedPreseed := maskPreseedPreview(preseed, password, token, cfg.AuthKey)
+	workDir := "debian-install"
+	if exe, err := os.Executable(); err == nil {
+		workDir = filepath.Join(filepath.Dir(exe), "debian-install")
+	}
+	// danger 绑定全部落盘面：目标盘/镜像/kernel+initrd+agent 下载
+	// URL 与内容哈希/carry_over/dry_run/工作目录/preseed 内容哈希。
+	// 确认后换盘、换下载地址、改 carry_over、换落盘目录都必须
+	// 重新确认。binding 含打码 preseed 哈希，同一参数重试稳定。
+	// carry 身份面哈希：hostname/token/authkey/control_url 任一在
+	// 确认后变化，binding 即变化（只进哈希，不进明文）。
+	carryIDHash := ""
+	if carryOver {
+		sum := sha256.Sum256([]byte(agentOpts.Hostname + "\x00" + token + "\x00" + cfg.AuthKey + "\x00" + cfg.ControlURL))
+		carryIDHash = hex.EncodeToString(sum[:])
+	}
+	binding := debianBinding(targetDisk, req.MirrorHost,
+		req.KernelURL, req.KernelSHA256, req.InitrdURL, req.InitrdSHA256,
+		req.AgentURL, req.AgentSHA256, carryOver, req.DryRun, workDir, maskedPreseed, carryIDHash)
+	if !remoteIsEnabled() {
+		setDebianState(debianInstallState{State: "cancelled", MirrorHost: req.MirrorHost, Message: "已由您暂停并取消 Debian 安装准备"})
+		writeJSON(w, map[string]any{"ok": false, "state": "cancelled", "error": "remote control paused by customer"})
+		return
+	}
+	if !consumeDangerConfirmation(req.InstructID, binding) {
+		setDebianState(debianInstallState{State: "blocked", MirrorHost: req.MirrorHost, Checks: pre.Checks, TargetDisk: targetDisk, Message: "等待客户在界面确认危险操作（danger 确认未匹配/已过期）"})
+		writeJSON(w, map[string]any{"ok": false, "error": "danger确认与本次安装参数不匹配或已过期/已使用，请按 binding 重新推送确认弹窗", "binding": binding})
+		return
+	}
+
 	if req.DryRun {
 		setDebianState(debianInstallState{
 			State:      "dry_run_ok",
@@ -841,7 +997,8 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 			"ok":                true,
 			"state":             "dry_run_ok",
 			"precheck":          pre,
-			"preseed_preview":   maskPreseedPreview(preseed, password, token, cfg.AuthKey),
+			"preseed_preview":   maskedPreseed,
+			"binding":           binding,
 			"kernel_url":        req.KernelURL,
 			"initrd_url":        req.InitrdURL,
 			"agent_url":         req.AgentURL,
@@ -856,34 +1013,51 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	workDir := "debian-install"
-	if exe, err := os.Executable(); err == nil {
-		workDir = filepath.Join(filepath.Dir(exe), "debian-install")
+	if !remoteIsEnabled() {
+		setDebianState(debianInstallState{State: "cancelled", MirrorHost: req.MirrorHost, Message: "已由您暂停并取消 Debian 安装准备"})
+		writeJSON(w, map[string]any{"ok": false, "state": "cancelled", "error": "remote control paused by customer"})
+		return
 	}
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
+	// 工作目录含 preseed（机密+系统密码）：0700，且已存在目录也收紧。
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		setDebianState(debianInstallState{State: "error", TargetDisk: targetDisk, Username: username, Message: err.Error()})
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	_ = os.Chmod(workDir, 0o700)
 	preseedPath := filepath.Join(workDir, "preseed.cfg")
+	// WriteFile 对已存在文件不改权限，写后显式 Chmod 0600 兜底。
 	if err := os.WriteFile(preseedPath, []byte(preseed), 0o600); err != nil {
 		setDebianState(debianInstallState{State: "error", TargetDisk: targetDisk, Username: username, Message: err.Error()})
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	_ = os.Chmod(preseedPath, 0o600)
 
 	kernelPath := filepath.Join(workDir, "linux")
 	initrdPath := filepath.Join(workDir, "initrd.gz")
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+	ctx, cancel := context.WithTimeout(rctx, 30*time.Minute)
 	debianMu.Lock()
+	debianGen++
+	gen := debianGen
 	debianCancel = cancel
 	debianCancelReason = ""
+	paused := !remoteIsEnabled()
+	if paused {
+		// 暂停发生在注册之前：自取消，绝不在暂停状态下下载。
+		debianCancelReason = "paused"
+	}
 	debianMu.Unlock()
+	if paused {
+		cancel()
+	}
 	defer func() {
 		cancel()
 		debianMu.Lock()
-		debianCancel = nil
-		debianCancelReason = ""
+		if debianGen == gen {
+			debianCancel = nil
+			debianCancelReason = ""
+		}
 		debianMu.Unlock()
 	}()
 
@@ -926,7 +1100,7 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		Message:     "正在下载并校验 Debian 安装内核",
 	})
 	if err := downloadVerifiedFile(ctx, req.KernelURL, req.KernelSHA256, kernelPath, &debianProgressWriter{
-		fileLabel: "linux", mirrorHost: req.MirrorHost, workDir: workDir,
+		gen: gen, fileLabel: "linux", mirrorHost: req.MirrorHost, workDir: workDir,
 		targetDisk: targetDisk, username: username, checks: pre.Checks, preseed: preseedPath,
 	}); err != nil {
 		handleDownloadErr("kernel", err)
@@ -946,13 +1120,18 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		Message:     "正在下载并校验 Debian initrd",
 	})
 	if err := downloadVerifiedFile(ctx, req.InitrdURL, req.InitrdSHA256, initrdPath, &debianProgressWriter{
-		fileLabel: "initrd.gz", mirrorHost: req.MirrorHost, workDir: workDir,
+		gen: gen, fileLabel: "initrd.gz", mirrorHost: req.MirrorHost, workDir: workDir,
 		targetDisk: targetDisk, username: username, checks: pre.Checks, kernelPath: kernelPath, preseed: preseedPath,
 	}); err != nil {
 		handleDownloadErr("initrd", err)
 		return
 	}
 
+	if !remoteIsEnabled() {
+		setDebianState(debianInstallState{State: "cancelled", MirrorHost: req.MirrorHost, WorkDir: workDir, TargetDisk: targetDisk, Username: username, Message: "已由您暂停，安装文件已下载但未进入 staged"})
+		writeJSON(w, map[string]any{"ok": false, "state": "cancelled", "error": "remote control paused by customer"})
+		return
+	}
 	msg := "前置校验、危险确认与内核/initrd SHA256 校验已完成；ESP/BCD 引导写入与重启需在 Windows 测试机实测后启用"
 	setDebianState(debianInstallState{
 		State:       "staged",

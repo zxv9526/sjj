@@ -1,8 +1,7 @@
 package main
 
 import (
-	"crypto/rand"
-	"encoding/hex"
+	"context"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -81,8 +80,14 @@ func checkAdminWarning() {
 	if runtime.GOOS != "windows" {
 		return
 	}
-	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
-		"([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
+		"([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)")
+	capw := &cappedWriter{limit: 4096}
+	cmd.Stdout = capw
+	err := runCmdTree(ctx, cmd)
+	out, _ := capw.bytes()
 	if err == nil && strings.TrimSpace(string(out)) == "False" {
 		uiMu.Lock()
 		uiAdminWarning = "当前不是管理员权限，硬件检测可能不准确、后续安装也需要管理员权限。请关闭程序，右键本程序 → 以管理员身份运行。"
@@ -182,14 +187,14 @@ func uiAuthed(r *http.Request) bool {
 }
 
 func initUIAuth(stateDir string) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return
-	}
-	uiAuthToken = hex.EncodeToString(b)
+	// 随机源失败必须 fail closed（randHex 内部 Fatal），
+	// 绝不能让 uiAuthToken 为空导致 uiGuard 跳过鉴权。
+	uiAuthToken = randHex(16)
 	if stateDir != "" {
 		_ = os.MkdirAll(stateDir, 0o700)
-		_ = os.WriteFile(filepath.Join(stateDir, "ui-token"), []byte(uiAuthToken), 0o600)
+		if err := writeFileAtomic(filepath.Join(stateDir, "ui-token"), []byte(uiAuthToken), 0o600); err != nil {
+			log.Printf("write ui-token failed (existing-instance UI open may fail): %v", err)
+		}
 	}
 }
 
@@ -418,6 +423,8 @@ poll();
 		writeJSON(w, map[string]any{"ok": true})
 		go func() {
 			time.Sleep(200 * time.Millisecond)
+			killAllProcTrees()
+			cancelDownloadByPause()
 			closeActiveTsnet()
 			if uiLn != nil {
 				uiLn.Close()
@@ -431,9 +438,21 @@ poll();
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		// 先释放真锁再提权启动新进程，否则新进程拿不到锁会误判双开退出。
 		cleanupSingleInstance()
 		if err := relaunchAsAdmin(); err != nil {
-			recreateSingleInstanceLock()
+			if !reacquireSingleInstanceLock() {
+				// 锁已被其他实例接管，本进程必须退出避免双开。
+				writeJSON(w, map[string]any{"ok": false, "error": "another instance took over, this process will exit"})
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				go func() {
+					time.Sleep(150 * time.Millisecond)
+					os.Exit(0)
+				}()
+				return
+			}
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
@@ -492,6 +511,11 @@ poll();
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
+		if !snapshotUI().NeedActivation {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		code := strings.TrimSpace(r.FormValue("code"))
 		if k, _ := parseAuthInputFull(code); k == "" {
 			setUINeedActivation(true, "机密或激活码不正确，请检查后重新粘贴")
@@ -513,7 +537,7 @@ poll();
 		ln, err = net.Listen("tcp", "127.0.0.1:"+port)
 		if err == nil {
 			uiLn = ln
-			go http.Serve(ln, uiGuard(mux))
+			go (&http.Server{Handler: uiGuard(mux), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}).Serve(ln)
 			if runtime.GOOS == "windows" {
 				openBrowser("http://127.0.0.1:" + port + "/?t=" + uiAuthToken)
 			}

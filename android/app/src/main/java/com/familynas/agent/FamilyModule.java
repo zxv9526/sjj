@@ -68,15 +68,18 @@ import java.util.concurrent.Executors;
  */
 /** 模块：FamilyModule。由 MainActivity 拆分，继承链见 README 维护说明。 */
 abstract class FamilyModule extends ChatModule {
+    private boolean loadingMembers;
+
     protected void loadMembers() {
         String base = serverBase();
-        if (membersList == null) return;
+        if (membersList == null || loadingMembers) return;
         if (base.isEmpty()) {
             contactsEmptyDesc = "在设置页加入家庭后，家人会出现在这里";
             renderContacts();
             return;
         }
-        io.execute(() -> {
+        loadingMembers = true;
+        ioExecute(() -> {
             try {
                 JSONObject o = new JSONObject(httpGet(base + "/api/members"));
                 org.json.JSONArray arr = o.optJSONArray("members");
@@ -93,6 +96,8 @@ abstract class FamilyModule extends ChatModule {
                     }
                 }
                 handler.post(() -> {
+                    loadingMembers = false;
+                    if (!base.equals(serverBase())) return;
                     contactNames.clear();
                     contactNames.addAll(names);
                     contactDescs.clear();
@@ -102,6 +107,8 @@ abstract class FamilyModule extends ChatModule {
                 });
             } catch (Exception e) {
                 handler.post(() -> {
+                    loadingMembers = false;
+                    if (!base.equals(serverBase())) return;
                     if (contactNames.isEmpty())
                         contactsEmptyDesc = "连不上小主机，确认开机后重新进入本页";
                     renderContacts();
@@ -131,20 +138,24 @@ abstract class FamilyModule extends ChatModule {
 
     /** 用配对令牌加入家庭，换成员令牌保存。 */
     protected void joinFamily() {
+        if (nameInput == null || tokenInput == null) return;
         String base = serverBase();
         String name = nameInput.getText().toString().trim();
         String at = tokenInput.getText().toString().trim();
+        if (at.isEmpty()) at = pref(KEY_AGENT_TOKEN);
         if (base.isEmpty() || name.isEmpty() || at.isEmpty()) {
             Toast.makeText(this, "请填服务器地址、你的名字和配对令牌", Toast.LENGTH_SHORT).show();
             return;
         }
-        io.execute(() -> {
+        final String pairingToken = at;
+        ioExecute(() -> {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = openConn(base + "/api/members");
+                c = openConn(base + "/api/members");
                 c.setRequestMethod("POST"); c.setDoOutput(true);
                 c.setConnectTimeout(3000); c.setReadTimeout(3000);
                 c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                c.setRequestProperty("X-Agent-Token", at);
+                c.setRequestProperty("X-Agent-Token", pairingToken);
                 JSONObject o = new JSONObject(); o.put("name", name);
                 try (OutputStream out = c.getOutputStream()) {
                     out.write(o.toString().getBytes(StandardCharsets.UTF_8));
@@ -153,19 +164,33 @@ abstract class FamilyModule extends ChatModule {
                 InputStream respIn = code < 300 ? c.getInputStream() : c.getErrorStream();
                 String body = respIn == null ? "" : new String(
                         readAllBytesCompat(respIn), StandardCharsets.UTF_8);
-                c.disconnect();
                 if (code < 200 || code >= 300) throw new Exception(body);
                 String ft = new JSONObject(body).optString("family_token");
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                        .putString(KEY_NAME, name).putString(KEY_FAMILY_TOKEN, ft)
-                        .putString(KEY_AGENT_TOKEN, at).apply();
+                if (ft.isEmpty()) throw new Exception("empty family_token");
                 handler.post(() -> {
+                    // 加入途中服务器被切换：令牌属于旧服务器，不能存到新服务器名下
+                    if (!base.equals(serverBase())) {
+                        Toast.makeText(this, "服务器已切换，请重新加入家庭",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    SharedPreferences.Editor e =
+                            getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+                    e.putString(KEY_NAME, name);
+                    putSecret(e, KEY_FAMILY_TOKEN, ft);
+                    putSecret(e, KEY_AGENT_TOKEN, pairingToken);
+                    e.apply();
                     Toast.makeText(this, "已加入家庭", Toast.LENGTH_SHORT).show();
-                    lastMsgId = 0; pollMessages(); loadMembers();
+                    // 不重置消息游标：同服务器重新加入时重置会全量重拉并重复渲染；
+                    // 换服务器时 saveServerAddress 已清游标/缓存
+                    pollMessages();
+                    loadMembers();
                 });
             } catch (Exception e) {
                 handler.post(() -> Toast.makeText(this,
                         "加入失败，请确认地址和配对令牌", Toast.LENGTH_SHORT).show());
+            } finally {
+                if (c != null) c.disconnect();
             }
         });
     }
