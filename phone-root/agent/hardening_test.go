@@ -241,15 +241,28 @@ func TestBackupVerifyBindsDetectedAndHashRecheck(t *testing.T) {
 	defer func() { token = oldToken }()
 	atomic.StoreInt32(&remoteEnabled, 1)
 	dir := t.TempDir()
-	writeTestImage(t, filepath.Join(dir, "boot.img"), "ANDROID!", (1<<20)+1)
-	writeTestImage(t, filepath.Join(dir, "init_boot.img"), "ANDROID!", (1<<20)+2)
-	writeTestImage(t, filepath.Join(dir, "vbmeta.img"), "AVB0", 8192)
+	// 备份目录必须精确匹配 <device>_<serial>，镜像放进对应子目录
+	backupDir := filepath.Join(dir, "panther_SERIAL123")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestImage(t, filepath.Join(backupDir, "boot.img"), "ANDROID!", (1<<20)+1)
+	writeTestImage(t, filepath.Join(backupDir, "init_boot.img"), "ANDROID!", (1<<20)+2)
+	writeTestImage(t, filepath.Join(backupDir, "vbmeta.img"), "AVB0", 8192)
 	backupBindMu.Lock()
-	lastDetectSerial, lastDetectDevice = "SERIAL123", "panther"
+	lastDetect = detectSnapshot{Serial: "SERIAL123", Device: "panther",
+		Fingerprint: testFingerprint, Battery: 90, BatteryKnown: true, At: time.Now()}
 	backupBindMu.Unlock()
+	oldList := listDevicesFn
+	listDevicesFn = func(ctx context.Context) deviceLists {
+		return deviceLists{ADBFound: true, FastbootFound: true,
+			ADB:      []map[string]string{{"serial": "SERIAL123", "state": "device"}},
+			Fastboot: []map[string]string{}}
+	}
 	defer func() {
+		listDevicesFn = oldList
 		backupBindMu.Lock()
-		lastDetectSerial, lastDetectDevice = "", ""
+		lastDetect = detectSnapshot{}
 		backupBindMu.Unlock()
 		clearBackupBinding()
 	}()
@@ -264,7 +277,7 @@ func TestBackupVerifyBindsDetectedAndHashRecheck(t *testing.T) {
 	}
 
 	// 不写 serial：绑定到 detect 到的手机
-	req = httptest.NewRequest(http.MethodPost, "/phone/backup/verify?dir="+dir, nil)
+	req = httptest.NewRequest(http.MethodPost, "/phone/backup/verify?dir="+dir+"&create_manifest=true", nil)
 	req.Header.Set("X-Agent-Token", token)
 	rec = httptest.NewRecorder()
 	handleBackupVerify(rec, req)
@@ -284,7 +297,7 @@ func TestBackupVerifyBindsDetectedAndHashRecheck(t *testing.T) {
 		t.Fatal("文件未变时哈希复检应通过")
 	}
 	// 校验后替换文件：flash 前复检必须作废
-	writeTestImage(t, filepath.Join(dir, "boot.img"), "ANDROID!", (1<<20)+99)
+	writeTestImage(t, filepath.Join(backupDir, "boot.img"), "ANDROID!", (1<<20)+99)
 	if recheckBackupBindingHashes(context.Background()) {
 		t.Fatal("文件被替换后哈希复检应失败")
 	}
