@@ -343,6 +343,11 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 		writePaused(w)
 		return
 	}
+	if destructiveCommand(req.Cmd) != "" {
+		addOp("客服尝试执行危险命令，已被系统拦截")
+		writeJSON(w, map[string]any{"error": "destructive command blocked: use structured install/flash flow with customer confirmation"})
+		return
+	}
 	addOp("客服执行了远程命令")
 	defer beginRemoteOp()()
 	ctx, cancel := context.WithTimeout(rctx, time.Duration(secs)*time.Second)

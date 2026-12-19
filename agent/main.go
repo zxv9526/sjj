@@ -407,6 +407,11 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"error": "remote control paused by customer"})
 		return
 	}
+	if destructiveCommand(req.Cmd) != "" {
+		addOp("客服尝试执行危险命令，已被系统拦截")
+		writeJSON(w, map[string]any{"error": "destructive command blocked: use structured install/flash flow with customer confirmation"})
+		return
+	}
 	addOp("客服执行了远程命令")
 
 	var cmd *exec.Cmd
