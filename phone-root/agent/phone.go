@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,7 +18,7 @@ import (
 	"time"
 )
 
-// 刷机工具查找顺序：exe 同目录 tools/ -> 系统 PATH
+// 刷机工具查找顺序：exe 同目录 tools/ -> platform-tools/ -> exe 同目录 -> 系统 PATH
 func findTool(name string) string {
 	if runtime.GOOS == "windows" {
 		name += ".exe"
@@ -29,7 +30,7 @@ func findTool(name string) string {
 			filepath.Join(d, "platform-tools", name),
 			filepath.Join(d, name),
 		} {
-			if _, err := os.Stat(p); err == nil {
+			if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
 				return p
 			}
 		}
@@ -40,25 +41,76 @@ func findTool(name string) string {
 	return ""
 }
 
+const maxToolOutput = 256 << 10
+
+// runToolErr 跑 adb/fastboot：超时杀直系进程、输出限长、WaitDelay 防子孙
+// 占管道挂死。不用进程树杀：adb server 是常驻守护进程，杀掉会打断
+// 客服正在进行的 adb 操作，下次调用它自己会重启。
+func runToolErr(ctx context.Context, timeout time.Duration, tool string, args ...string) (string, error) {
+	if tool == "" {
+		return "", errors.New("tool not found")
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, tool, args...)
+	cmd.WaitDelay = time.Second
+	prepareToolCmd(cmd)
+	cmd.Env = filteredEnv()
+	capw := &cappedWriter{limit: maxToolOutput}
+	cmd.Stdout = capw
+	cmd.Stderr = capw
+	err := cmd.Run()
+	out, truncated := capw.bytes()
+	text := strings.TrimSpace(string(out))
+	if truncated {
+		text += "\n...(output truncated)"
+	}
+	if ctx.Err() == context.DeadlineExceeded {
+		return text, errors.New("timeout")
+	}
+	if ctx.Err() != nil {
+		return text, ctx.Err()
+	}
+	return text, err
+}
+
+func runToolTimeout(timeout time.Duration, tool string, args ...string) string {
+	return runToolCtx(context.Background(), timeout, tool, args...)
+}
+
+// runToolCtx 兼容旧调用的字符串版：失败时回可读标记，解析方需注意过滤。
+func runToolCtx(ctx context.Context, timeout time.Duration, tool string, args ...string) string {
+	out, err := runToolErr(ctx, timeout, tool, args...)
+	if err != nil && out == "" {
+		if err.Error() == "timeout" {
+			return "(timeout)"
+		}
+		if err.Error() == "tool not found" {
+			return "(tool not found)"
+		}
+		return "(" + err.Error() + ")"
+	}
+	return out
+}
+
 func runTool(tool string, args ...string) string {
 	return runToolTimeout(20*time.Second, tool, args...)
 }
 
-func runToolTimeout(timeout time.Duration, tool string, args ...string) string {
-	if tool == "" {
-		return "(tool not found)"
+// validSerial 序列号白名单：来自 adb/fastboot 输出、会作为 -s 参数回传，
+// 拒绝以 - 开头或含空白/控制字符的值，防参数注入与解析串位。
+func validSerial(serial string) bool {
+	if serial == "" || len(serial) > 64 || strings.HasPrefix(serial, "-") {
+		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, tool, args...).CombinedOutput()
-	if ctx.Err() == context.DeadlineExceeded {
-		return "(timeout)"
+	for _, c := range serial {
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '.' || c == '_' || c == ':' || c == '-'
+		if !ok {
+			return false
+		}
 	}
-	s := strings.TrimSpace(string(out))
-	if err != nil && s == "" {
-		s = err.Error()
-	}
-	return s
+	return true
 }
 
 // parseDeviceList 解析 adb/fastboot devices 输出，过滤 daemon 提示行（* 开头）。
@@ -66,7 +118,7 @@ func parseDeviceList(out string) []map[string]string {
 	list := []map[string]string{}
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(strings.TrimSpace(line))
-		if len(f) < 2 || f[0] == "List" || strings.HasPrefix(f[0], "*") {
+		if len(f) < 2 || f[0] == "List" || strings.HasPrefix(f[0], "*") || !validSerial(f[0]) {
 			continue
 		}
 		list = append(list, map[string]string{"serial": f[0], "state": f[1]})
@@ -74,21 +126,57 @@ func parseDeviceList(out string) []map[string]string {
 	return list
 }
 
+// parseGetvar 从 fastboot getvar 输出提取值：兼容 "(bootloader) key: value"、
+// "key: value"、"key:value"；提取不到返回 ""（调用方保留 raw 供人工判断）。
+func parseGetvar(out, key string) string {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "(bootloader)"))
+		if strings.HasPrefix(line, key+":") {
+			return strings.TrimSpace(strings.TrimPrefix(line, key+":"))
+		}
+	}
+	return ""
+}
+
 func handlePhoneStatus(w http.ResponseWriter, r *http.Request) {
 	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if !guardRemote(w, "查看手机连接状态") {
 		return
 	}
 	defer beginRemoteOp()()
+	rctx, rcancel := remoteContext(r.Context())
+	defer rcancel()
+	ctx, cancel := context.WithTimeout(rctx, 60*time.Second)
+	defer cancel()
 	adb, fb := findTool("adb"), findTool("fastboot")
-	adbOut, fbOut := runTool(adb, "devices"), runTool(fb, "devices")
-	fbList := parseDeviceList(fbOut)
+	adbOut := runToolCtx(ctx, 15*time.Second, adb, "devices")
+	fbOut := runToolCtx(ctx, 15*time.Second, fb, "devices")
+	adbList, fbList := parseDeviceList(adbOut), parseDeviceList(fbOut)
+	ready := 0
+	adbState := "none"
+	for _, dev := range adbList {
+		if dev["state"] == "device" {
+			ready++
+		} else if adbState == "none" {
+			adbState = dev["state"]
+		}
+	}
+	if ready == 1 {
+		adbState = "single"
+	} else if ready > 1 {
+		adbState = "multiple"
+	}
 	resp := map[string]any{
 		"adb_found": adb != "", "fastboot_found": fb != "",
-		"adb_devices": adbOut, "adb_device_list": parseDeviceList(adbOut),
+		"adb_state": adbState, "fastboot_state": "none",
+		"adb_devices": adbOut, "adb_device_list": adbList,
 		"fastboot_devices": fbOut, "fastboot_device_list": fbList,
 		"version": version,
 	}
@@ -101,22 +189,24 @@ func handlePhoneStatus(w http.ResponseWriter, r *http.Request) {
 		resp["fastboot_serial"] = fbList[0]["serial"]
 		info := map[string]string{}
 		for _, k := range []string{"product", "unlocked", "current-slot", "is-userspace"} {
-			out := runTool(fb, "-s", fbList[0]["serial"], "getvar", k)
-			info[k] = out
-			for _, line := range strings.Split(out, "\n") {
-				// 高通/小米/一加等机型返回带 "(bootloader) " 前缀，先去掉再匹配
-				line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "(bootloader)"))
-				if strings.HasPrefix(line, k+":") {
-					info[k] = strings.TrimSpace(strings.TrimPrefix(line, k+":"))
-				}
+			out := runToolCtx(ctx, 8*time.Second, fb, "-s", fbList[0]["serial"], "getvar", k)
+			info[k] = parseGetvar(out, k)
+			if info[k] == "" && out != "" {
+				info[k+"_raw"] = out
 			}
 		}
 		resp["fastboot_info"] = info
-		// 部分机型 getvar unlocked 无结果，oem device-info 原始输出作辅助判断
-		resp["oem_device_info"] = runTool(fb, "-s", fbList[0]["serial"], "oem", "device-info")
+		if info["unlocked"] == "" {
+			// 部分机型 getvar unlocked 无结果，oem device-info 原始输出作辅助判断
+			resp["oem_device_info"] = runToolCtx(ctx, 8*time.Second, fb, "-s", fbList[0]["serial"], "oem", "device-info")
+		}
 	}
 	writeJSON(w, resp)
 }
+
+// phoneStateMu 串行化 detect 与 backup/verify：两者都会改备份绑定，
+// 并发时不允许 verify 给旧手机的备份绑定到新手机上。
+var phoneStateMu sync.Mutex
 
 // 检测手机型号/版本/解锁状态，刷机前必须先跑这个
 func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
@@ -124,17 +214,25 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	if !guardRemote(w, "检测手机型号和版本") {
 		return
 	}
 	defer beginRemoteOp()()
+	rctx, rcancel := remoteContext(r.Context())
+	defer rcancel()
+	ctx, cancel := context.WithTimeout(rctx, 90*time.Second)
+	defer cancel()
 	adb := findTool("adb")
 	if adb == "" {
 		updateFlashStage("detect", "blocked", "电脑缺少 adb 工具")
 		writeJSON(w, map[string]any{"error": "adb not found", "adb_found": false, "fastboot_found": findTool("fastboot") != ""})
 		return
 	}
-	devices := runTool(adb, "devices")
+	devices := runToolCtx(ctx, 15*time.Second, adb, "devices")
 	list := parseDeviceList(devices)
 	var ready []string
 	state := "none"
@@ -152,22 +250,34 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(ready) == 0 {
+		// adb 无可用设备时看一眼 fastboot：手机可能已经在 fastboot 模式，
+		// 不能误报成“等 USB 调试授权”让客户白等。
+		if fb := findTool("fastboot"); fb != "" {
+			fbOut := runToolCtx(ctx, 10*time.Second, fb, "devices")
+			if fbList := parseDeviceList(fbOut); len(fbList) == 1 {
+				updateFlashStage("detect", "blocked", "手机已在 fastboot 模式，无法读取系统版本，请先重启进系统再检测")
+				writeJSON(w, map[string]any{"adb_state": "fastboot", "serial": fbList[0]["serial"],
+					"adb_devices": devices, "adb_device_list": list,
+					"fastboot_devices": fbOut, "fastboot_device_list": fbList, "props": map[string]string{}})
+				return
+			} else if len(fbList) > 1 {
+				updateFlashStage("detect", "blocked", "检测到多台 fastboot 设备，请只留一台手机")
+				writeJSON(w, map[string]any{"adb_state": "multiple", "adb_devices": devices, "adb_device_list": list,
+					"fastboot_devices": fbOut, "fastboot_device_list": fbList, "props": map[string]string{}})
+				return
+			}
+		}
 		updateFlashStage("detect", "blocked", "等待连接手机或授权 USB 调试（"+state+"）")
 		writeJSON(w, map[string]any{"adb_state": state, "adb_devices": devices, "adb_device_list": list, "props": map[string]string{}})
 		return
 	}
 	serial := ready[0]
-	backupBindMu.Lock()
-	if lastDetectSerial != "" && lastDetectSerial != serial {
-		backupBind = nil
-		flashMu.Lock()
-		flashSt.BackupVerified = false
-		flashMu.Unlock()
+	phoneStateMu.Lock()
+	defer phoneStateMu.Unlock()
+	allProps := map[string]string{}
+	if bulk, err := runToolErr(ctx, 20*time.Second, adb, "-s", serial, "shell", "getprop"); err == nil {
+		allProps = parseBulkGetprop(bulk)
 	}
-	lastDetectSerial = serial
-	backupBindMu.Unlock()
-	state = "device"
-	allProps := parseBulkGetprop(runTool(adb, "-s", serial, "shell", "getprop"))
 	props := map[string]string{}
 	for _, k := range []string{
 		"ro.product.model", "ro.product.device", "ro.product.brand",
@@ -181,16 +291,44 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 	} {
 		if v, ok := allProps[k]; ok {
 			props[k] = v
+		} else if len(allProps) == 0 {
+			// 批量 getprop 整体失败才逐个补读；批量成功时缺失即该机型无此属性，
+			// 逐个补读只会白等（每项最长一个超时）。
+			if v, err := runToolErr(ctx, 8*time.Second, adb, "-s", serial, "shell", "getprop", k); err == nil {
+				props[k] = strings.TrimSpace(v)
+			} else {
+				props[k] = ""
+			}
 		} else {
-			props[k] = runTool(adb, "-s", serial, "shell", "getprop", k)
+			props[k] = ""
 		}
 	}
-	if strings.TrimSpace(props["ro.product.device"]) == "" && strings.TrimSpace(props["ro.build.fingerprint"]) == "" {
+	device := strings.TrimSpace(props["ro.product.device"])
+	// 换了手机（或备份绑定与当前手机对不上，含绑定时没写序列号的情况）：
+	// 旧备份校验立即作废，防拿上一台的备份放行这一台刷机。
+	backupBindMu.Lock()
+	serialChanged := lastDetectSerial != "" && lastDetectSerial != serial
+	bindMismatch := backupBind != nil && (backupBind.Serial != serial ||
+		(backupBind.Device != "" && device != "" && !strings.EqualFold(backupBind.Device, device)))
+	if serialChanged || bindMismatch {
+		backupBind = nil
+	}
+	lastDetectSerial = serial
+	if device != "" {
+		lastDetectDevice = device
+	}
+	backupBindMu.Unlock()
+	if serialChanged || bindMismatch {
+		flashMu.Lock()
+		flashSt.BackupVerified = false
+		flashMu.Unlock()
+	}
+	if device == "" && strings.TrimSpace(props["ro.build.fingerprint"]) == "" {
 		updateFlashStage("detect", "blocked", "手机属性读取失败，请重新插拔并授权 USB 调试")
 	} else {
-		updateFlashStage("detect", "done", strings.TrimSpace(props["ro.product.model"]+" ("+props["ro.product.device"]+")"))
+		updateFlashStage("detect", "done", strings.TrimSpace(props["ro.product.model"]+" ("+device+")"))
 	}
-	writeJSON(w, map[string]any{"adb_state": state, "serial": serial, "props": props, "adb_devices": devices, "adb_device_list": list})
+	writeJSON(w, map[string]any{"adb_state": "device", "serial": serial, "props": props, "adb_devices": devices, "adb_device_list": list})
 }
 
 func parseBulkGetprop(out string) map[string]string {
@@ -227,6 +365,10 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	var req struct {
 		Title   string `json:"title"`
 		Body    string `json:"body"`
@@ -235,6 +377,10 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || req.Body == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if len([]rune(req.Title)) > 100 || len([]rune(req.Body)) > 4000 || len([]rune(req.Confirm)) > 50 {
+		http.Error(w, "bad request: instruct text too long", http.StatusRequestEntityTooLarge)
 		return
 	}
 	if req.Title == "" {
@@ -263,7 +409,25 @@ func handleInstructStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// danger 确认状态在暂停期间不外露（见 remote.go 只读闸门说明）。
+	if !guardRemoteReadOnly(w, "查看弹窗确认状态") {
+		return
+	}
 	writeJSON(w, instructStatusFields())
+}
+
+// invalidateDangerAckOnPause 客户暂停即撤销已给出的 danger 确认：
+// 恢复后客服必须重新推送弹窗、客户重新确认，不能拿暂停前的确认继续。
+func invalidateDangerAckOnPause() {
+	instructMu.Lock()
+	defer instructMu.Unlock()
+	if instructDanger && instructAcked && !instructConsumed {
+		instructConsumed = true
+	}
 }
 
 // danger 确认一次一用且会过期：弹窗推送后 30 分钟内须确认，
@@ -332,21 +496,42 @@ func instructStatusFields() map[string]any {
 }
 
 // phoneHint 给客户界面的手机连接中文提示，3 秒缓存避免频繁跑 adb/fastboot。
+// 计算在后台进行：uistatus 轮询不被 adb 调用堵住，过期时先回旧值。
 var (
-	phoneHintMu   sync.Mutex
-	phoneHintText string
-	phoneHintAt   time.Time
+	phoneHintMu        sync.Mutex
+	phoneHintText      string
+	phoneHintAt        time.Time
+	phoneHintComputing bool
 )
 
 func phoneHint() string {
 	phoneHintMu.Lock()
-	defer phoneHintMu.Unlock()
 	if phoneHintText != "" && time.Since(phoneHintAt) < 3*time.Second {
-		return phoneHintText
+		text := phoneHintText
+		phoneHintMu.Unlock()
+		return text
 	}
-	hint := computePhoneHint()
-	phoneHintText, phoneHintAt = hint, time.Now()
-	return hint
+	if phoneHintComputing {
+		text := phoneHintText
+		phoneHintMu.Unlock()
+		if text == "" {
+			return "正在检测手机连接…"
+		}
+		return text
+	}
+	phoneHintComputing = true
+	stale := phoneHintText
+	phoneHintMu.Unlock()
+	go func() {
+		hint := computePhoneHint()
+		phoneHintMu.Lock()
+		phoneHintText, phoneHintAt, phoneHintComputing = hint, time.Now(), false
+		phoneHintMu.Unlock()
+	}()
+	if stale == "" {
+		return "正在检测手机连接…"
+	}
+	return stale
 }
 
 func computePhoneHint() string {
@@ -354,28 +539,44 @@ func computePhoneHint() string {
 	if adb == "" && fb == "" {
 		return "缺少刷机工具，请把配对码发给客服"
 	}
+	var fbList, adbList []map[string]string
 	if fb != "" {
-		if list := parseDeviceList(runToolTimeout(3*time.Second, fb, "devices")); len(list) > 1 {
-			return "检测到多台 fastboot 设备，请只保留需要刷机的手机"
-		} else if len(list) == 1 {
-			return "手机已处于 fastboot 模式，等待客服操作"
-		}
+		fbList = parseDeviceList(runToolTimeout(3*time.Second, fb, "devices"))
 	}
 	if adb != "" {
-		list := parseDeviceList(runToolTimeout(3*time.Second, adb, "devices"))
-		if len(list) > 1 {
-			return "检测到多台手机或模拟器，请拔掉多余设备只保留一台"
+		adbList = parseDeviceList(runToolTimeout(3*time.Second, adb, "devices"))
+	}
+	return hintFromLists(fbList, adbList)
+}
+
+// hintFromLists 纯判定逻辑（可测）：fastboot 与 adb 同时有设备也算多台。
+func hintFromLists(fbList, adbList []map[string]string) string {
+	ready := 0
+	unauthorized, offline := false, false
+	for _, dev := range adbList {
+		switch dev["state"] {
+		case "device":
+			ready++
+		case "unauthorized":
+			unauthorized = true
+		case "offline":
+			offline = true
 		}
-		for _, dev := range list {
-			switch dev["state"] {
-			case "device":
-				return "已检测到手机，等待客服检测"
-			case "unauthorized":
-				return "请在手机屏幕上点“允许 USB 调试”"
-			case "offline":
-				return "手机连接异常，请重新插拔数据线"
-			}
-		}
+	}
+	if len(fbList) > 1 || ready > 1 || (len(fbList) == 1 && ready >= 1) {
+		return "检测到多台手机，请拔掉多余设备只保留需要刷机的一台"
+	}
+	if len(fbList) == 1 {
+		return "手机已处于 fastboot 模式，等待客服操作"
+	}
+	if ready == 1 {
+		return "已检测到手机，等待客服检测"
+	}
+	if unauthorized {
+		return "请在手机屏幕上点“允许 USB 调试”"
+	}
+	if offline {
+		return "手机连接异常，请重新插拔数据线"
 	}
 	return "未检测到手机，请检查数据线并打开 USB 调试"
 }
@@ -414,33 +615,46 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer beginRemoteOp()()
+	phoneStateMu.Lock()
+	defer phoneStateMu.Unlock()
+	rctx, rcancel := remoteContext(r.Context())
+	defer rcancel()
 	q := r.URL.Query()
 	dir, device, serial := q.Get("dir"), q.Get("device"), q.Get("serial")
 	var partitions []string
 	if s := q.Get("partitions"); s != "" {
 		partitions = strings.Split(s, ",")
 	}
-	if r.Body != nil {
+	if r.ContentLength != 0 {
 		var req struct {
 			Dir        string   `json:"dir"`
 			Device     string   `json:"device"`
 			Serial     string   `json:"serial"`
 			Partitions []string `json:"partitions"`
 		}
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req) == nil {
-			if dir == "" {
-				dir = req.Dir
-			}
-			if device == "" {
-				device = req.Device
-			}
-			if serial == "" {
-				serial = req.Serial
-			}
-			if len(partitions) == 0 {
-				partitions = req.Partitions
-			}
+		// body 解析失败必须报错，不能静默退回默认目录校验错备份还绑定放行。
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+			http.Error(w, "bad request: invalid json body", http.StatusBadRequest)
+			return
 		}
+		if dir == "" {
+			dir = req.Dir
+		}
+		if device == "" {
+			device = req.Device
+		}
+		if serial == "" {
+			serial = req.Serial
+		}
+		if len(partitions) == 0 {
+			partitions = req.Partitions
+		}
+	}
+	device = strings.TrimSpace(device)
+	serial = strings.TrimSpace(serial)
+	if serial != "" && !validSerial(serial) {
+		http.Error(w, "bad request: invalid serial", http.StatusBadRequest)
+		return
 	}
 	if len(partitions) == 0 {
 		partitions = []string{"boot", "init_boot", "vbmeta"}
@@ -453,6 +667,27 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 		markBackupVerified(false, "备份校验清单不合规")
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "partitions": partitions})
 		return
+	}
+	// 与最近 detect 到的手机对不上直接拒绝；没写 device/serial 时
+	// 用 detect 结果绑定，绑定永远落到一台具体手机上。
+	backupBindMu.Lock()
+	detectedSerial, detectedDevice := lastDetectSerial, lastDetectDevice
+	backupBindMu.Unlock()
+	if detectedSerial != "" && serial != "" && serial != detectedSerial {
+		markBackupVerified(false, "备份序列号与当前手机不一致")
+		writeJSON(w, map[string]any{"ok": false, "error": "serial does not match detected device", "detected_serial": detectedSerial})
+		return
+	}
+	if detectedDevice != "" && device != "" && !strings.EqualFold(device, detectedDevice) {
+		markBackupVerified(false, "备份机型与当前手机不一致")
+		writeJSON(w, map[string]any{"ok": false, "error": "device does not match detected device", "detected_device": detectedDevice})
+		return
+	}
+	if serial == "" {
+		serial = detectedSerial
+	}
+	if device == "" {
+		device = detectedDevice
 	}
 	if dir == "" {
 		if exe, err := os.Executable(); err == nil {
@@ -469,8 +704,12 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	base := dir
-	// 列出根目录下含镜像文件的子目录
-	entries, _ := os.ReadDir(base)
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		markBackupVerified(false, "备份目录不存在")
+		writeJSON(w, map[string]any{"ok": false, "dir": base, "error": "backup dir not readable: " + err.Error(), "missing": partitions})
+		return
+	}
 	var subdirs []string
 	for _, e := range entries {
 		if e.IsDir() && dirHasImage(filepath.Join(base, e.Name())) {
@@ -500,6 +739,13 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 		if match == "" && dirHasImage(base) &&
 			(serial == "" || strings.Contains(baseLower, strings.ToLower(serial))) &&
 			(device == "" || strings.Contains(baseLower, strings.ToLower(device))) {
+			match = "."
+		}
+		if match == "" && len(subdirs) == 1 {
+			// 只有一个备份子目录时不强求目录名含序列号，绑定仍落到检测到的手机。
+			match = subdirs[0]
+		}
+		if match == "" && len(subdirs) == 0 && dirHasImage(base) {
 			match = "."
 		}
 		if match == "" {
@@ -544,10 +790,15 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 		}
 		// 优先无槽位后缀的同名文件；只有 _a/_b 两个候选时视为歧义不放行
 		chosen := ""
+		exact := 0
 		for _, c := range cands {
 			if strings.TrimSuffix(strings.ToLower(filepath.Base(c)), ".img") == part {
 				chosen = c
+				exact++
 			}
+		}
+		if exact > 1 {
+			chosen = ""
 		}
 		if chosen == "" && len(cands) == 1 {
 			chosen = cands[0]
@@ -557,7 +808,7 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 			files[part] = map[string]any{"valid": false, "error": "ambiguous slot images, specify dir", "candidates": cands}
 			continue
 		}
-		entry := verifyPartitionImage(part, chosen)
+		entry := verifyPartitionImageCtx(rctx, part, chosen)
 		files[part] = entry
 		if !entry["valid"].(bool) {
 			invalid = append(invalid, part)
@@ -601,8 +852,14 @@ func dirHasImage(dir string) bool {
 	return false
 }
 
-// verifyPartitionImage 校验镜像魔数与最小尺寸并算 SHA256。
+const maxPartitionImageBytes = 2 << 30
+
+// verifyPartitionImage 校验镜像魔数与尺寸并算 SHA256。
 func verifyPartitionImage(part, path string) map[string]any {
+	return verifyPartitionImageCtx(context.Background(), part, path)
+}
+
+func verifyPartitionImageCtx(ctx context.Context, part, path string) map[string]any {
 	entry := map[string]any{"path": path, "valid": false}
 	f, err := os.Open(path)
 	if err != nil {
@@ -616,6 +873,14 @@ func verifyPartitionImage(part, path string) map[string]any {
 		return entry
 	}
 	entry["size"] = st.Size()
+	if !st.Mode().IsRegular() {
+		entry["error"] = "not a regular file"
+		return entry
+	}
+	if st.Size() > maxPartitionImageBytes {
+		entry["error"] = "image too large"
+		return entry
+	}
 	head := make([]byte, 8)
 	n, _ := io.ReadFull(f, head)
 	head = head[:n]
@@ -624,9 +889,24 @@ func verifyPartitionImage(part, path string) map[string]any {
 		return entry
 	}
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		entry["error"] = err.Error()
-		return entry
+	// 分块哈希并检查 ctx：客户暂停时大镜像校验立即停，不继续读盘。
+	buf := make([]byte, 1<<20)
+	for {
+		if err := ctx.Err(); err != nil {
+			entry["error"] = "cancelled: " + err.Error()
+			return entry
+		}
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			h.Write(buf[:n])
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			entry["error"] = rerr.Error()
+			return entry
+		}
 	}
 	entry["sha256"] = hex.EncodeToString(h.Sum(nil))
 	base := strings.TrimSuffix(part, "_a")
@@ -708,6 +988,7 @@ var (
 	backupBindMu     sync.Mutex
 	backupBind       *backupBinding
 	lastDetectSerial string
+	lastDetectDevice string
 	flashMu          sync.Mutex
 	flashSt          = flashStageState{
 		Step:       "detect",
@@ -764,6 +1045,63 @@ func backupBindingValid() bool {
 	return backupBind != nil && time.Since(backupBind.VerifiedAt) < 2*time.Hour
 }
 
+// recheckBackupBindingHashes 进入 flash 阶段前重新哈希绑定目录的镜像：
+// 校验通过后文件被替换/损坏/删掉都不能再放行。失败即作废绑定。
+func recheckBackupBindingHashes(ctx context.Context) bool {
+	backupBindMu.Lock()
+	bind := backupBind
+	backupBindMu.Unlock()
+	if bind == nil || time.Since(bind.VerifiedAt) >= 2*time.Hour {
+		return false
+	}
+	for _, part := range bind.Partitions {
+		want, ok := bind.Hashes[part]
+		if !ok || want == "" {
+			clearBackupBinding()
+			return false
+		}
+		path := findPartitionFile(bind.Dir, part)
+		if path == "" {
+			clearBackupBinding()
+			return false
+		}
+		entry := verifyPartitionImageCtx(ctx, part, path)
+		if entry["valid"] != true || entry["sha256"] != want {
+			clearBackupBinding()
+			return false
+		}
+	}
+	return true
+}
+
+// findPartitionFile 在目录一层找分区镜像（无槽位后缀优先，歧义返回 ""）。
+func findPartitionFile(dir, part string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	var exact, slotted []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := strings.TrimSuffix(strings.ToLower(e.Name()), ".img")
+		switch name {
+		case part:
+			exact = append(exact, filepath.Join(dir, e.Name()))
+		case part + "_a", part + "_b":
+			slotted = append(slotted, filepath.Join(dir, e.Name()))
+		}
+	}
+	if len(exact) == 1 {
+		return exact[0]
+	}
+	if len(exact) == 0 && len(slotted) == 1 {
+		return slotted[0]
+	}
+	return ""
+}
+
 var requiredBackupPartitions = []string{"boot", "init_boot", "vbmeta"}
 var knownBackupPartitions = map[string]bool{
 	"boot": true, "init_boot": true, "vendor_boot": true, "vbmeta": true,
@@ -806,6 +1144,9 @@ func handlePhoneStage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet {
+		if !guardRemoteReadOnly(w, "查看刷机进度") {
+			return
+		}
 		writeJSON(w, map[string]any{"stage": getFlashStage(), "steps": flashSteps})
 		return
 	}
@@ -839,22 +1180,34 @@ func handlePhoneStage(w http.ResponseWriter, r *http.Request) {
 	if !guardRemote(w, "更新刷机步骤："+def.Label) {
 		return
 	}
-	flashMu.Lock()
-	if def.Key == "flash" && (!flashSt.BackupVerified || !backupBindingValid()) {
+	if def.Key == "flash" {
+		// 哈希复检在 flashMu 外做（读盘慢，且避免与 backupBindMu 锁序交叉）。
+		rctx, rcancel := remoteContext(r.Context())
+		ok := recheckBackupBindingHashes(rctx)
+		rcancel()
+		flashMu.Lock()
+		verified := flashSt.BackupVerified
 		flashMu.Unlock()
-		writeJSON(w, map[string]any{
-			"ok":    false,
-			"error": "原厂分区备份尚未通过 /phone/backup/verify 校验，禁止进入刷入阶段",
-			"stage": getFlashStage(),
-		})
-		return
+		if !ok || !verified {
+			writeJSON(w, map[string]any{
+				"ok":    false,
+				"error": "原厂分区备份尚未通过 /phone/backup/verify 校验（或校验后文件已变更），禁止进入刷入阶段",
+				"stage": getFlashStage(),
+			})
+			return
+		}
 	}
+	flashMu.Lock()
 	flashSt.Step = def.Key
 	flashSt.StepNum = def.Num
 	flashSt.TotalSteps = len(flashSteps)
 	flashSt.Label = def.Label
 	flashSt.Status = req.Status
-	flashSt.Detail = strings.TrimSpace(req.Detail)
+	detail := strings.TrimSpace(req.Detail)
+	if r := []rune(detail); len(r) > 200 {
+		detail = string(r[:200])
+	}
+	flashSt.Detail = detail
 	flashSt.UpdatedAt = time.Now().Format("15:04:05")
 	cur := flashSt
 	flashMu.Unlock()

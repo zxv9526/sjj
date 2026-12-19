@@ -80,9 +80,12 @@ func initSetupCode(stateDir string) string {
 	discStateMu.Lock()
 	defer discStateMu.Unlock()
 	path := filepath.Join(stateDir, "setup-code.txt")
-	if b, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(b))) == 8 {
-		setupCode = strings.TrimSpace(string(b))
-		return setupCode
+	if b, err := os.ReadFile(path); err == nil {
+		if code := strings.TrimSpace(string(b)); len(code) == 8 && allDigits(code) {
+			_ = os.Chmod(path, 0o600)
+			setupCode = code
+			return setupCode
+		}
 	}
 	n, err := rand.Int(rand.Reader, big.NewInt(100000000))
 	if err != nil {
@@ -100,6 +103,7 @@ func currentSetupCode() string { discStateMu.Lock(); defer discStateMu.Unlock();
 type setupAttempt struct {
 	count       int
 	lockedUntil time.Time
+	lastSeen    time.Time
 }
 
 const (
@@ -127,16 +131,36 @@ func verifySetupCode(code, srcIP string) bool {
 		return true
 	}
 	if att == nil {
-		if len(setupAttemptsByIP) > 1024 { // 防伪造源 IP 撑爆内存：清过期项
+		// 防多源 IP 撑爆内存：先清过期锁定与久未尝试项，仍超上限
+		// 就淘汰最旧的未锁定项。绝不因表满拒绝新来源的校验，
+		// 否则攻击者刷满表即可把管理员锁在门外。
+		if len(setupAttemptsByIP) >= 1024 {
 			for ip, a := range setupAttemptsByIP {
-				if !a.lockedUntil.IsZero() && now.After(a.lockedUntil) {
+				if (!a.lockedUntil.IsZero() && now.After(a.lockedUntil)) ||
+					now.Sub(a.lastSeen) > setupLockout {
 					delete(setupAttemptsByIP, ip)
 				}
 			}
 		}
+		for len(setupAttemptsByIP) >= 1024 {
+			oldestIP, oldest := "", time.Time{}
+			for ip, a := range setupAttemptsByIP {
+				if !a.lockedUntil.IsZero() && now.Before(a.lockedUntil) {
+					continue // 锁定中的不淘汰，防借淘汰绕过锁定
+				}
+				if oldestIP == "" || a.lastSeen.Before(oldest) {
+					oldestIP, oldest = ip, a.lastSeen
+				}
+			}
+			if oldestIP == "" {
+				break
+			}
+			delete(setupAttemptsByIP, oldestIP)
+		}
 		att = &setupAttempt{}
 		setupAttemptsByIP[srcIP] = att
 	}
+	att.lastSeen = now
 	att.count++
 	if att.count >= setupMaxAttempts {
 		att.lockedUntil = now.Add(setupLockout)
@@ -190,17 +214,22 @@ func discoveryHostname() string {
 }
 
 // discoveryInfo 是发现回复的全部字段：只有识别信息，绝不含 token/authkey。
+// 无鉴权接口最小化：UDP 发现与 /api/discover 只回 Android 实际需要的
+// service/hostname/chat_port/configured/need_activation/nonce；
+// version/os/arch/discovery_port/lan_ips 不进发现 JSON（版本与系统
+// 信息是给攻击者的指纹、lan_ips 泄露全部网卡地址），字段保留仅供
+// chat.go 的局域网 /health 显式组装（该口收紧需 chat.go 配合）。
 type discoveryInfo struct {
 	Service        string   `json:"service"`
-	Version        string   `json:"version"`
+	Version        string   `json:"-"`
 	Hostname       string   `json:"hostname"`
-	OS             string   `json:"os"`
-	Arch           string   `json:"arch"`
+	OS             string   `json:"-"`
+	Arch           string   `json:"-"`
 	ChatPort       int      `json:"chat_port"`
-	DiscoveryPort  int      `json:"discovery_port"`
+	DiscoveryPort  int      `json:"-"`
 	Configured     bool     `json:"configured"`
 	NeedActivation bool     `json:"need_activation"`
-	LANIPs         []string `json:"lan_ips"`
+	LANIPs         []string `json:"-"`
 	Nonce          string   `json:"nonce,omitempty"`
 }
 
@@ -455,6 +484,12 @@ func serveDiscovery(conn *net.UDPConn) {
 		if src == nil || src.IP == nil || src.Port == 0 ||
 			src.IP.IsMulticast() || src.IP.IsUnspecified() ||
 			src.IP.Equal(net.IPv4bcast) {
+			continue
+		}
+		// 只回局域网私有/回环来源：发现口若被端口转发或主机有公网
+		// IP，不向公网来源回识别信息，也不做反射放大跳板。
+		// Android 局域网广播与同机回环都是私有/回环，不受影响。
+		if !isPrivateSourceIP(src.IP) {
 			continue
 		}
 		nonce, ok := parseDiscoveryRequest(buf[:n])

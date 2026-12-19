@@ -15,31 +15,43 @@
 
 二、项目是什么
 --------------------------------------------------------------------
-两个独立的 Windows exe，Go + tsnet 编写，GitHub 工作流构建：
+两个独立的 Windows exe + 一个 Android APK，Go + tsnet 编写，
+GitHub 工作流构建：
 1. family-nas-agent.exe（agent/）
    客户小主机双击运行，自动组网，界面显示配对码，
    Muse 远程检测硬件后帮客户刷 Debian、部署 NAS 和家庭聊天服务。
-2. phone-root-agent.exe（phone-root/agent/）
+   注意现状：Debian 安装目前只到 staged（前置校验、danger 确认、
+   preseed、镜像下载校验），ESP/BCD 引导写入和重启未实现，
+   还不能真正刷入；不要把回连/部署写成已打通。
+2. phone-root-agent.exe（phone-root/agent/，产物为含 platform-tools
+   的 zip）
    客户电脑双击运行，手机 USB 连接电脑，
    Muse 远程检测手机、弹窗指导客户按键进 fastboot、刷 root。
+   注意现状：Magisk 修补/解锁/刷入自动化未实现，现阶段客服经
+   远程命令手工操作；备份校验接口已做，刷前必须通过。
+3. APK（android/，已集成 libnasagent.so 与原生界面，不是空壳；
+   目前 debug 签名测试包，语音/视频通话为界面占位）
 
 两个 exe 必须分开，不要整合。客户一般不会命令行，
 客户操作只有：双击 exe、把配对码发给客服、按弹窗操作。
 
 三、已经定好的决定，不要再建议推翻
 --------------------------------------------------------------------
-1. 组网密钥从 GitHub Secrets（TS_AUTHKEY）构建时注入 exe，
-   客户不需要输入激活码、不需要扫码。
+1. 组网密钥从 GitHub Secrets（TS_AUTHKEY）构建时注入 exe/APK，
+   客户不需要输入激活码、不需要扫码。注入的密钥带 tag:customer，
+   配合 ACL 做客户隔离（见下一条）。
    我知道密钥能被提取，这一点我不担心，不要再提。
    exe 只发付费客户，泄露了撤销换新，后台也能随时踢掉乱连的设备。
    不要再建议取消内嵌密钥或改回客户粘贴激活码，
    也不要把密钥提取列为安全风险反复提醒。
+   tools/make_customer_exe.py 的 HC2 尾部嵌入已下线（默认拒绝运行，
+   现行 agent 也不再读尾部标记），不要建议恢复这条路线。
 2. 新 Tailscale 网已配 ACL：只有我和 operator 能连客户机 8765 端口，
    客户之间互连不上。不要建议改 ACL 规则。
 3. 代码推送仓库、用 GitHub Actions 工作流构建 exe 和 APK，
    不直接发构建好的 exe。工作流文件在 .github/workflows/build.yml，
    github/workflows/build.yml 是无点副本（Muse 推不了 .github 路径，
-   靠复制覆盖更新），不要建议删除它。
+   靠复制覆盖更新），不要建议删除它；两份内容应保持一致。
 4. Go 版本 go 1.27.4 是当前环境实际版本，构建已成功，不要建议改版本。
 5. 刷机和 NAS 分开两个 exe，不要建议合并代码成一个程序；
    共享代码重构可以提建议，但不要动手。
@@ -61,9 +73,16 @@
 
 五、当前已知待完善（可在此基础上深化，不要重复报已解决的）
 --------------------------------------------------------------------
-1. 刷机版激活码标记与 tools/make_customer_exe.py 不匹配。
-2. Windows 管理员权限（UAC）提示，检测 SecureBoot/BitLocker 需要。
-3. 客户关闭远程控制开关 + 操作日志展示。
-4. APK 还是空壳，未集成 agent。
-5. 刷机固件下载校验、分区备份、进度接口未做。
-6. 真机测试未做：Windows 双击组网、真手机 USB 连接。
+已解决、不要再报：UAC 提权提示、客户暂停远程控制开关 + 操作日志、
+APK 集成 agent、固件下载 HTTPS+SHA256 校验、原厂分区备份校验、
+刷机五步进度接口、HC2 尾部嵌入下线。
+
+仍待完善：
+1. Debian ESP/BCD 引导写入与重启未实现（只到 staged）；
+   Debian 首次开机回连代码已写，未经真机验证。
+2. Magisk 修补/解锁/刷入自动化未实现，靠客服手工远程命令。
+3. exe 未代码签名（SmartScreen/杀毒误报）；APK 为 debug 签名，
+   正式分发需 release 签名（否则升级覆盖安装会失败）。
+4. 语音/视频通话为界面占位，WebRTC 未接入。
+5. 真机测试未做：Windows 小主机刷 Debian 全流程、真手机刷 root
+   全流程、APK 真实组网联调。真机验收前不要当可售卖服务。

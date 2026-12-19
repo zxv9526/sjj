@@ -3,6 +3,9 @@ package main
 // 家庭聊天服务端：agent 自带，不用另装。
 // 接口（tailnet :8765 与局域网/本机 :8766，均为令牌鉴权）：
 //   POST /api/members   加入家庭（需 X-Agent-Token 配对令牌），返回成员令牌
+//   DELETE /api/members?name=X  撤销成员令牌（配对令牌，或成员撤销自己）
+// 暂停远程控制时：配对令牌对聊天/文件的读写一律 403，成员令牌不受影响
+// （见 authz.go）。成员令牌只存 SHA-256 哈希，旧明文自动迁移。
 //   GET  /api/members   成员列表（成员令牌或配对令牌）
 //   POST /api/messages  发消息（成员令牌 X-Family-Token 或配对令牌）
 //   GET  /api/messages?since=<id>  拉取 since 之后的消息
@@ -71,9 +74,11 @@ type mediaMeta struct {
 }
 
 type chatMember struct {
-	Name   string `json:"name"`
-	Token  string `json:"token,omitempty"`
-	Joined string `json:"joined"`
+	ID        string `json:"id,omitempty"` // 稳定 ID，文件所有权判定用，不对外暴露
+	Name      string `json:"name"`
+	Token     string `json:"token,omitempty"`      // 旧版明文令牌，加载时迁移为哈希并清除
+	TokenHash string `json:"token_hash,omitempty"` // SHA-256(成员令牌) 十六进制
+	Joined    string `json:"joined"`
 }
 
 type chatStore struct {
@@ -86,6 +91,9 @@ var (
 	chatMu       sync.Mutex
 	chatStateDir string
 	chatCache    *chatStore
+	// chatLoadBroken 表示 chat.json 存在但读不了（权限等）且无法隔离：
+	// 此时拒绝保存，绝不用空库覆盖原文件。
+	chatLoadBroken bool
 )
 
 func initChat(stateDir string) { chatStateDir = stateDir }
@@ -98,31 +106,88 @@ func loadChatLocked() *chatStore {
 	}
 	st := &chatStore{NextID: 1}
 	b, err := os.ReadFile(chatPath())
-	if err == nil {
+	switch {
+	case err == nil:
 		if uerr := json.Unmarshal(b, st); uerr != nil {
 			// 损坏文件隔离保留，优先恢复上一份好备份，绝不静默空库覆盖。
 			quarantine := chatPath() + ".corrupt-" + time.Now().Format("20060102150405")
 			_ = os.Rename(chatPath(), quarantine)
 			st = &chatStore{NextID: 1}
 			if bb, berr := os.ReadFile(chatPath() + ".bak"); berr == nil {
-				_ = json.Unmarshal(bb, st)
+				bak := &chatStore{NextID: 1}
+				if json.Unmarshal(bb, bak) == nil {
+					st = bak
+				}
 			}
 		}
-		var maxID int64
-		for _, m := range st.Messages {
-			if m.ID > maxID {
-				maxID = m.ID
+	case !os.IsNotExist(err):
+		// 文件存在但读不了（权限/IO 错误）：先尝试隔离再恢复备份；
+		// 隔离也失败则标记 broken，后续保存一律拒绝，防空库覆盖原数据。
+		quarantine := chatPath() + ".corrupt-" + time.Now().Format("20060102150405")
+		if os.Rename(chatPath(), quarantine) != nil {
+			chatLoadBroken = true
+			log.Printf("chat.json unreadable (%v); refusing to overwrite it", err)
+		} else if bb, berr := os.ReadFile(chatPath() + ".bak"); berr == nil {
+			bak := &chatStore{NextID: 1}
+			if json.Unmarshal(bb, bak) == nil {
+				st = bak
 			}
-		}
-		if st.NextID <= maxID {
-			st.NextID = maxID + 1
 		}
 	}
+	var maxID int64
+	for _, m := range st.Messages {
+		if m.ID > maxID {
+			maxID = m.ID
+		}
+	}
+	if st.NextID <= maxID {
+		st.NextID = maxID + 1
+	}
+	if len(st.Messages) > maxChatMessages {
+		st.Messages = st.Messages[len(st.Messages)-maxChatMessages:]
+	}
+	// 成员去重（同名保留第一个）+ 旧明文令牌迁移为哈希 + 补稳定 ID。
+	seen := map[string]bool{}
+	members := st.Members[:0]
+	migrated := false
+	for _, m := range st.Members {
+		if m.Name == "" || seen[m.Name] {
+			migrated = true
+			continue
+		}
+		seen[m.Name] = true
+		if m.Token != "" {
+			if m.TokenHash == "" {
+				m.TokenHash = memberTokenHash(m.Token)
+			}
+			m.Token = ""
+			migrated = true
+		}
+		if m.ID == "" {
+			m.ID = randToken()
+			migrated = true
+		}
+		members = append(members, m)
+	}
+	st.Members = members
 	chatCache = st
+	if migrated && !chatLoadBroken {
+		// 立即落盘清除明文；.bak 也同步为迁移后版本，
+		// 否则备份里仍留着旧明文令牌（saveChatLocked 会把旧文件复制成 .bak）。
+		if saveChatLocked(st) == nil {
+			if nb, rerr := os.ReadFile(chatPath()); rerr == nil {
+				_ = os.WriteFile(chatPath()+".bak", nb, 0o600)
+				_ = os.Chmod(chatPath()+".bak", 0o600)
+			}
+		}
+	}
 	return st
 }
 
 func saveChatLocked(st *chatStore) error {
+	if chatLoadBroken {
+		return fmt.Errorf("chat store unreadable; refusing to overwrite")
+	}
 	if len(st.Messages) > maxChatMessages {
 		st.Messages = st.Messages[len(st.Messages)-maxChatMessages:]
 	}
@@ -148,8 +213,21 @@ func saveChatLocked(st *chatStore) error {
 	}
 	if old, err := os.ReadFile(chatPath()); err == nil {
 		_ = os.WriteFile(chatPath()+".bak", old, 0o600)
+		_ = os.Chmod(chatPath()+".bak", 0o600) // 已存在文件 WriteFile 不改权限
 	}
-	return os.Rename(tmp, chatPath())
+	if err := os.Rename(tmp, chatPath()); err != nil {
+		return err
+	}
+	syncDir(chatStateDir)
+	return nil
+}
+
+// syncDir 落盘目录项，防断电后 rename 丢失（Windows 上打开目录会失败，忽略）。
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 }
 
 func randToken() string {
@@ -160,29 +238,20 @@ func randToken() string {
 	return hex.EncodeToString(b)
 }
 
-// chatAuth 返回发送者名字；ok=false 表示未授权。
-// 配对令牌可冒充任意 from（客服/机主），成员令牌绑定成员名。
+// chatAuth 兼容旧调用：返回发送者名字（配对令牌为空串）；ok=false 表示未授权
+// 或暂停期间配对令牌被拒。需要区分身份/状态码的新代码用 requireChatCaller。
 func chatAuth(r *http.Request) (string, bool) {
-	if tokenOK(r) {
-		return "", true // 机主，from 由请求体决定
+	caller, ok := authenticateChat(r)
+	if !ok || (caller.Pairing && !remoteIsEnabled()) {
+		return "", false
 	}
-	if t := r.Header.Get("X-Family-Token"); t != "" {
-		chatMu.Lock()
-		defer chatMu.Unlock()
-		for _, m := range loadChatLocked().Members {
-			if constantTimeEqual(t, m.Token) {
-				return m.Name, true
-			}
-		}
-	}
-	return "", false
+	return caller.Name, true
 }
 
 func handleChatMembers(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		if _, ok := chatAuth(r); !ok {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if _, ok := requireChatCaller(w, r); !ok {
 			return
 		}
 		chatMu.Lock()
@@ -194,9 +263,8 @@ func handleChatMembers(w http.ResponseWriter, r *http.Request) {
 		chatMu.Unlock()
 		writeJSON(w, map[string]any{"ok": true, "members": out})
 	case http.MethodPost:
-		// 加入家庭必须用配对令牌（机主邀请），防外人乱加
-		if !tokenOK(r) {
-			http.Error(w, "unauthorized: pairing token required", http.StatusUnauthorized)
+		// 加入家庭必须用配对令牌（机主邀请），防外人乱加；暂停时拒绝。
+		if !requirePairingCaller(w, r) {
 			return
 		}
 		var req struct {
@@ -207,10 +275,11 @@ func handleChatMembers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		name := strings.TrimSpace(req.Name)
-		if name == "" || utf8.RuneCountInString(name) > maxChatNameRunes {
+		if !validChatName(name) {
 			http.Error(w, "bad request: invalid name", http.StatusBadRequest)
 			return
 		}
+		token := randToken()
 		chatMu.Lock()
 		defer chatMu.Unlock()
 		st := loadChatLocked()
@@ -218,10 +287,16 @@ func handleChatMembers(w http.ResponseWriter, r *http.Request) {
 			if m.Name == name {
 				// 凭配对令牌重新加入：轮换新令牌，旧令牌立即失效，
 				// 不再回吐原令牌（旧设备/泄露的令牌随之作废）。
-				st.Members[i].Token = randToken()
-				saveChatLocked(st)
+				oldHash, oldToken := st.Members[i].TokenHash, st.Members[i].Token
+				st.Members[i].TokenHash = memberTokenHash(token)
+				st.Members[i].Token = ""
+				if err := saveChatLocked(st); err != nil {
+					st.Members[i].TokenHash, st.Members[i].Token = oldHash, oldToken
+					http.Error(w, "server error: save failed", http.StatusInternalServerError)
+					return
+				}
 				addOp("家庭成员重新加入（令牌已轮换）：" + name)
-				writeJSON(w, map[string]any{"ok": true, "name": m.Name, "family_token": st.Members[i].Token, "existing": true})
+				writeJSON(w, map[string]any{"ok": true, "name": m.Name, "family_token": token, "existing": true})
 				return
 			}
 		}
@@ -229,22 +304,77 @@ func handleChatMembers(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "family full", http.StatusTooManyRequests)
 			return
 		}
-		m := chatMember{Name: name, Token: randToken(), Joined: time.Now().Format(time.RFC3339)}
+		m := chatMember{ID: randToken(), Name: name, TokenHash: memberTokenHash(token),
+			Joined: time.Now().Format(time.RFC3339)}
 		st.Members = append(st.Members, m)
-		saveChatLocked(st)
+		if err := saveChatLocked(st); err != nil {
+			st.Members = st.Members[:len(st.Members)-1]
+			http.Error(w, "server error: save failed", http.StatusInternalServerError)
+			return
+		}
 		addOp("家庭成员加入：" + name)
-		writeJSON(w, map[string]any{"ok": true, "name": m.Name, "family_token": m.Token})
+		writeJSON(w, map[string]any{"ok": true, "name": m.Name, "family_token": token})
+	case http.MethodDelete:
+		// 撤销成员：配对令牌可撤销任何人（暂停时拒绝）；成员只能撤销自己。
+		// 撤销即删除记录，令牌立即失效；之后同名重新加入是新 ID，
+		// 不继承旧成员的文件所有权。
+		name := strings.TrimSpace(r.URL.Query().Get("name"))
+		if name == "" && r.Body != nil {
+			var req struct {
+				Name string `json:"name"`
+			}
+			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+			name = strings.TrimSpace(req.Name)
+		}
+		if !validChatName(name) {
+			http.Error(w, "bad request: invalid name", http.StatusBadRequest)
+			return
+		}
+		if tokenOK(r) {
+			if !requirePairingCaller(w, r) {
+				return
+			}
+		} else {
+			caller, ok := requireChatCaller(w, r)
+			if !ok {
+				return
+			}
+			if caller.Pairing || caller.Name != name {
+				http.Error(w, "forbidden: members can only revoke themselves", http.StatusForbidden)
+				return
+			}
+		}
+		chatMu.Lock()
+		defer chatMu.Unlock()
+		st := loadChatLocked()
+		for i, m := range st.Members {
+			if m.Name == name {
+				removed := st.Members[i]
+				st.Members = append(st.Members[:i], st.Members[i+1:]...)
+				if err := saveChatLocked(st); err != nil {
+					st.Members = append(st.Members, chatMember{})
+					copy(st.Members[i+1:], st.Members[i:])
+					st.Members[i] = removed
+					http.Error(w, "server error: save failed", http.StatusInternalServerError)
+					return
+				}
+				addOp("家庭成员令牌已撤销：" + name)
+				writeJSON(w, map[string]any{"ok": true, "revoked": name})
+				return
+			}
+		}
+		http.Error(w, "not found: no such member", http.StatusNotFound)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
 func handleChatMessages(w http.ResponseWriter, r *http.Request) {
-	sender, ok := chatAuth(r)
+	caller, ok := requireChatCaller(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	sender := caller.Name
 	switch r.Method {
 	case http.MethodGet:
 		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
@@ -281,9 +411,9 @@ func handleChatMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		from := sender
-		if from == "" { // 机主配对令牌
+		if caller.Pairing { // 机主/客服配对令牌，发送名沿用旧协议由请求决定
 			from = strings.TrimSpace(req.From)
-			if from == "" || utf8.RuneCountInString(from) > maxChatNameRunes {
+			if !validChatName(from) {
 				from = "机主"
 			}
 		}
@@ -294,8 +424,17 @@ func handleChatMessages(w http.ResponseWriter, r *http.Request) {
 			Time: now.Format(time.RFC3339), UnixMs: now.UnixMilli()}
 		st.NextID++
 		st.Messages = append(st.Messages, msg)
-		saveChatLocked(st)
+		if err := saveChatLocked(st); err != nil {
+			st.Messages = st.Messages[:len(st.Messages)-1]
+			st.NextID--
+			chatMu.Unlock()
+			http.Error(w, "server error: save failed", http.StatusInternalServerError)
+			return
+		}
 		chatMu.Unlock()
+		if caller.Pairing && from != "机主" {
+			addOp("客服以「" + from + "」名义发送了聊天消息")
+		}
 		writeJSON(w, map[string]any{"ok": true, "message": msg})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -378,7 +517,13 @@ func mediaLimit(kind string) int64 {
 
 func sanitizeMediaName(name string) string {
 	name = filepath.Base(strings.TrimSpace(name))
-	name = strings.ReplaceAll(name, "\x00", "")
+	name = strings.Map(func(c rune) rune {
+		if c < 0x20 || c == 0x7f {
+			return -1
+		}
+		return c
+	}, name)
+	name = strings.TrimRight(name, ". ")
 	if name == "" || name == "." || name == "/" {
 		return "file"
 	}
@@ -397,11 +542,11 @@ func handleChatMedia(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	sender, ok := chatAuth(r)
+	caller, ok := requireChatCaller(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	sender := caller.Name
 	mediaUploadMu.Lock()
 	defer mediaUploadMu.Unlock()
 	r.Body = http.MaxBytesReader(w, r.Body, maxMediaBytes+(1<<20))
@@ -453,7 +598,8 @@ func handleChatMedia(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "server error", http.StatusInternalServerError)
 		return
 	}
-	id := randToken() // 32 hex
+	cleanupStaleTmp(mediaDir(), ".tmp") // 崩溃残留的临时文件不计配额但占磁盘
+	id := randToken()                   // 32 hex
 	tmpPath := filepath.Join(mediaDir(), id+".tmp")
 	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -461,6 +607,9 @@ func handleChatMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := mediaLimit(kind)
+	if freeLimit, ok := freeSpaceLimit(mediaDir()); ok && freeLimit < limit {
+		limit = freeLimit // 保留最低空闲空间，防媒体把系统盘写满
+	}
 	if quota := mediaQuotaBytes(); quota > 0 {
 		remaining := quota - mediaDirUsage()
 		if remaining <= 0 {
@@ -478,7 +627,7 @@ func handleChatMedia(w http.ResponseWriter, r *http.Request) {
 	if copyErr != nil || closeErr != nil || size == 0 || size > limit {
 		_ = os.Remove(tmpPath)
 		if size > limit && limit < mediaLimit(kind) {
-			http.Error(w, "media storage quota exceeded: 小主机媒体空间不足，请清理旧文件或调大 FAMILY_NAS_MEDIA_QUOTA_MB", http.StatusInsufficientStorage)
+			http.Error(w, "media storage quota exceeded: 小主机媒体空间不足（配额或磁盘空闲不足），请清理旧文件", http.StatusInsufficientStorage)
 		} else if size > limit {
 			http.Error(w, fmt.Sprintf("file too large: max %d MB for %s", limit>>20, kind),
 				http.StatusRequestEntityTooLarge)
@@ -522,16 +671,26 @@ func handleChatMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	from := sender
-	if from == "" {
+	if caller.Pairing {
 		from = strings.TrimSpace(r.URL.Query().Get("from"))
-		if from == "" || utf8.RuneCountInString(from) > maxChatNameRunes {
+		if !validChatName(from) {
 			from = "机主"
 		}
 	}
 	meta := mediaMeta{ID: id, Name: name, ContentType: ctype, Kind: kind, Size: size,
 		From: from, DurationSec: duration, Created: time.Now().Format(time.RFC3339)}
-	if b, err := json.Marshal(meta); err == nil {
-		_ = os.WriteFile(filepath.Join(mediaDir(), id+".json"), b, 0o600)
+	metaBytes, merr := json.Marshal(meta)
+	if merr == nil {
+		metaTmp := filepath.Join(mediaDir(), id+".json.tmp")
+		if merr = os.WriteFile(metaTmp, metaBytes, 0o600); merr == nil {
+			merr = os.Rename(metaTmp, filepath.Join(mediaDir(), id+".json"))
+		}
+	}
+	if merr != nil {
+		// 元数据写不进去的媒体下载不了，只会白占配额：回滚删除。
+		_ = os.Remove(finalPath)
+		http.Error(w, "server error", http.StatusInternalServerError)
+		return
 	}
 	label := map[string]string{"image": "🖼 图片", "voice": "🎤 语音消息",
 		"video": "🎬 视频", "file": "📎 文件"}[kind]
@@ -549,7 +708,15 @@ func handleChatMedia(w http.ResponseWriter, r *http.Request) {
 		DurationSec: duration}
 	st.NextID++
 	st.Messages = append(st.Messages, msg)
-	saveChatLocked(st)
+	if err := saveChatLocked(st); err != nil {
+		st.Messages = st.Messages[:len(st.Messages)-1]
+		st.NextID--
+		chatMu.Unlock()
+		_ = os.Remove(finalPath)
+		_ = os.Remove(filepath.Join(mediaDir(), id+".json"))
+		http.Error(w, "server error: save failed", http.StatusInternalServerError)
+		return
+	}
 	chatMu.Unlock()
 	addOp("家庭媒体上传：" + kind + " " + name)
 	writeJSON(w, map[string]any{"ok": true, "media": meta, "message": msg,
@@ -561,8 +728,7 @@ func handleChatMediaGet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := chatAuth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := requireChatCaller(w, r); !ok {
 		return
 	}
 	id := strings.TrimPrefix(r.URL.Path, "/api/media/")
@@ -583,6 +749,10 @@ func handleChatMediaGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ext := strings.ToLower(filepath.Ext(meta.Name))
+	if _, allowed := mediaExtKind[ext]; !allowed {
+		http.NotFound(w, r) // 元数据被篡改/损坏时不按任意扩展名拼路径
+		return
+	}
 	f, err := os.Open(filepath.Join(mediaDir(), id+ext))
 	if err != nil {
 		http.NotFound(w, r)
@@ -594,7 +764,12 @@ func handleChatMediaGet(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", meta.ContentType)
+	ctype := mediaMimeByExt[ext]
+	if ctype == "" {
+		ctype = "application/octet-stream"
+	}
+	// 不直接信任元数据里的 Content-Type（旧数据/篡改可能是 text/html 等）
+	w.Header().Set("Content-Type", ctype)
 	dispName := strings.ReplaceAll(url.PathEscape(meta.Name), "'", "%27")
 	w.Header().Set("Content-Disposition", "inline; filename*=UTF-8''"+dispName)
 	w.Header().Set("X-Content-Type-Options", "nosniff")

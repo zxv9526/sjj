@@ -76,6 +76,10 @@ abstract class AppBase extends Activity {
     protected abstract void addSystemMsg(String msg);
     protected abstract void showPage(int idx);
     protected abstract void renderContacts();
+    protected abstract void clearChatState();
+    protected abstract void renderEntry(ChatEntry e, Runnable onBubbleClick);
+    protected abstract void persistChatCache();
+    protected abstract void trimChatEntries();
     protected static final String PREFS = "family_nas";
     protected static final String KEY_SERVER = "chat_server";
     protected static final String KEY_NAME = "chat_name";
@@ -113,8 +117,30 @@ abstract class AppBase extends Activity {
     protected EditText msgInput;
     protected boolean chatConnected;
     protected long lastDividerMs;
-    protected final java.util.List<TextView> pendingStatus = new java.util.ArrayList<>();
-    protected final java.util.List<String> pendingTexts = new java.util.ArrayList<>();
+    /**
+     * 一条聊天记录（渲染 + 持久化 + 对账的统一模型）。
+     * id>0 为服务端已确认消息；id==0 为本机待发送/失败消息，靠 localId 区分，
+     * 重启后从缓存恢复为“发送未确认”可重发，不丢。
+     * serverText 是服务端存的原文（语音气泡显示文本带“（点击播放）”后缀，
+     * 与服务端 label 不同），轮询对账按 serverText 匹配。
+     */
+    protected static final class ChatEntry {
+        long id;                 // 服务端消息 id，0=未确认
+        String localId = "";     // 本机消息唯一 id（UUID）
+        String from = "";
+        String text = "";        // 气泡显示文本
+        String serverText = "";  // 服务端原文（对账匹配用）
+        String kind = "";        // ""/text/image/voice/video/file
+        String mediaId = "";
+        String mediaName = "";
+        long unixMs;
+        boolean mine;
+        String state = "sent";   // sent/sending/failed/local(仅本机预览)
+        TextView statusView;     // 仅自己消息的状态行，恢复渲染时重绑
+    }
+    protected final java.util.List<ChatEntry> chatEntries = new java.util.ArrayList<>();
+    /** 已渲染/已对账的服务端 id 集合，去重防重复气泡（游标之外的第二道防线）。 */
+    protected final java.util.Set<Long> seenMsgIds = new java.util.HashSet<>();
     // 语音录制：长按输入框录音，松开发送（本地气泡，服务端暂无语音接口）
     protected MediaRecorder recorder;
     protected MediaPlayer player;
@@ -161,8 +187,26 @@ abstract class AppBase extends Activity {
     // 文件页
     protected TextView filesStorageView;
 
-    protected final Handler handler = new Handler(Looper.getMainLooper());
+    /** Activity 已销毁后丢弃所有 handler 回调，避免对已销毁界面弹框/更新 View。 */
+    protected volatile boolean destroyed;
+    protected final Handler handler = new Handler(Looper.getMainLooper()) {
+        @Override public boolean post(Runnable r) {
+            return !destroyed && super.post(r);
+        }
+        @Override public boolean postDelayed(Runnable r, long delayMillis) {
+            return !destroyed && super.postDelayed(r, delayMillis);
+        }
+    };
     protected final ExecutorService io = Executors.newCachedThreadPool();
+    /** io 任务统一入口：销毁后/线程池已关闭时静默丢弃，不抛 RejectedExecutionException。 */
+    protected void ioExecute(Runnable r) {
+        if (destroyed) return;
+        try {
+            io.execute(r);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+        }
+    }
+    /** Activity 是否在前台（onResume 置 true、onPause 置 false），后台不轮询。 */
     protected boolean polling;
     protected boolean pollingMessages;
     // 启动超时检测：点启动后若一直拿不到 /uistatus，报错而不是永远“正在启动…”
@@ -232,7 +276,7 @@ abstract class AppBase extends Activity {
     protected int avatarColor(String name) {
         int[] cs = {0xFF07C160, 0xFF3B82F6, 0xFFF59E0B, 0xFFEF4444,
                 0xFF8B5CF6, 0xFF06B6D4, 0xFFEC4899};
-        return cs[Math.abs(name.hashCode()) % cs.length];
+        return cs[Math.abs((name == null ? "" : name).hashCode()) % cs.length];
     }
 
     protected TextView avatarView(String name, int sizeDp) {
@@ -285,8 +329,39 @@ abstract class AppBase extends Activity {
         return s;
     }
 
+    /** 需要 Keystore 加密存储的键：家庭/配对令牌与 AI Key。 */
+    protected static boolean isSecretKey(String k) {
+        return KEY_FAMILY_TOKEN.equals(k) || KEY_AGENT_TOKEN.equals(k)
+                || "ai_api_key".equals(k);
+    }
+
     protected String pref(String k) {
-        return getSharedPreferences(PREFS, MODE_PRIVATE).getString(k, "").trim();
+        String v = getSharedPreferences(PREFS, MODE_PRIVATE).getString(k, "");
+        if (v == null) return "";
+        v = v.trim();
+        if (!isSecretKey(k) || v.isEmpty()) return v;
+        if (SecretStore.isEncrypted(v)) return SecretStore.decrypt(v).trim();
+        // 旧版本明文令牌：读到即迁移加密落盘，本次仍返回明文不影响使用
+        try {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString(k, SecretStore.encrypt(v)).apply();
+        } catch (Exception ignored) {
+            // Keystore 不可用时保持明文（旧行为），下次读再试迁移
+        }
+        return v;
+    }
+
+    /** 把机密加密后写入 editor；加密失败回退明文保可用（与迁移策略一致）。 */
+    protected void putSecret(SharedPreferences.Editor e, String k, String v) {
+        String stored = v == null ? "" : v.trim();
+        if (!stored.isEmpty()) {
+            try {
+                stored = SecretStore.encrypt(stored);
+            } catch (Exception ignored) {
+                // 回退明文：宁可旧行为可用，也不能把令牌写丢导致反复重新加入
+            }
+        }
+        e.putString(k, stored);
     }
 
     /** 地址规范化：去首尾空白与尾斜杠，与 serverBase() 的读法一致。 */
@@ -317,7 +392,9 @@ abstract class AppBase extends Activity {
         }
         e.apply();
         if (changed) {
-            lastMsgId = 0;
+            // 旧服务器的游标/气泡/缓存一并清掉，否则新服务器消息会与旧气泡混排、
+            // 游标还会跳过新服务器 id 较小的消息
+            clearChatState();
             contactNames.clear();
             contactDescs.clear();
             contactsEmptyDesc = "在设置页加入家庭后，家人会出现在这里";
@@ -351,32 +428,40 @@ abstract class AppBase extends Activity {
 
     protected String httpGet(String url) throws Exception {
         HttpURLConnection c = openConn(url);
-        c.setConnectTimeout(8000); c.setReadTimeout(8000);
-        authHeaders(c);
-        int code = c.getResponseCode();
-        java.io.InputStream in = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
-        String body = in == null ? "" : new String(readAllBytesCompat(in), StandardCharsets.UTF_8);
-        c.disconnect();
-        if (code < 200 || code >= 300) throw new Exception("http " + code);
-        return body;
+        try {
+            c.setConnectTimeout(8000); c.setReadTimeout(8000);
+            authHeaders(c);
+            int code = c.getResponseCode();
+            java.io.InputStream in = code >= 200 && code < 300
+                    ? c.getInputStream() : c.getErrorStream();
+            String body = in == null ? ""
+                    : new String(readAllBytesCompat(in), StandardCharsets.UTF_8);
+            if (code < 200 || code >= 300) throw new Exception("http " + code);
+            return body;
+        } finally {
+            c.disconnect();
+        }
     }
 
     /** 轮询拉取新消息并显示（每 3 秒）。 */
     protected boolean httpOk(String url) {
         try {
             HttpURLConnection c = openConn(url);
-            c.setConnectTimeout(6000);
-            c.setReadTimeout(6000);
-            int code = c.getResponseCode();
-            c.disconnect();
-            return code == 200;
+            try {
+                c.setConnectTimeout(6000);
+                c.setReadTimeout(6000);
+                authHeaders(c);
+                return c.getResponseCode() == 200;
+            } finally {
+                c.disconnect();
+            }
         } catch (Exception e) {
             return false;
         }
     }
 
     protected String snippet(String body) {
-        String one = body.replace("\n", " ");
+        String one = (body == null ? "" : body).replace("\n", " ");
         return one.length() > 60 ? one.substring(0, 60) + "…" : one;
     }
 
@@ -405,14 +490,19 @@ abstract class AppBase extends Activity {
         return t;
     }
 
+    /** 限 4MB 读响应并关流（调用方读完都不再用该流）。 */
     protected static byte[] readAllBytesCompat(java.io.InputStream in) throws java.io.IOException {
-        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-        byte[] buf = new byte[8192]; int n;
-        while ((n = in.read(buf)) != -1) {
-            out.write(buf, 0, n);
-            if (out.size() > 4 * 1024 * 1024) throw new java.io.IOException("response too large");
+        try {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192]; int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+                if (out.size() > 4 * 1024 * 1024) throw new java.io.IOException("response too large");
+            }
+            return out.toByteArray();
+        } finally {
+            try { in.close(); } catch (Exception ignored) { }
         }
-        return out.toByteArray();
     }
 
     /**

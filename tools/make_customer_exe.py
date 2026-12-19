@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """已下线：组网机密改为构建时注入 exe（TS_AUTHKEY），不再用 HC2 尾部嵌入。
-保留仅供考古，默认拒绝运行，加 --force-legacy 才执行旧逻辑。
-生成客户专属 exe：把 HC2 激活码嵌进 exe 尾部，客户双击即可，不用复制粘贴。
+保留仅供考古，默认拒绝运行（退出码 2），加 --force-legacy 才执行旧逻辑。
+注意：现行 agent 已不再读取 exe 尾部标记（只读 activation.txt/hc2.txt 文件），
+--force-legacy 生成的 exe 里的 HC2 码不会被使用，客户双击不会因此自动组网；
+确需旧客户手动激活，把 HC2 码写进 exe 同目录 activation.txt。
+旧逻辑（考古）：把 HC2 激活码嵌进 exe 尾部。
 
 用法:
   python3 make_customer_exe.py family-nas-agent.exe "HC2:..." 客户名.exe
@@ -11,7 +14,7 @@
 类型默认按源文件名判断：含 phone-root 用刷机版标记，否则用 NAS 版标记。
 也可第 4 个参数传 nas / phone-root 强制指定。
 若为 phone-root 且源 exe 同目录存在 tools/ 文件夹，会自动额外打包
-<客户名>.zip（内含专属 exe + tools/ 里的 adb/fastboot），方便直接发给客户解压运行。
+<客户名>.zip（内含专属 exe + tools/ 里的 adb/fastboot），旧流程打包方式。
 """
 import os
 import sys
@@ -41,8 +44,11 @@ def pack_phone_root_zip(src_exe, dst_exe):
 def main():
     import sys as _sys
     if '--force-legacy' not in _sys.argv:
-        print('已下线：机密构建注入 exe，不再生成 HC2 专属 exe。确需旧流程加 --force-legacy')
-        return
+        print('已下线：机密构建注入 exe，不再生成 HC2 专属 exe。确需旧流程加 --force-legacy',
+              file=sys.stderr)
+        sys.exit(2)
+    print('警告：现行 agent 不读 exe 尾部标记，生成的 exe 不会用里面的 HC2 码自动组网。',
+          file=sys.stderr)
     _sys.argv.remove('--force-legacy')
     if len(sys.argv) not in (4, 5):
         print(__doc__)
@@ -70,11 +76,11 @@ def main():
         os.makedirs(dst_dir, exist_ok=True)
     with open(dst, "wb") as f:
         f.write(data + MARKERS[kind] + code.encode())
-    print(f"已生成 {dst}（{kind}），客户双击即可自动连接")
+    print(f"已生成 {dst}（{kind}，旧格式；现行 agent 不读尾部标记）")
     if kind == "phone-root":
         zip_path = pack_phone_root_zip(src, dst)
         if zip_path:
-            print(f"检测到 tools/ 目录，已同步打包 {zip_path}（可直接发给客户解压运行）")
+            print(f"检测到 tools/ 目录，已同步打包 {zip_path}（旧格式）")
 
 
 if __name__ == "__main__":

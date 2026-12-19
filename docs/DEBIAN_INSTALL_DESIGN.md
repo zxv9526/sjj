@@ -1,6 +1,8 @@
 # Windows → Debian 无人值守刷机模块设计方案
 
-> 本文件响应 `MUSE_REVIEW.txt` P0.2，在写入磁盘/BCD 改动代码前先确定接口、前置安全校验、无人值守引导和故障救援方案。
+> 本文件记录 Debian 安装接口、前置安全校验、无人值守引导和故障救援方案。
+> 现状（2026-12-19）：接口与 staged 骨架已实现，ESP/BCD 引导写入与重启
+> 未实现、未经真机验证；文中涉及引导写入的步骤均为待启用设计，不要当已打通。
 
 ## 1. 适用前提与红线（任一不满足直接拒绝执行）
 
@@ -12,7 +14,10 @@
 4. `BitLocker` 非激活状态：C 盘或系统盘不能处于已加密/保护开启状态（防止访问或重建引导受阻；开启时提示先暂停或关闭设备加密）。
 5. `HasWiredEthernet == true`：Debian netboot 无人值守安装阶段依赖有线网卡 DHCP 联网拉包并执行首次回连，纯 Wi-Fi 设备拒绝自动无人值守，改为写离线 ISO 或 U 盘方案。
 6. `SystemDriveFreeGB >= 4.0`：至少保留 4GB 剩余空间用于存放安装镜像/临时内核文件。
-7. 客服确认：**必须**先推送 `danger: true` 弹窗并等待 `/phone/instruct/status` 返回 `acked == true`：
+7. 客服确认：**必须**先推送 `danger: true` 弹窗（`binding` 必须与本次安装参数
+   一致，格式见 `handleDebianInstall`；确认一次一用、推送后 30 分钟内须确认、
+   确认后 10 分钟内须消费，`dry_run` 也消费确认，正式安装前重新推送），
+   并等待 `/phone/instruct/status` 返回 `acked == true`：
    - 文案明确告知：**“即将清空整块目标磁盘并安装 Debian 服务器系统，原有 Windows 与个人文件将全部删除且无法恢复。”**
    - 客户必须勾选“我已知晓风险并已做好备份”并等待 5 秒倒计时结束才能点击确认。
 
@@ -67,14 +72,17 @@
      4. 生成 `preseed.cfg`（锁定语言/地区避免交互卡住、启用 `hw-detect/load_firmware` 与 `apt-setup/non-free-firmware`、创建随机强密码 `nas` 用户并禁用 root 密码登录、清理旧 LVM/MD 后按 `target_disk` 整盘分区、预装 `openssh-server sudo curl ca-certificates`）。`late_command` 除开 ssh、建 `/srv/*` 目录外，还把 firstboot 脚本与 systemd oneshot 单元以 base64 嵌入、在目标系统内解码落盘（见第 3 节回连流程）；preseed 文件权限 0600，机密只进该文件与目标系统状态目录，不进日志/响应。
      5. 下载内核/initrd 到工作目录并严格校验 SHA256（缺哈希拒绝），实时同步进度到 `/install/debian/status` 与客户界面，支持客户“暂停远程控制”立即中断。
      6. `dry_run: true` 时仅生成预览并返回，不下载不写盘；正式模式当前停在 `staged` 暂存校验完成状态，待 Windows 测试机实测后再启用 cpio 追加、ESP 写入与一次性 BCD/重启。
-3. `GET /install/debian/status`
-   - 返回当前刷机阶段（`idle` / `checking` / `downloading` / `preparing_esp` / `awaiting_confirm` / `rebooting` / `error`）及详细日志摘要，并同步到 `/uistatus` 让客户页面实时可见。
+3. `GET /install/debian/status`（只读，客户暂停远程控制时也可查）
+   - 返回当前阶段（`idle` / `checking` / `blocked` / `dry_run_ok` /
+     `downloading` / `staged` / `cancelled` / `error`）及摘要，并同步到
+     `/uistatus` 让客户页面实时可见。`staged` 是当前实现的终点，
+     不代表已刷入 Debian。
 
 ## 3. Debian 侧 agent 回连流程（配置延续）
 
 1. **preseed 落盘**：`late_command` 在目标系统写入 `/usr/local/sbin/family-nas-firstboot.sh`（0700，root；carry-over 时内含 hostname/token/`tailscale.json` 的 base64 编码）与 `/etc/systemd/system/family-nas-firstboot.service`（oneshot，`WantedBy=multi-user.target`，已 `systemctl enable`），并建 `/var/lib/family-nas-agent`（0700）。脚本与单元以 base64 嵌入 preseed、在目标系统内用 coreutils `base64 -d` 解码，避免 preseed 里的 shell 转义；整行数 KB。
 2. **首次开机**：firstboot 先把 carry-over 的 `hostname`/`token`/`tailscale.json` 写进 `/var/lib/family-nas-agent/`（0600），再按 `agent_url` 用 curl 下载 agent 到 `/usr/local/bin/family-nas-agent` 并校验 `agent_sha256`，写 `/etc/systemd/system/family-nas-agent.service`（`StateDirectory=family-nas-agent`、`StateDirectoryMode=0700`、`ExecStart` 带 `-state /var/lib/family-nas-agent` 且**不带 `-hostname`**，以便读持久 hostname 文件、`Restart=always`），`daemon-reload` 后 enable 并 restart。
-3. **回连**：agent 读状态目录的 `tailscale.json` 用客户自己的 auth key/control 入网，读 `hostname` 文件以刷机前同一 hostname 出现，读 `token` 文件配对令牌不变，客服无需重新配对。前提：客户机密须为 **Reusable**（tsnet 节点状态不延续，Debian 侧是新节点注册；一次性 key 会导致回连失败，需重新下发）；Tailscale 后台若留有旧同名设备，新设备名可能被加后缀，删旧设备即可。carry-over 只延续已保存到 `tailscale.json` 的配置，经环境变量/激活文件注入而未保存的 auth key 不会带过去（`carry_over_has_auth_key=false` 时注意）。
+3. **回连**：agent 读状态目录的 `tailscale.json` 用保存的 auth key/control 入网（构建注入版 tailscale.json 可能为空，此时靠下载的 Linux agent 内嵌机密入网，前提是 agent_url 指向同批构建产物），读 `hostname` 文件以刷机前同一 hostname 出现，读 `token` 文件配对令牌不变，客服无需重新配对。前提：保存的机密须为 **Reusable**（tsnet 节点状态不延续，Debian 侧是新节点注册；一次性 key 会导致回连失败，需重新下发）；Tailscale 后台若留有旧同名设备，新设备名可能被加后缀，删旧设备即可。carry-over 只延续已保存到 `tailscale.json` 的配置，经环境变量/激活文件注入而未保存的 auth key 不会带过去；构建注入版同理（`carry_over_has_auth_key=false` 时注意，此时回连依赖 agent_url 产物内嵌的机密）。
 4. **幂等与重试**：脚本可重复执行；成功后写 `/var/lib/family-nas-agent/.firstboot-done`，之后开机直接退出、不再下载（单元另有 `ConditionPathExists` 跳过）。下载/校验/启动失败时脚本非零退出，oneshot 单元 `Restart=on-failure`（30 秒）重试，下次开机也会再试；配置在下载前已落盘，失败不丢身份。
 5. **无 `agent_url`**：脚本只写 carry-over 配置与 `.firstboot-manual-agent` marker，日志说明需手动把 agent 装到 `/usr/local/bin/family-nas-agent` 并按 `deploy/family-nas-agent.service` 启用服务，然后写 done 标记退出，不反复重试。
 6. **机密边界**：auth key/token 只出现在 preseed 文件（0600）、目标系统 firstboot 脚本（0700）与状态目录文件（0600）中；日志只记动作不记机密与完整下载 URL，接口响应与 `preseed_preview` 打码（见第 2 节）。

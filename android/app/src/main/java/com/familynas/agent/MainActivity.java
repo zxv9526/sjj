@@ -78,7 +78,11 @@ public class MainActivity extends AiModule {
         setContentView(buildLayout());
         refreshButtons();
         showPage(0);
-        addSystemMsg("欢迎来到家庭聊天。连接小主机后，家人发的消息会出现在这里。");
+        // 恢复上次的聊天记录与消息游标（重启不丢、只拉新消息）；
+        // 没有缓存（首次/换服务器）才显示欢迎语
+        if (!loadChatCache()) {
+            addSystemMsg("欢迎来到家庭聊天。连接小主机后，家人发的消息会出现在这里。");
+        }
         checkChatConnection();
         handler.postDelayed(msgPollRunnable, 1000);
     }
@@ -133,6 +137,7 @@ public class MainActivity extends AiModule {
     }
 
     protected void showPage(int idx) {
+        if (chatPage == null) return;
         chatPage.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
         familyPage.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
         filesPage.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
@@ -160,6 +165,7 @@ public class MainActivity extends AiModule {
     protected void onResume() {
         super.onResume();
         polling = true;
+        handler.removeCallbacks(poll);
         handler.post(poll);
         handler.removeCallbacks(msgPollRunnable);
         handler.postDelayed(msgPollRunnable, 500);
@@ -169,6 +175,7 @@ public class MainActivity extends AiModule {
     @Override
     protected void onPause() {
         if (recording) finishRecording(true);
+        persistChatCache();
         polling = false;
         handler.removeCallbacks(poll);
         handler.removeCallbacks(msgPollRunnable); // 后台不轮询，省电
@@ -177,9 +184,12 @@ public class MainActivity extends AiModule {
 
     @Override
     protected void onDestroy() {
+        persistChatCache();
+        destroyed = true; // 之后 handler 回调一律丢弃，不碰已销毁界面
         handler.removeCallbacksAndMessages(null);
         if (callDialog != null) { callDialog.dismiss(); callDialog = null; }
         if (recording) finishRecording(true);
+        releaseRecorder();
         if (player != null) { player.release(); player = null; }
         io.shutdownNow();
         super.onDestroy();

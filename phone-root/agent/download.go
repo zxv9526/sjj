@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -51,12 +52,19 @@ func validateDownloadURL(raw string) error {
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return errors.New("only https url allowed")
 	}
-	host := u.Hostname()
-	if ip := net.ParseIP(host); ip != nil && (ip.IsPrivate() || isCGNAT(ip) || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()) {
+	if u.User != nil {
+		return errors.New("download url must not contain credentials")
+	}
+	host := strings.ToLower(u.Hostname())
+	if ip := net.ParseIP(host); ip != nil && (ip.IsPrivate() || isCGNAT(ip) || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast()) {
 		return errors.New("private/loopback download host not allowed")
 	}
-	if strings.EqualFold(host, "localhost") {
-		return errors.New("localhost download host not allowed")
+	// 内网/组网域名直接拒绝（DNS 解析到私网的公网域名靠证书校验兜底，
+	// 令牌持有者本有 exec，这里防的是下载接口被当内网探针）。
+	for _, suffix := range []string{"localhost", ".localhost", ".local", ".ts.net", ".internal", ".lan", ".home"} {
+		if host == strings.TrimPrefix(suffix, ".") || strings.HasSuffix(host, suffix) {
+			return errors.New("internal download host not allowed")
+		}
 	}
 	return nil
 }
@@ -81,10 +89,55 @@ func validateDownloadDest(dest, exeDir, exePath string) error {
 		return errors.New("path must not overwrite exe")
 	}
 	base := strings.ToLower(filepath.Base(dest))
-	if base == "token" || base == "tailscale.json" || base == "ui-token" {
+	switch base {
+	case "token", "tailscale.json", "ui-token", "remote-paused", "agent.lock",
+		"hostname", "activation.txt", "hc2.txt", "agent.log":
 		return errors.New("path must not overwrite agent state")
 	}
+	// tools/、platform-tools/ 里的 adb/fastboot 会被手机接口直接执行，
+	// 下载接口不许覆盖它们（客服要换工具走 exec 并自负其责）。
+	first := strings.ToLower(strings.Split(rel, string(filepath.Separator))[0])
+	if first == "tools" || first == "platform-tools" {
+		return errors.New("path must not overwrite bundled tools")
+	}
 	return nil
+}
+
+// validateDownloadDestResolved 解析父目录符号链接后再查一遍边界，
+// 防 exe 目录内的链接把下载写到目录外。父目录不存在时向上找已存在的祖先。
+func validateDownloadDestResolved(dest, exeDir, exePath string) error {
+	if err := validateDownloadDestResolved(dest, exeDir, exePath); err != nil {
+		return err
+	}
+	realExeDir, err := filepath.EvalSymlinks(exeDir)
+	if err != nil {
+		realExeDir = exeDir
+	}
+	parent := filepath.Dir(dest)
+	for {
+		if real, err := filepath.EvalSymlinks(parent); err == nil {
+			rel, rerr := filepath.Rel(realExeDir, real)
+			if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return errors.New("path escapes exe directory via symlink")
+			}
+			return nil
+		}
+		up := filepath.Dir(parent)
+		if up == parent {
+			return errors.New("path parent not resolvable")
+		}
+		parent = up
+	}
+}
+
+var urlInTextRe = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
+// sanitizeURLsInText 错误信息里可能带完整下载 URL（含签名 query），
+// 存状态/显示给客户前剥掉 query 与凭据。
+func sanitizeURLsInText(text string) string {
+	return urlInTextRe.ReplaceAllStringFunc(text, func(m string) string {
+		return sanitizeDownloadURL(m)
+	})
 }
 
 func downloadStatus() downloadState {
@@ -99,9 +152,25 @@ func setDownload(st downloadState) {
 	downloadMu.Unlock()
 }
 
+// setDownloadGen 只允许当前代次的下载写状态，旧 goroutine 收尾不能覆盖新下载。
+func setDownloadGen(gen int64, st downloadState) {
+	downloadMu.Lock()
+	if downloadGen == gen {
+		downloadSt = st
+	}
+	downloadMu.Unlock()
+}
+
 func handleDownloadStatus(w http.ResponseWriter, r *http.Request) {
 	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !guardRemoteReadOnly(w, "查看下载进度") {
 		return
 	}
 	writeJSON(w, downloadStatus())
@@ -168,6 +237,10 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: url required", http.StatusBadRequest)
 		return
 	}
+	// 暂停检查必须在“已有下载在跑”状态回显之前，暂停时不泄露下载路径/URL。
+	if !guardRemoteReadOnly(w, "下载文件") {
+		return
+	}
 	if err := validateDownloadURL(req.URL); err != nil {
 		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 		return
@@ -219,7 +292,14 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 	if !guardRemote(w, "下载文件到 "+filepath.Base(dest)) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+	rctx, rcancel := remoteContext(context.Background())
+	ctx, timeoutCancel := context.WithTimeout(rctx, 2*time.Hour)
+	cancel := func() { timeoutCancel(); rcancel() }
+	if rctx.Err() != nil {
+		cancel()
+		writePaused(w)
+		return
+	}
 	downloadMu.Lock()
 	if downloadSt.State == "running" {
 		st := downloadSt
@@ -244,6 +324,7 @@ type countingWriter struct {
 	done   int64
 	last   time.Time
 	cancel context.CancelFunc
+	gen    int64
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
@@ -256,9 +337,14 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	if time.Since(c.last) > 500*time.Millisecond {
 		c.last = time.Now()
 		downloadMu.Lock()
-		downloadSt.Downloaded = c.done
-		if c.total > 0 {
-			downloadSt.Percent = int(c.done * 100 / c.total)
+		if downloadGen == c.gen {
+			downloadSt.Downloaded = c.done
+			if c.total > 0 {
+				downloadSt.Percent = int(c.done * 100 / c.total)
+				if downloadSt.Percent > 100 {
+					downloadSt.Percent = 100
+				}
+			}
 		}
 		downloadMu.Unlock()
 	}
@@ -280,28 +366,38 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url,
 		reason := downloadCancelReason
 		downloadMu.Unlock()
 		if reason == "paused" || !remoteIsEnabled() {
-			setDownload(downloadState{State: "cancelled", URL: sanitizeDownloadURL(url), Path: dest, Downloaded: written, Total: total, Error: "已由您暂停并取消下载"})
+			setDownloadGen(gen, downloadState{State: "cancelled", URL: sanitizeDownloadURL(url), Path: dest, Downloaded: written, Total: total, Error: "已由您暂停并取消下载"})
 			addOp("已暂停取消下载：" + filepath.Base(dest))
 			return
 		}
 		if reason == "cancelled" {
-			setDownload(downloadState{State: "cancelled", URL: sanitizeDownloadURL(url), Path: dest, Downloaded: written, Total: total, Error: "客服已取消下载"})
+			setDownloadGen(gen, downloadState{State: "cancelled", URL: sanitizeDownloadURL(url), Path: dest, Downloaded: written, Total: total, Error: "客服已取消下载"})
 			addOp("已取消文件下载：" + filepath.Base(dest))
 			return
 		}
-		setDownload(downloadState{State: "error", URL: sanitizeDownloadURL(url), Path: dest, Downloaded: written, Total: total, Error: err.Error()})
+		setDownloadGen(gen, downloadState{State: "error", URL: sanitizeDownloadURL(url), Path: dest, Downloaded: written, Total: total, Error: sanitizeURLsInText(err.Error())})
 		addOp("文件下载失败：" + filepath.Base(dest))
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		fail(err, 0, 0)
 		return
 	}
+	if exePath, err := os.Executable(); err == nil {
+		if err := validateDownloadDestResolved(dest, filepath.Dir(exePath), exePath); err != nil {
+			fail(err, 0, 0)
+			return
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		fail(err, 0, 0)
 		return
 	}
-	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{Timeout: 15 * time.Second}).DialContext
+	transport.TLSHandshakeTimeout = 15 * time.Second
+	transport.ResponseHeaderTimeout = 60 * time.Second
+	client := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("too many redirects")
 		}
@@ -317,21 +413,24 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url,
 		fail(fmt.Errorf("http status %d", resp.StatusCode), 0, 0)
 		return
 	}
-	part := dest + ".part"
-	f, err := os.Create(part)
+	if resp.ContentLength > maxDownloadBytes {
+		fail(errors.New("download too large"), 0, resp.ContentLength)
+		return
+	}
+	// 随机后缀 + O_EXCL：预置的 .part 符号链接不能把下载引到别处覆盖文件。
+	part := dest + ".part-" + randHex(6)
+	f, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		fail(err, 0, resp.ContentLength)
 		return
 	}
 	h := sha256.New()
-	cw := &countingWriter{w: io.MultiWriter(f, h), total: resp.ContentLength, cancel: cancel}
+	cw := &countingWriter{w: io.MultiWriter(f, h), total: resp.ContentLength, cancel: cancel, gen: gen}
 	downloadMu.Lock()
-	downloadSt.Total = resp.ContentLength
-	downloadMu.Unlock()
-	if resp.ContentLength > maxDownloadBytes {
-		fail(errors.New("download too large"), 0, resp.ContentLength)
-		return
+	if downloadGen == gen {
+		downloadSt.Total = resp.ContentLength
 	}
+	downloadMu.Unlock()
 	_, copyErr := io.Copy(cw, io.LimitReader(resp.Body, maxDownloadBytes+1))
 	if copyErr == nil && cw.done > maxDownloadBytes {
 		copyErr = errors.New("download too large")
@@ -363,7 +462,7 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url,
 		fail(err, cw.done, resp.ContentLength)
 		return
 	}
-	setDownload(downloadState{State: "done", URL: sanitizeDownloadURL(url), Path: dest,
+	setDownloadGen(gen, downloadState{State: "done", URL: sanitizeDownloadURL(url), Path: dest,
 		Downloaded: cw.done, Total: cw.done, Percent: 100, SHA256: sum})
 	addOp("文件下载完成：" + filepath.Base(dest))
 }

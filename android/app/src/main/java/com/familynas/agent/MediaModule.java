@@ -69,7 +69,7 @@ import java.util.concurrent.Executors;
 /** 模块：MediaModule。由 MainActivity 拆分，继承链见 README 维护说明。 */
 abstract class MediaModule extends AppBase {
     protected void startRecording() {
-        if (recording) return;
+        if (recording || !polling || destroyed) return;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},
@@ -99,6 +99,11 @@ abstract class MediaModule extends AppBase {
             handler.postDelayed(this::tickRecording, 500);
         } catch (Exception e) {
             releaseRecorder();
+            if (recordFile != null) {
+                //noinspection ResultOfMethodCallIgnored
+                recordFile.delete();
+                recordFile = null;
+            }
             Toast.makeText(this, "录音启动失败，请检查麦克风权限", Toast.LENGTH_SHORT).show();
         }
     }
@@ -126,8 +131,10 @@ abstract class MediaModule extends AppBase {
             try { recorder.stop(); stopped = true; } catch (Exception ignored) { }
         }
         releaseRecorder();
-        msgInput.setBackground(roundBg(BG, 8));
-        msgInput.setHint("长按录制语音聊天，点击输入文本");
+        if (msgInput != null) {
+            msgInput.setBackground(roundBg(BG, 8));
+            msgInput.setHint("长按录制语音聊天，点击输入文本");
+        }
         File f = recordFile;
         recordFile = null;
         if (cancel) {
@@ -141,13 +148,15 @@ abstract class MediaModule extends AppBase {
             return;
         }
         String label = "🎤 语音消息 " + sec + "″";
-        TextView status = addBubble("我", label + "（点击播放）",
-                true, System.currentTimeMillis(), () -> playVoice(f));
+        ChatEntry e = newMediaEntry(label + "（点击播放）", label, "voice",
+                f.getName(), () -> playVoice(f));
         if (serverBase().isEmpty()) {
-            if (status != null) status.setText("未连接，仅本机预览");
+            e.state = "local";
+            if (e.statusView != null) e.statusView.setText("未连接，仅本机预览");
+            persistChatCache();
         } else {
-            uploadMedia("voice", f.getName(), f.length(), "audio/mp4", (int) sec,
-                    label, status, () -> new FileInputStream(f));
+            uploadMedia(e, "voice", f.getName(), f.length(), "audio/mp4",
+                    (int) sec, () -> new FileInputStream(f));
         }
     }
 
@@ -162,7 +171,7 @@ abstract class MediaModule extends AppBase {
     protected void playVoice(File f) {
         try {
             if (player != null) {
-                player.stop();
+                try { player.stop(); } catch (Exception ignored) { }
                 player.release();
                 player = null;
                 return;
@@ -172,6 +181,12 @@ abstract class MediaModule extends AppBase {
             player.setOnCompletionListener(mp -> {
                 mp.release();
                 if (player == mp) player = null;
+            });
+            player.setOnErrorListener((mp, what, extra) -> {
+                mp.release();
+                if (player == mp) player = null;
+                Toast.makeText(this, "语音播放失败", Toast.LENGTH_SHORT).show();
+                return true;
             });
             player.prepare();
             player.start();
@@ -248,34 +263,70 @@ abstract class MediaModule extends AppBase {
         String label = icon + name;
         final String fname = name;
         Runnable click = "image".equals(kind) ? () -> previewImage(uri) : null;
-        TextView status = addBubble("我", label, true,
-                System.currentTimeMillis(), click);
+        ChatEntry e = newMediaEntry(label, label, kind, fname, click);
         if (serverBase().isEmpty()) {
-            if (status != null) status.setText("未连接，仅本机预览");
+            e.state = "local";
+            if (e.statusView != null) e.statusView.setText("未连接，仅本机预览");
+            persistChatCache();
             return;
         }
-        uploadMedia(kind, fname, size, mime == null ? "application/octet-stream" : mime,
-                0, label, status, () -> getContentResolver().openInputStream(uri));
+        uploadMedia(e, kind, fname, size,
+                mime == null ? "application/octet-stream" : mime,
+                0, () -> getContentResolver().openInputStream(uri));
     }
 
-    protected void uploadMedia(String kind, String name, long size, String mime,
-                             int durationSec, String label, TextView status,
-                             StreamSupplier supplier) {
+    /** 建一条自己发的媒体条目并渲染（显示文本与服务端 label 可不同）。 */
+    protected ChatEntry newMediaEntry(String display, String serverLabel,
+                                      String kind, String mediaName,
+                                      Runnable onBubbleClick) {
+        ChatEntry e = new ChatEntry();
+        e.localId = java.util.UUID.randomUUID().toString();
+        e.from = mySenderName();
+        e.text = display;
+        e.serverText = serverLabel;
+        e.kind = kind;
+        e.mediaName = mediaName == null ? "" : mediaName;
+        e.unixMs = System.currentTimeMillis();
+        e.mine = true;
+        e.state = "local";
+        chatEntries.add(e);
+        renderEntry(e, onBubbleClick);
+        trimChatEntries();
+        return e;
+    }
+
+    /**
+     * 上传媒体。响应带 message.id/media_id（现有协议已支持）则对账标记已发送；
+     * 失败保留条目可点重发，并轮询一次对账响应丢失但服务端已收到的情况。
+     * 与文本相同：无 client_msg_id 时重发无法服务端幂等，见 ChatModule.doSend。
+     */
+    protected void uploadMedia(ChatEntry e, String kind, String name, long size,
+                               String mime, int durationSec,
+                               StreamSupplier supplier) {
+        if ("sending".equals(e.state) || "sent".equals(e.state)) return;
         String base = serverBase();
-        if (status != null) {
-            status.setText("上传中…");
-            status.setTextColor(GRAY);
-            status.setOnClickListener(null);
+        if (base.isEmpty()) {
+            e.state = "local";
+            if (e.statusView != null) e.statusView.setText("未连接，仅本机预览");
+            persistChatCache();
+            return;
         }
-        pendingTexts.add(label);
-        pendingStatus.add(status);
-        io.execute(() -> {
-            boolean ok = false;
+        e.state = "sending";
+        if (e.statusView != null) {
+            e.statusView.setText("上传中…");
+            e.statusView.setTextColor(GRAY);
+            e.statusView.setOnClickListener(null);
+        }
+        persistChatCache();
+        ioExecute(() -> {
+            long serverId = -1;
+            String serverMediaId = "";
+            HttpURLConnection c = null;
             try {
                 String url = base + "/api/media?kind=" + kind
                         + "&duration_sec=" + durationSec + "&from="
                         + URLEncoder.encode(mySenderName(), "UTF-8");
-                HttpURLConnection c = openConn(url);
+                c = openConn(url);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setConnectTimeout(5000);
@@ -287,54 +338,112 @@ abstract class MediaModule extends AppBase {
                 if (size > 0) c.setFixedLengthStreamingMode(size);
                 else c.setChunkedStreamingMode(8192);
                 long sent = 0; int lastPct = -1;
-                try (InputStream in = supplier.open();
+                InputStream rawIn = supplier.open();
+                if (rawIn == null) throw new java.io.IOException("no input");
+                try (InputStream in = rawIn;
                      OutputStream out = c.getOutputStream()) {
                     byte[] buf = new byte[8192]; int n;
                     while ((n = in.read(buf)) > 0) {
                         out.write(buf, 0, n);
                         sent += n;
-                        if (size > 0 && status != null) {
+                        if (size > 0 && e.statusView != null) {
                             int pct = (int) (sent * 100 / size);
                             if (pct != lastPct) {
                                 lastPct = pct;
-                                handler.post(() -> status.setText("上传中 " + pct + "%"));
+                                handler.post(() -> {
+                                    if ("sending".equals(e.state)) {
+                                        e.statusView.setText("上传中 " + pct + "%");
+                                    }
+                                });
                             }
                         }
                     }
                 }
                 int code = c.getResponseCode();
-                if (code >= 200 && code < 300) ok = true;
-                c.disconnect();
-            } catch (Exception ignored) { }
-            final boolean success = ok;
-            handler.post(() -> {
-                if (success) {
-                    setChatConn(true, "已连接家庭服务器");
-                    pollMessages(); // 轮询会把状态置为已发送并去重
-                } else {
-                    int pi = pendingTexts.indexOf(label);
-                    if (pi >= 0) { pendingTexts.remove(pi); pendingStatus.remove(pi); }
-                    if (status != null) {
-                        status.setText("上传失败，点这里重发");
-                        status.setTextColor(Color.parseColor("#B00020"));
-                        status.setOnClickListener(v -> uploadMedia(kind, name, size,
-                                mime, durationSec, label, status, supplier));
+                InputStream respIn = code >= 200 && code < 300
+                        ? c.getInputStream() : c.getErrorStream();
+                String resp = respIn == null ? ""
+                        : new String(readAllBytesCompat(respIn), StandardCharsets.UTF_8);
+                if (code >= 200 && code < 300) {
+                    serverId = 0;
+                    try {
+                        JSONObject msg = new JSONObject(resp).optJSONObject("message");
+                        if (msg != null) {
+                            serverId = msg.optLong("id");
+                            serverMediaId = msg.optString("media_id");
+                        }
+                    } catch (Exception ignored) {
                     }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (c != null) c.disconnect();
+            }
+            final long sid = serverId;
+            final String smid = serverMediaId;
+            handler.post(() -> {
+                if (!chatEntries.contains(e) || !base.equals(serverBase())) return;
+                if (sid >= 0) {
+                    if (sid > 0) {
+                        e.id = sid;
+                        seenMsgIds.add(sid);
+                        if (!smid.isEmpty()) e.mediaId = smid;
+                        e.state = "sent";
+                    }
+                    // sid==0：旧服务端没回 id，保持 sending 靠轮询 label 对账
+                    if (e.statusView != null) e.statusView.setText("已发送");
+                    setChatConn(true, "已连接家庭服务器");
+                    persistChatCache();
+                    pollMessages();
+                } else {
+                    e.state = "failed";
+                    if (e.statusView != null) {
+                        e.statusView.setText("上传失败，点这里重发");
+                        e.statusView.setTextColor(Color.parseColor("#B00020"));
+                        e.statusView.setOnClickListener(v -> uploadMedia(
+                                e, kind, name, size, mime, durationSec, supplier));
+                    }
+                    persistChatCache();
+                    pollMessages(); // 响应可能丢了但服务端已收到，先对账
                 }
             });
         });
     }
 
     protected void previewImage(Uri uri) {
-        try {
-            ImageView iv = new ImageView(this);
-            iv.setImageURI(uri);
-            iv.setAdjustViewBounds(true);
-            new AlertDialog.Builder(this).setView(iv)
-                    .setPositiveButton("关闭", null).show();
-        } catch (Exception e) {
-            Toast.makeText(this, "图片打不开", Toast.LENGTH_SHORT).show();
-        }
+        ioExecute(() -> {
+            try {
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inJustDecodeBounds = true;
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new java.io.IOException("no input");
+                    BitmapFactory.decodeStream(in, null, opts);
+                }
+                int sample = 1;
+                while (opts.outWidth / sample > 2048
+                        || opts.outHeight / sample > 2048) {
+                    sample *= 2;
+                }
+                opts.inJustDecodeBounds = false;
+                opts.inSampleSize = sample;
+                android.graphics.Bitmap bmp;
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new java.io.IOException("no input");
+                    bmp = BitmapFactory.decodeStream(in, null, opts);
+                }
+                if (bmp == null) throw new java.io.IOException("bad image");
+                handler.post(() -> {
+                    ImageView iv = new ImageView(this);
+                    iv.setImageBitmap(bmp);
+                    iv.setAdjustViewBounds(true);
+                    new AlertDialog.Builder(this).setView(iv)
+                            .setPositiveButton("关闭", null).show();
+                });
+            } catch (Exception e) {
+                handler.post(() -> Toast.makeText(this,
+                        "图片打不开", Toast.LENGTH_SHORT).show());
+            }
+        });
     }
 
     /** 点击家人发的媒体：下载到缓存后播放/预览。 */
@@ -342,10 +451,11 @@ abstract class MediaModule extends AppBase {
         String base = serverBase();
         if (base.isEmpty()) return;
         Toast.makeText(this, "正在下载…", Toast.LENGTH_SHORT).show();
-        io.execute(() -> {
+        ioExecute(() -> {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = openConn(
-                        base + "/api/media/" + mediaId);
+                c = openConn(base + "/api/media/"
+                        + URLEncoder.encode(mediaId, "UTF-8"));
                 c.setConnectTimeout(5000); c.setReadTimeout(120000);
                 authHeaders(c);
                 if (c.getResponseCode() != 200) throw new Exception("http");
@@ -360,7 +470,6 @@ abstract class MediaModule extends AppBase {
                     byte[] buf = new byte[8192]; int n;
                     while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                 }
-                c.disconnect();
                 handler.post(() -> {
                     if ("voice".equals(kind)) playVoice(f);
                     else if ("image".equals(kind)) {
@@ -386,15 +495,56 @@ abstract class MediaModule extends AppBase {
                         new AlertDialog.Builder(this).setView(iv)
                                 .setPositiveButton("关闭", null).show();
                     } else {
-                        Toast.makeText(this, "已下载到本机缓存：" + safe,
-                                Toast.LENGTH_LONG).show();
+                        openSharedFile(f);
                     }
                 });
             } catch (Exception e) {
                 handler.post(() -> Toast.makeText(this,
                         "下载失败，请确认小主机在线", Toast.LENGTH_SHORT).show());
+            } finally {
+                if (c != null) c.disconnect();
             }
         });
+    }
+
+    /**
+     * 用 ShareProvider 的 content:// URI 打开/分享本机文件（替代 Uri.fromFile，
+     * targetSdk 34 下后者跨应用会抛 FileUriExposedException）。
+     */
+    protected void openSharedFile(File f) {
+        Uri uri = ShareProvider.uriForFile(this, f);
+        if (uri == null) {
+            Toast.makeText(this, "已下载到本机缓存：" + f.getName(),
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        String mime = getContentResolver().getType(uri);
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri,
+                    mime == null ? "application/octet-stream" : mime);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(this, "没有能打开这个文件的应用，文件在应用缓存里",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** 分享本机文件到其他应用（微信/文件管理等），走 content:// 授权。 */
+    protected void shareFile(Uri uri, String name) {
+        if (uri == null) return;
+        try {
+            String mime = getContentResolver().getType(uri);
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType(mime == null ? "application/octet-stream" : mime);
+            i.putExtra(Intent.EXTRA_STREAM, uri);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(i, "分享 " + name));
+        } catch (Exception e) {
+            Toast.makeText(this, "没有能分享这个文件的应用",
+                    Toast.LENGTH_LONG).show();
+        }
     }
 
     /** 语音/视频通话界面占位：WebRTC 信令与媒体通道后续接入。 */

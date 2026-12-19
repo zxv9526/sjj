@@ -61,10 +61,11 @@
 - `agent/` NAS 版代理（Windows/安卓/Linux 同一份 Go 代码）
 - `phone-root/` 手机刷机版代理，独立 exe（说明见 `phone-root/README.md`）
 - `docs/DEBIAN_INSTALL_DESIGN.md` Windows → Debian 无人值守安装方案与 U 盘救援说明
-- `deploy/` Debian 上 NAS/聊天服务部署清单（`docker-compose.yml`、`init-nas-dirs.sh`、`family-nas-agent.service`）
+- `deploy/` Debian 上 NAS/聊天服务部署清单（`docker-compose.yml`、`init-nas-dirs.sh`、`check-env.sh`、`family-nas-agent.service`；`.env` 含明文密码，chmod 600 且不要提交）
+- `tools/operator.py` 客服备用操作工具（手册见 `docs/OPERATOR_MANUAL.md`）；`tools/make_customer_exe.py` 已下线
 - 组网机密构建时从仓库 Secret `TS_AUTHKEY` 注入 exe/APK（带 tag:customer，ACL 隔离），客户零输入
 - `PLAN.md` 完善清单
 - `REQUIREMENTS.txt` 项目既定决定
 - `MUSE_REVIEW.txt` 审查建议
 
-构建：推送 GitHub 后由 Actions 工作流构建 exe/APK，刷机版产物为含 platform-tools 的 zip。
+构建：推送 GitHub 后由 Actions 工作流构建 exe/APK（先过 check job），刷机版产物为含固定版本 platform-tools（r37.0.1，SHA256 校验）的 zip；产物附 `SHA256SUMS.txt`/`BUILD_INFO.txt`，exe 未签名、APK 为 debug 签名（见顶部状态说明）。

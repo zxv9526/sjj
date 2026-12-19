@@ -17,13 +17,20 @@ import (
 	"time"
 )
 
-// 远程控制开关：客户可在本地界面暂停/恢复，暂停后 /exec 拒绝执行。
+// 远程控制开关：客户可在本地界面暂停/恢复。暂停后所有远程接口（含只读
+// 状态查询）一律拒绝，正在跑的 exec/下载/手机检测立即取消并杀进程树。
+// 只读状态也拒绝的理由：暂停是客户撤销授权，下载路径、danger 确认状态、
+// 刷机进度都不该在暂停期间继续给令牌持有者看；拒绝响应本身已能让客服
+// 区分“被暂停”和“离线”。
 var remoteEnabled int32 = 1
 var activeRemoteOps int32
 
 func remoteIsEnabled() bool { return atomic.LoadInt32(&remoteEnabled) == 1 }
 
-// 暂停远程控制时统一取消正在运行的远程操作（exec 等）。
+// 暂停时统一取消正在运行的远程操作。开关翻转与 remoteContext 创建
+// 共用 remoteCtxMu，消除竞态：暂停前创建的 ctx 会被取消，暂停后
+// 创建的 ctx 直接是已取消状态，不存在“检查时未暂停、启动时已暂停
+// 却拿到新 ctx 继续跑”的窗口。
 var (
 	remoteCtxMu     sync.Mutex
 	remoteCtx       context.Context
@@ -32,6 +39,12 @@ var (
 
 func remoteContext(parent context.Context) (context.Context, context.CancelFunc) {
 	remoteCtxMu.Lock()
+	if !remoteIsEnabled() {
+		remoteCtxMu.Unlock()
+		ctx, cancel := context.WithCancel(parent)
+		cancel()
+		return ctx, cancel
+	}
 	if remoteCtx == nil {
 		remoteCtx, remoteCtxCancel = context.WithCancel(context.Background())
 	}
@@ -42,6 +55,7 @@ func remoteContext(parent context.Context) (context.Context, context.CancelFunc)
 	return ctx, func() { stop(); cancel() }
 }
 
+// cancelRemoteOps 仅供测试/内部强制取消；正式暂停走 toggleRemote。
 func cancelRemoteOps() {
 	remoteCtxMu.Lock()
 	if remoteCtxCancel != nil {
@@ -60,58 +74,126 @@ func isRemoteBusy() bool {
 	return atomic.LoadInt32(&activeRemoteOps) > 0 || downloadStatus().State == "running"
 }
 
-// guardRemote 统一拦截远程接口：暂停时拒绝并记录尝试，正常时记录操作摘要。
-// /health、/phone/instruct/status 等只读状态查询不走此拦截。
+// 暂停期间客服轮询/重试会反复打接口，操作记录限流，避免刷满环形记录
+// 把客户真正想看的历史挤掉。
+var (
+	pausedLogMu   sync.Mutex
+	pausedLogLast time.Time
+)
+
+func logPausedAttempt(action string) {
+	pausedLogMu.Lock()
+	if time.Since(pausedLogLast) < 30*time.Second {
+		pausedLogMu.Unlock()
+		return
+	}
+	pausedLogLast = time.Now()
+	pausedLogMu.Unlock()
+	addOp("客服尝试" + action + "，已被您暂停")
+}
+
+func writePaused(w http.ResponseWriter) {
+	writeJSON(w, map[string]any{"error": "remote control paused by customer", "paused": true})
+}
+
+// guardRemote 拦截远程操作接口：暂停时拒绝并记录尝试，正常时记录摘要。
 func guardRemote(w http.ResponseWriter, action string) bool {
 	if !remoteIsEnabled() {
-		addOp("客服尝试" + action + "，已被您暂停")
-		writeJSON(w, map[string]any{"error": "remote control paused by customer"})
+		logPausedAttempt(action)
+		writePaused(w)
 		return false
 	}
 	addOp("客服" + action)
 	return true
 }
 
-// 暂停状态持久化：状态目录 remote-paused 文件（"1"=暂停），
-// 重启后恢复，客户暂停了就不能因程序重启被自动恢复远程控制。
+// guardRemoteReadOnly 拦截只读状态接口：暂停时同样拒绝（见文件头说明），
+// 正常时不记操作记录，避免客服轮询刷满客户界面。
+func guardRemoteReadOnly(w http.ResponseWriter, action string) bool {
+	if !remoteIsEnabled() {
+		logPausedAttempt(action)
+		writePaused(w)
+		return false
+	}
+	return true
+}
+
+// 暂停状态持久化：状态目录 remote-paused 文件（"1"=暂停），重启后恢复，
+// 客户暂停了不能因程序重启被自动恢复。原子写（临时文件+改名）防写一半
+// 断电留下残缺内容被误读成“未暂停”；内容无法识别时按暂停处理（fail closed）。
 var remoteStateDir string
 
 func initRemoteState(stateDir string) {
 	remoteStateDir = stateDir
-	if b, err := os.ReadFile(filepath.Join(stateDir, "remote-paused")); err == nil &&
-		strings.TrimSpace(string(b)) == "1" {
+	b, err := os.ReadFile(filepath.Join(stateDir, "remote-paused"))
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("read remote-paused failed, starting paused: %v", err)
+			atomic.StoreInt32(&remoteEnabled, 0)
+		}
+		return
+	}
+	switch strings.TrimSpace(string(b)) {
+	case "1":
+		atomic.StoreInt32(&remoteEnabled, 0)
+	case "0":
+		atomic.StoreInt32(&remoteEnabled, 1)
+	default:
+		log.Printf("remote-paused content unrecognized, starting paused")
 		atomic.StoreInt32(&remoteEnabled, 0)
 	}
 }
 
-func persistRemoteState(enabled bool) {
+func persistRemoteState(enabled bool) error {
 	if remoteStateDir == "" {
-		return
+		return nil
 	}
 	v := "0"
 	if !enabled {
 		v = "1"
 	}
-	_ = os.MkdirAll(remoteStateDir, 0o700)
-	_ = os.WriteFile(filepath.Join(remoteStateDir, "remote-paused"), []byte(v), 0o600)
+	if err := os.MkdirAll(remoteStateDir, 0o700); err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(remoteStateDir, "remote-paused"), []byte(v), 0o600)
+}
+
+// writeFileAtomic 写临时文件再改名，读者永远看到完整旧值或完整新值。
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp-" + randHex(4)
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func toggleRemote() bool {
-	for {
-		cur := atomic.LoadInt32(&remoteEnabled)
-		next := int32(1)
-		if cur == 1 {
-			next = 0
+	remoteCtxMu.Lock()
+	enabled := !remoteIsEnabled()
+	if enabled {
+		atomic.StoreInt32(&remoteEnabled, 1)
+	} else {
+		atomic.StoreInt32(&remoteEnabled, 0)
+		if remoteCtxCancel != nil {
+			remoteCtxCancel()
 		}
-		if atomic.CompareAndSwapInt32(&remoteEnabled, cur, next) {
-			persistRemoteState(next == 1)
-			if next == 0 {
-				cancelRemoteOps()
-				cancelDownloadByPause()
-			}
-			return next == 1
-		}
+		remoteCtx, remoteCtxCancel = context.WithCancel(context.Background())
 	}
+	if err := persistRemoteState(enabled); err != nil {
+		// 持久化失败不回滚内存状态（客户当下意图优先），但必须留痕：
+		// 否则重启后暂停丢失且无人知晓。
+		log.Printf("persist remote state failed: %v", err)
+	}
+	remoteCtxMu.Unlock()
+	if !enabled {
+		cancelDownloadByPause()
+		invalidateDangerAckOnPause()
+	}
+	return enabled
 }
 
 // 最近操作摘要（内存环形，最多 20 条），显示在客户界面上。
@@ -142,63 +224,103 @@ func recentOps() []string {
 	return out
 }
 
-// 单实例锁：状态目录锁文件。已有实例在运行时，打开已有界面并退出新进程，
-// 避免客户反复双击导致两个进程争抢 tsnet 状态目录。
-// 锁文件残留（上次崩溃/被强杀）时界面探活失败，会自动接管。
-var instanceLockPath string
+// 单实例真锁：状态目录 agent.lock 文件上的 OS 独占锁（Windows LockFileEx /
+// Unix flock），锁句柄持有到进程退出。进程崩溃/强杀时系统自动释放，
+// 下次双击立即接管；锁被持有期间绝不删文件抢锁（删文件会让新进程锁住
+// 新文件、旧进程锁着已删除文件，双开争抢 tsnet 状态目录）。
+// 锁文件本身长期保留不删，内容是持有者 PID，仅供人工排查。
+var (
+	instanceMu       sync.Mutex
+	instanceLockPath string
+	instanceLockFile *os.File
+)
 
-// cleanupSingleInstance 正常退出时删除锁文件，下次双击秒开不用探活等待。
+// tryAcquireInstanceLock 尝试拿锁；成功时登记为本进程持有。
+func tryAcquireInstanceLock() bool {
+	instanceMu.Lock()
+	defer instanceMu.Unlock()
+	if instanceLockFile != nil {
+		return true
+	}
+	if instanceLockPath == "" {
+		return false
+	}
+	f, err := os.OpenFile(instanceLockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		log.Printf("open instance lock file: %v", err)
+		return false
+	}
+	locked, err := tryLockFile(f)
+	if err != nil {
+		log.Printf("lock instance file: %v", err)
+		f.Close()
+		return false
+	}
+	if !locked {
+		f.Close()
+		return false
+	}
+	// 写 PID 供排查；Windows 下锁住的字节范围其他进程读不到，无妨。
+	f.Truncate(0)
+	f.Seek(0, 0)
+	fmt.Fprintf(f, "%d\n", os.Getpid())
+	instanceLockFile = f
+	return true
+}
+
+// cleanupSingleInstance 释放 OS 锁（不删文件）。正常退出、信号、
+// 管理员提权重启交接时调用；幂等。
 func cleanupSingleInstance() {
-	if instanceLockPath != "" {
-		os.Remove(instanceLockPath)
+	instanceMu.Lock()
+	defer instanceMu.Unlock()
+	if instanceLockFile != nil {
+		unlockFile(instanceLockFile)
+		instanceLockFile.Close()
+		instanceLockFile = nil
 	}
 }
 
-func recreateSingleInstanceLock() {
-	if instanceLockPath == "" {
-		return
-	}
-	if f, err := os.OpenFile(instanceLockPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
-		fmt.Fprintf(f, "%d\n", os.Getpid())
-		f.Close()
-	}
+// reacquireSingleInstanceLock 提权重启失败后重新拿锁；
+// 返回 false 表示已被其他实例接管，本进程应退出避免双开。
+func reacquireSingleInstanceLock() bool {
+	return tryAcquireInstanceLock()
 }
 
 func acquireSingleInstance(stateDir string) {
 	os.MkdirAll(stateDir, 0o700)
-	lockPath := filepath.Join(stateDir, "agent.lock")
-	instanceLockPath = lockPath
-	// Ctrl+C / SIGTERM 正常退出时清理锁
+	instanceLockPath = filepath.Join(stateDir, "agent.lock")
+	// Ctrl+C / SIGTERM 正常退出时杀 exec 进程树并释放锁
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigCh
+		killAllProcTrees()
 		cleanupSingleInstance()
 		os.Exit(0)
 	}()
-	for attempt := 0; attempt < 3; attempt++ {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			fmt.Fprintf(f, "%d\n", os.Getpid())
-			f.Close()
-			return
-		}
-		// 锁已存在：探活已有实例的本地界面
+	if tryAcquireInstanceLock() {
+		return
+	}
+	// 已有实例持有锁：等它界面起来后打开已有界面并退出。
+	// 等待期间若对方退出（锁释放）则接管成为主实例。
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
 		if port := probeExistingUI(); port != "" {
 			fmt.Println("程序已经在运行，已为你打开已有界面，请不要重复双击。")
 			log.Printf("another instance already running, opened UI on port %s", port)
 			if runtime.GOOS == "windows" {
-				exec.Command("rundll32", "url.dll,FileProtocolHandler", "http://127.0.0.1:"+port+"/?t="+readUITokenFile(filepath.Dir(lockPath))).Start()
+				exec.Command("rundll32", "url.dll,FileProtocolHandler", "http://127.0.0.1:"+port+"/?t="+readUITokenFile(stateDir)).Start()
 			}
 			os.Exit(0)
 		}
-		// 界面还没起来（刚启动）或锁残留：等一下再探，仍无则接管
-		if st, err := os.Stat(lockPath); err == nil && time.Since(st.ModTime()) < 5*time.Second && attempt < 2 {
-			time.Sleep(2 * time.Second)
-			continue
+		time.Sleep(time.Second)
+		if tryAcquireInstanceLock() {
+			return
 		}
-		os.Remove(lockPath)
 	}
+	fmt.Println("程序已经在运行但界面没有响应，请先在任务管理器里结束 phone-root-agent 后再重新打开。")
+	log.Printf("another instance holds the lock but UI did not respond, exiting")
+	os.Exit(1)
 }
 
 func probeExistingUI() string {

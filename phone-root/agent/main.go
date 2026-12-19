@@ -16,6 +16,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -65,6 +66,25 @@ func constantTimeEqual(a, b string) bool {
 
 func tokenOK(r *http.Request) bool {
 	return constantTimeEqual(r.Header.Get("X-Agent-Token"), token)
+}
+
+var agentHostname string
+
+// handleHealth 探活也要令牌：组网内其他设备不该无令牌拿到主机名/版本；
+// 暂停时只回 paused，不回任何机器信息（客服凭此区分暂停与离线）。
+func handleHealth(w http.ResponseWriter, r *http.Request) {
+	if !tokenOK(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !guardRemoteReadOnly(w, "查看连接状态") {
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "hostname": agentHostname, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": displayVersion(), "build": buildVersion})
 }
 
 var (
@@ -118,14 +138,21 @@ func main() {
 		home, _ := os.UserHomeDir()
 		*stateDir = filepath.Join(home, ".phone-root-agent")
 	}
+	activationFile := ""
 	if *authKey == "" {
-		k, cu := readActivationFileFull(*stateDir)
+		var k, cu string
+		k, cu, activationFile = readActivationFileFull(*stateDir)
 		*authKey = k
 		if *controlURL == "" && cu != "" {
 			*controlURL = cu
 		}
 	}
+	if *controlURL != "" && !validControlURL(*controlURL) {
+		log.Printf("ignoring invalid control URL")
+		*controlURL = ""
+	}
 	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
+	agentHostname = *hostname
 	setupLogFile(*stateDir)
 	acquireSingleInstance(*stateDir)
 	initRemoteState(*stateDir) // 恢复客户暂停状态，必须在 startUI/暴露接口前
@@ -183,6 +210,16 @@ func main() {
 		fmt.Println("pairing token:", token)
 		fmt.Println("Give the hostname and token to your operator. Keep this window open.")
 		setUIConnected(strings.Join(ips, ", "))
+		if activationFile != "" {
+			// 激活文件里是明文组网机密，连接成功后删除，避免 exe 文件夹
+			// 被转发/打包时把机密一起带走；tsnet 状态已保存，重连不需要它。
+			if err := os.Remove(activationFile); err != nil {
+				log.Printf("remove activation file: %v", err)
+			} else {
+				log.Printf("activation file removed after successful connect")
+			}
+			activationFile = ""
+		}
 
 		ln, err := srv.Listen("tcp", ":8765")
 		if err != nil {
@@ -197,9 +234,7 @@ func main() {
 			continue
 		}
 		mux := http.NewServeMux()
-		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-			writeJSON(w, map[string]any{"ok": true, "hostname": *hostname, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": displayVersion(), "build": buildVersion})
-		})
+		mux.HandleFunc("/health", handleHealth)
 		mux.HandleFunc("/exec", handleExec)
 		mux.HandleFunc("/download", handleDownload)
 		mux.HandleFunc("/download/status", handleDownloadStatus)
@@ -210,7 +245,7 @@ func main() {
 		mux.HandleFunc("/phone/stage", handlePhoneStage)
 		mux.HandleFunc("/phone/instruct", handleInstruct)
 		mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
-		err = (&http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}).Serve(ln)
+		err = (&http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}).Serve(ln)
 		setActiveTsnet(nil)
 		srv.Close()
 		if atomic.LoadInt32(&relaunching) == 1 {
@@ -224,13 +259,17 @@ func main() {
 
 var execSem = make(chan struct{}, 2)
 
+// cappedWriter 限长输出收集；stdout/stderr 共用一个时 exec 会并发写，必须加锁。
 type cappedWriter struct {
+	mu        sync.Mutex
 	buf       []byte
 	limit     int
 	truncated bool
 }
 
 func (c *cappedWriter) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if len(c.buf) < c.limit {
 		n := c.limit - len(c.buf)
 		if n > len(p) {
@@ -244,6 +283,14 @@ func (c *cappedWriter) Write(p []byte) (int, error) {
 		c.truncated = true
 	}
 	return len(p), nil
+}
+
+func (c *cappedWriter) bytes() ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]byte, len(c.buf))
+	copy(out, c.buf)
+	return out, c.truncated
 }
 
 type execReq struct {
@@ -270,8 +317,8 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !remoteIsEnabled() {
-		addOp("客服尝试远程操作，已被您暂停")
-		writeJSON(w, map[string]any{"error": "remote control paused by customer"})
+		logPausedAttempt("远程操作")
+		writePaused(w)
 		return
 	}
 	secs := req.Timeout
@@ -288,10 +335,16 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"error": "too many concurrent exec"})
 		return
 	}
-	addOp("客服执行了远程命令")
-	defer beginRemoteOp()()
+	// 先建远程 ctx 再记操作：暂停竞态下 ctx 已取消就直接拒绝，不启动进程。
 	rctx, rcancel := remoteContext(r.Context())
 	defer rcancel()
+	if rctx.Err() != nil {
+		logPausedAttempt("远程操作")
+		writePaused(w)
+		return
+	}
+	addOp("客服执行了远程命令")
+	defer beginRemoteOp()()
 	ctx, cancel := context.WithTimeout(rctx, time.Duration(secs)*time.Second)
 	defer cancel()
 
@@ -306,17 +359,54 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 	capw := &cappedWriter{limit: 1 << 20}
 	cmd.Stdout = capw
 	cmd.Stderr = capw
-	err := cmd.Run()
-	out := capw.buf
-	if capw.truncated {
+	cmd.Env = filteredEnv()
+	if exe, err := os.Executable(); err == nil {
+		// 固定工作目录为 exe 同目录：backup/、tools/ 等相对路径不依赖客户启动方式。
+		cmd.Dir = filepath.Dir(exe)
+	}
+	// runCmdTree：暂停/超时/结束都杀整棵进程树（见 proc.go）。
+	err := runCmdTree(ctx, cmd)
+	out, truncated := capw.bytes()
+	if truncated {
 		out = append(out, []byte("\n...(output truncated)")...)
 	}
-	resp := map[string]any{"output": string(out)}
+	resp := map[string]any{"output": string(out), "truncated": truncated}
 	if err != nil {
 		resp["error"] = err.Error()
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			resp["exit_code"] = exitErr.ExitCode()
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			resp["timed_out"] = true
+			resp["error"] = fmt.Sprintf("timeout after %ds: process tree killed", secs)
+		} else if rctx.Err() != nil {
+			resp["cancelled"] = true
+			resp["error"] = "cancelled (remote paused or client disconnected): process tree killed"
+		}
 	}
 	log.Printf("exec: %d bytes output", len(out))
 	writeJSON(w, resp)
+}
+
+// filteredEnv 子进程环境剔除组网机密：令牌持有者本就能完全控制本机，
+// 但 TS_AUTHKEY/HC2_CODE 是可复用的入网机密，不能让 exec 把它读走后
+// 在客户暂停/卸载后还能继续入网。
+func filteredEnv() []string {
+	env := os.Environ()
+	out := env[:0]
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(name, "TS_AUTHKEY") || strings.EqualFold(name, "HC2_CODE") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func validControlURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -389,7 +479,7 @@ func loadOrCreateToken(dir string) string {
 		os.Rename(p, p+".weak-"+time.Now().Format("20060102150405"))
 	}
 	t := randHex(16)
-	if err := os.WriteFile(p, []byte(t), 0o600); err != nil {
+	if err := writeFileAtomic(p, []byte(t), 0o600); err != nil {
 		log.Fatalf("cannot persist pairing token: %v", err)
 	}
 	return t
@@ -410,7 +500,8 @@ func hasTsnetState(dir string) bool {
 	return err == nil
 }
 
-func readActivationFileFull(stateDir string) (string, string) {
+// readActivationFileFull 返回机密、control URL 与命中的文件路径（连接成功后删除该文件）。
+func readActivationFileFull(stateDir string) (string, string, string) {
 	candidates := []string{filepath.Join(stateDir, "activation.txt")}
 	if exe, err := os.Executable(); err == nil {
 		d := filepath.Dir(exe)
@@ -420,11 +511,14 @@ func readActivationFileFull(stateDir string) (string, string) {
 		if b, err := os.ReadFile(p); err == nil {
 			code := strings.TrimSpace(string(b))
 			if code != "" {
-				return parseAuthInputFull(code)
+				k, cu := parseAuthInputFull(code)
+				if k != "" {
+					return k, cu, p
+				}
 			}
 		}
 	}
-	return "", ""
+	return "", "", ""
 }
 
 func loadOrCreateHostname(dir, given string, explicit bool) string {

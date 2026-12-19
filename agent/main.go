@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -64,8 +65,29 @@ func constantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare(ah[:], bh[:]) == 1
 }
 
+// tokenOK 校验配对令牌。令牌只认请求头，绝不认 URL query
+// （query 会进浏览器历史/代理日志）。
+//
+// 局域网明文 HTTP（:8766/:8768）收紧：该监听口上只接受来自
+// 私有/回环/CGNAT（组网）来源的配对令牌。万一客户把 8766 端口
+// 转发到公网、或主机直接有公网 IP，公网来源即使拿到令牌也不能
+// 经明文口冒充机主（改组网配置/加成员）；tailnet :8765 与本机
+// 接口不受影响，Android 局域网（私有 IP）与本机回环照常。
+// 无法判定本地监听口时（单元测试等）不额外限制，保持兼容。
 func tokenOK(r *http.Request) bool {
-	return constantTimeEqual(r.Header.Get("X-Agent-Token"), token)
+	if !constantTimeEqual(r.Header.Get("X-Agent-Token"), token) {
+		return false
+	}
+	if local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && local != nil {
+		if _, port, err := net.SplitHostPort(local.String()); err == nil &&
+			(port == "8766" || port == "8768") {
+			src := remoteAddrIP(r.RemoteAddr)
+			if src == nil || !(isPrivateSourceIP(src) || isCGNAT(src)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 var (
@@ -156,10 +178,12 @@ func main() {
 			*controlURL = cu
 		}
 	}
-	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
-	setupLogFile(*stateDir)
+	// 先拿单实例真锁再写任何状态文件：第二个实例若先写 hostname/
+	// 轮转日志，会污染正在运行的第一个实例的状态。
 	acquireSingleInstance(*stateDir)
 	defer cleanupSingleInstance()
+	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
+	setupLogFile(*stateDir)
 	token = loadOrCreateToken(*stateDir)
 	initChat(*stateDir)
 	// 先定身份与配置状态再暴露局域网接口，避免发现回复/首次配置窗口
@@ -272,7 +296,7 @@ func main() {
 		mux.HandleFunc("/api/media/", handleChatMediaGet)
 		mux.HandleFunc("/api/files", handleFiles)
 		mux.HandleFunc("/api/files/", handleFiles)
-		err = (&http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}).Serve(ln)
+		err = (&http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}).Serve(ln)
 		setActiveTsnet(nil)
 		srv.Close()
 		if atomic.LoadInt32(&relaunching) == 1 {
@@ -289,12 +313,15 @@ func main() {
 var execSem = make(chan struct{}, 2)
 
 type cappedWriter struct {
+	mu        sync.Mutex
 	buf       []byte
 	limit     int
 	truncated bool
 }
 
 func (c *cappedWriter) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if len(c.buf) < c.limit {
 		n := c.limit - len(c.buf)
 		if n > len(p) {
@@ -313,6 +340,22 @@ func (c *cappedWriter) Write(p []byte) (int, error) {
 type execReq struct {
 	Cmd     string `json:"cmd"`
 	Timeout int    `json:"timeout_sec"`
+}
+
+// execEnv 过滤掉组网机密类环境变量再传给子进程：客服命令本身已是
+// 高权限，但机密没必要进每个子进程的环境（子进程再拉起的程序、
+// 崩溃转储、env 输出都可能带出去）。
+func execEnv() []string {
+	out := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(k) {
+		case "TS_AUTHKEY", "HC2_CODE":
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 func handleExec(w http.ResponseWriter, r *http.Request) {
@@ -352,12 +395,19 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"error": "too many concurrent exec"})
 		return
 	}
-	addOp("客服执行了远程命令")
 	defer beginRemoteOp()()
 	rctx, rcancel := remoteContext(r.Context())
 	defer rcancel()
 	ctx, cancel := context.WithTimeout(rctx, time.Duration(secs)*time.Second)
 	defer cancel()
+	// 暂停竞态：remoteContext 已保证暂停后 ctx 必取消，这里在真正
+	// 启动进程前再确认一次，暂停状态下绝不启动新命令。
+	if ctx.Err() != nil || !remoteIsEnabled() {
+		addOp("客服尝试远程操作，已被您暂停")
+		writeJSON(w, map[string]any{"error": "remote control paused by customer"})
+		return
+	}
+	addOp("客服执行了远程命令")
 
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
@@ -367,12 +417,27 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 	} else {
 		cmd = exec.CommandContext(ctx, "bash", "-lc", req.Cmd)
 	}
+	cmd.Env = execEnv()
 	capw := &cappedWriter{limit: 1 << 20}
 	cmd.Stdout = capw
 	cmd.Stderr = capw
-	err := cmd.Run()
-	out := capw.buf
-	if capw.truncated {
+	// WaitDelay：进程树被杀后若仍有逃逸孙进程握着输出管道，
+	// 最多再等 5 秒就关管道返回，不让 exec 请求无限挂住。
+	cmd.WaitDelay = 5 * time.Second
+	// startCmdTree 设置 cmd.Cancel 为整树杀（Windows Job Object /
+	// Unix 进程组），超时、客户暂停、请求断开都走同一条杀树路径。
+	tree, err := startCmdTree(cmd)
+	if err != nil {
+		writeJSON(w, map[string]any{"output": "", "error": err.Error()})
+		return
+	}
+	err = cmd.Wait()
+	tree.closeTree()
+	capw.mu.Lock()
+	out := append([]byte{}, capw.buf...)
+	truncated := capw.truncated
+	capw.mu.Unlock()
+	if truncated {
 		out = append(out, []byte("\n...(output truncated)")...)
 	}
 	resp := map[string]any{"output": string(out)}
@@ -385,6 +450,10 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	// 响应可能含令牌/密码（如 Debian 安装结果、成员令牌）：
+	// 禁止浏览器/代理缓存，避免机密落进缓存文件。
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	json.NewEncoder(w).Encode(v)
 }
 
@@ -506,6 +575,7 @@ func loadOrCreateToken(dir string) string {
 	if err := os.WriteFile(p, []byte(t), 0o600); err != nil {
 		log.Fatalf("cannot persist pairing token: %v", err)
 	}
+	_ = os.Chmod(p, 0o600) // 已存在弱令牌文件权限可能过宽，写后收紧
 	return t
 }
 

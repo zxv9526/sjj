@@ -234,6 +234,7 @@ abstract class SettingsModule extends NetModule {
 
     /** 管理员保存组网配置到本机：解析 tskey/HC2 后下发给本地 agent（127.0.0.1:18090）。 */
     protected void saveAdminConfig() {
+        if (authKeyInput == null || controlInput == null) return;
         String raw = authKeyInput.getText().toString().trim();
         String control = controlInput.getText().toString().trim();
         if (!control.isEmpty() && !control.startsWith("https://")) {
@@ -284,7 +285,7 @@ abstract class SettingsModule extends NetModule {
         }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString("ts_control_url", control).apply();
-        io.execute(() -> {
+        ioExecute(() -> {
             String msg;
             try {
                 JSONObject body = new JSONObject()
@@ -296,10 +297,15 @@ abstract class SettingsModule extends NetModule {
                         r = postLocal("/admin/config", body);
                     } catch (Exception e) {
                         lastErr = e; // agent 刚启动 UI 端口未就绪，等 1 秒重试
+                        // agent 已明确启动失败/退出就提前结束，别干等 20 秒
+                        if (i >= 2 && !AgentService.isRunning()
+                                && !AgentService.lastError().isEmpty()) {
+                            break;
+                        }
                         Thread.sleep(1000);
                     }
                 }
-                if (r == null) throw lastErr;
+                if (r == null) throw lastErr == null ? new Exception("no agent") : lastErr;
                 msg = r.optBoolean("ok")
                         ? (r.optBoolean("restart_required")
                             ? "已保存，停止再启动后生效" : "已保存，正在连接…")
@@ -354,6 +360,7 @@ abstract class SettingsModule extends NetModule {
     }
 
     protected void saveServer() {
+        if (serverInput == null) return;
         String s = normalizeServerUrl(serverInput.getText().toString());
         if (!s.isEmpty()) serverInput.setText(s);
         boolean clearedTokens = saveServerAddress(s);
@@ -372,6 +379,7 @@ abstract class SettingsModule extends NetModule {
     }
 
     protected void toggleAgent() {
+        if (statusView == null) return;
         Intent i = new Intent(this, AgentService.class);
         if (AgentService.isRunning()) {
             i.setAction(AgentService.ACTION_STOP);
@@ -400,21 +408,37 @@ abstract class SettingsModule extends NetModule {
     }
 
     protected void refreshButtons() {
+        if (startStopBtn == null || statusView == null) return;
         boolean running = AgentService.isRunning();
         startStopBtn.setText(running ? "停止本机组网服务" : "启动本机组网服务");
         startStopBtn.setBackground(roundBg(
                 running ? Color.parseColor("#B00020") : GREEN, 10));
-        if (!running && !agentBinaryExists() && startRequestedAt == 0) {
-            statusView.setText("缺少本机架构（" + Build.SUPPORTED_ABIS[0]
-                    + "）的 agent 组件，请安装完整版 APK");
+        if (!running && startRequestedAt == 0) {
+            // 进程不在了就别让状态行停留在之前的“已连接/运行中”
+            String err = AgentService.lastError();
+            if (!agentBinaryExists()) {
+                String[] abis = Build.SUPPORTED_ABIS;
+                statusView.setText("缺少本机架构（"
+                        + (abis != null && abis.length > 0 ? abis[0] : "unknown")
+                        + "）的 agent 组件，请安装完整版 APK");
+            } else if (!err.isEmpty()) {
+                statusView.setText(err);
+            }
         }
     }
+
+    // /uistatus 连续失败次数与防重叠标记（状态轮询用）
+    protected int statusFailCount;
+    protected volatile boolean statusFetching;
 
     protected final Runnable poll = new Runnable() {
         @Override
         public void run() {
             if (!polling) return;
-            io.execute(SettingsModule.this::fetchStatus);
+            if (!statusFetching) {
+                statusFetching = true;
+                ioExecute(SettingsModule.this::fetchStatus);
+            }
             handler.postDelayed(this, 2000);
         }
     };
@@ -428,19 +452,17 @@ abstract class SettingsModule extends NetModule {
             c.setReadTimeout(1500);
             String uiTok = localUiToken();
             if (!uiTok.isEmpty()) c.setRequestProperty("X-UI-Token", uiTok);
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader r = new BufferedReader(
-                    new InputStreamReader(c.getInputStream()))) {
-                String line;
-                while ((line = r.readLine()) != null) sb.append(line);
-            }
-            JSONObject o = new JSONObject(sb.toString());
+            String body = new String(readAllBytesCompat(c.getInputStream()),
+                    StandardCharsets.UTF_8);
+            JSONObject o = new JSONObject(body);
             String status = o.optString("status", "");
             String hostname = o.optString("hostname", "");
             boolean failed = o.optBoolean("failed", false);
             boolean needActivation = o.optBoolean("need_activation", false);
             handler.post(() -> {
                 statusReceived = true;
+                statusFailCount = 0;
+                if (statusView == null) return;
                 if (needActivation) {
                     statusView.setText("未配置组网：请在管理员选项粘贴自己 Tailscale 机密或 HC2: 授权码");
                 } else if (failed) {
@@ -457,16 +479,43 @@ abstract class SettingsModule extends NetModule {
                 maybeAutoPickPeer(o);
             });
         } catch (Exception ignored) {
-            // agent 未启动或端口未就绪；若已点启动则做超时/秒退检测
-            handler.post(this::checkStartTimeout);
+            // agent 未启动/已退出/端口未就绪：状态行与按钮必须跟真实进程状态走，
+            // 不能停留在上一次的“已连接”
+            handler.post(() -> {
+                statusFailCount++;
+                if (!AgentService.isRunning()) {
+                    if (startRequestedAt != 0 && !statusReceived) {
+                        checkStartTimeout();
+                    } else {
+                        startRequestedAt = 0;
+                        statusReceived = false;
+                        agentHostname = "";
+                        if (statusView != null) {
+                            String err = AgentService.lastError();
+                            if (!err.isEmpty()) {
+                                statusView.setText(err);
+                            } else if (!statusView.getText().toString()
+                                    .contains("已停止")) {
+                                statusView.setText("本机组网服务未启动");
+                            }
+                        }
+                        refreshButtons();
+                    }
+                } else if (statusFailCount >= 3 && statusView != null) {
+                    // 进程在但状态接口连续读不到：如实提示，不假装已连接
+                    statusView.setText("本机组网服务运行中，但状态暂时读不到…");
+                    refreshButtons();
+                }
+            });
         } finally {
+            statusFetching = false;
             if (c != null) c.disconnect();
         }
     }
 
     /** 组网成功后自动选在线对端作家庭服务器（地址为空时），免手动填 100.x。 */
     protected void maybeAutoPickPeer(JSONObject status) {
-        if (!serverBase().isEmpty()) return;
+        if (!serverBase().isEmpty() || serverInput == null) return;
         try {
             org.json.JSONArray list = status.optJSONObject("peers") == null ? null
                     : status.optJSONObject("peers").optJSONArray("list");
@@ -502,8 +551,7 @@ abstract class SettingsModule extends NetModule {
         if (System.currentTimeMillis() - startRequestedAt > START_TIMEOUT_MS) {
             statusView.setText(AgentService.isRunning()
                     ? "启动超时：agent 在运行但本地界面无响应，请点停止后重试"
-                    : "启动超时：agent 未能启动（本机架构 "
-                            + Build.SUPPORTED_ABIS[0] + "），请安装完整版 APK 后重试");
+                    : "启动超时：agent 未能启动，请安装完整版 APK 后重试");
             startRequestedAt = 0;
             refreshButtons();
         }
