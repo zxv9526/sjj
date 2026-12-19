@@ -661,17 +661,28 @@ func startChatLAN() {
 		mux.HandleFunc("/api/files", handleFiles)
 		mux.HandleFunc("/api/files/", handleFiles)
 		var ln net.Listener
+		port := chatLANPort
 		for {
 			var err error
-			ln, err = net.Listen("tcp", ":8766")
+			// 先标准端口 8766；同机已有 agent（如 Termux 后端与 APK
+			// 内置 agent 并存）占了就改用备用端口 8768 并在发现回复里
+			// 广告实际端口，手机选中哪台就连哪台，不再等对方退出。
+			for _, p := range []int{chatLANPort, chatLANFallbackPort} {
+				ln, err = net.Listen("tcp", fmt.Sprintf(":%d", p))
+				if err == nil {
+					port = p
+					break
+				}
+			}
 			if err == nil {
 				break
 			}
-			// 同机已有 agent（如 Termux）占端口时等它退出后自动接管，不永久放弃
-			log.Printf("chat LAN listen :8766 failed: %v (retry in 10s)", err)
+			log.Printf("chat LAN listen :%d/:%d failed: %v (retry in 10s)",
+				chatLANPort, chatLANFallbackPort, err)
 			time.Sleep(10 * time.Second)
 		}
-		log.Printf("chat LAN listening on :8766")
+		setActualChatPort(port)
+		log.Printf("chat LAN listening on :%d", port)
 		go func() {
 			if err := http.Serve(ln, mux); err != nil {
 				log.Printf("chat LAN serve failed: %v", err)

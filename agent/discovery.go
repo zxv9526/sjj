@@ -41,6 +41,11 @@ const (
 	discoveryMagic       = "FAMILY_NAS_DISCOVER v1"
 	chatLANPort          = 8766
 	discoveryUDPPort     = 8767
+	// 同机双 agent（如手机上 APK 内置 agent + Termux 后端）时后启动者
+	// 抢不到标准端口，改用备用端口并在发现回复里如实广告实际端口，
+	// 手机按广告端口连接即可连到选中的那台，不再互相顶掉/连错。
+	chatLANFallbackPort      = 8768
+	discoveryUDPFallbackPort = 8770
 
 	// 请求包长上限：魔数 22 字节 + 可选 nonce，128 字节绰绰有余；
 	// 超长包直接丢弃，避免被当放大/反射流量利用。
@@ -61,6 +66,8 @@ var agentStartTime = time.Now()
 
 var (
 	discStateMu           sync.Mutex
+	actualChatPort        int // 实际监听的聊天端口（8766 或备用 8768），0=尚未监听
+	actualDiscoveryPort   int // 实际监听的发现端口（8767 或备用 8770），0=尚未监听
 	discHostname          string
 	discInitialConfigured bool // 启动时已有机密（文件/环境/激活文件/tsnet 状态）
 	discFirstConfigUsed   bool // 无令牌首次配置已成功用过一次
@@ -160,6 +167,38 @@ type discoveryInfo struct {
 	Nonce          string   `json:"nonce,omitempty"`
 }
 
+func setActualChatPort(p int) {
+	discStateMu.Lock()
+	actualChatPort = p
+	discStateMu.Unlock()
+}
+
+func setActualDiscoveryPort(p int) {
+	discStateMu.Lock()
+	actualDiscoveryPort = p
+	discStateMu.Unlock()
+}
+
+// currentChatPort 返回实际监听端口；尚未监听成功时报标准端口，
+// 手机连不上会重试发现，不会把备用端口误报成标准端口连错同机另一台。
+func currentChatPort() int {
+	discStateMu.Lock()
+	defer discStateMu.Unlock()
+	if actualChatPort != 0 {
+		return actualChatPort
+	}
+	return chatLANPort
+}
+
+func currentDiscoveryPort() int {
+	discStateMu.Lock()
+	defer discStateMu.Unlock()
+	if actualDiscoveryPort != 0 {
+		return actualDiscoveryPort
+	}
+	return discoveryUDPPort
+}
+
 func buildDiscoveryInfo(nonce string) discoveryInfo {
 	configured := agentConfigured()
 	return discoveryInfo{
@@ -168,8 +207,8 @@ func buildDiscoveryInfo(nonce string) discoveryInfo {
 		Hostname:       discoveryHostname(),
 		OS:             runtime.GOOS,
 		Arch:           runtime.GOARCH,
-		ChatPort:       chatLANPort,
-		DiscoveryPort:  discoveryUDPPort,
+		ChatPort:       currentChatPort(),
+		DiscoveryPort:  currentDiscoveryPort(),
 		Configured:     configured,
 		NeedActivation: !configured,
 		LANIPs:         cachedLANIPs(),
@@ -332,17 +371,28 @@ func startDiscovery(hostname string) {
 		discHostname = hostname
 		discStateMu.Unlock()
 		var conn *net.UDPConn
+		port := discoveryUDPPort
 		for {
 			var err error
-			conn, err = net.ListenUDP("udp4", &net.UDPAddr{Port: discoveryUDPPort})
+			// 先标准端口，被同机另一台 agent 占了就用备用端口，
+			// 两台都能被广播发现（手机向两个端口都发广播）。
+			for _, p := range []int{discoveryUDPPort, discoveryUDPFallbackPort} {
+				conn, err = net.ListenUDP("udp4", &net.UDPAddr{Port: p})
+				if err == nil {
+					port = p
+					break
+				}
+			}
 			if err == nil {
 				break
 			}
-			log.Printf("discovery listen udp :%d failed: %v (retry in 10s)", discoveryUDPPort, err)
+			log.Printf("discovery listen udp :%d/:%d failed: %v (retry in 10s)",
+				discoveryUDPPort, discoveryUDPFallbackPort, err)
 			time.Sleep(10 * time.Second)
 		}
+		setActualDiscoveryPort(port)
 		_ = conn.SetReadBuffer(64 << 10)
-		log.Printf("discovery listening on udp :%d", discoveryUDPPort)
+		log.Printf("discovery listening on udp :%d", port)
 		go serveDiscovery(conn)
 	})
 }

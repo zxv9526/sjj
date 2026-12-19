@@ -77,11 +77,17 @@ abstract class NetModule extends FilesModule {
         }
         io.execute(() -> {
             java.util.Map<String, JSONObject> found = new java.util.LinkedHashMap<>();
-            JSONObject local = fetchDiscover("127.0.0.1");
-            if (local != null && !local.optString("hostname").equals(agentHostname)) {
-                found.put("127.0.0.1", local); // 同机 Termux 后端
+            // 同机可能有两台 agent（APK 内置 + Termux 后端），标准端口
+            // 8766 与备用端口 8768 各探一次；再合并 UDP 广播结果，
+            // 不能探到一台就停，否则选中的那台可能根本不在列表里。
+            for (int port : new int[]{8766, 8768}) {
+                JSONObject local = fetchDiscover("127.0.0.1", port, 1500);
+                if (local != null) putFound(found, "127.0.0.1", local);
             }
-            if (found.isEmpty()) found = udpDiscoverHosts();
+            for (java.util.Map.Entry<String, JSONObject> e
+                    : udpDiscoverHosts().entrySet()) {
+                putFound(found, e.getKey(), e.getValue());
+            }
             if (found.isEmpty()) {
                 handler.post(() -> {
                     if (discoverBtn != null)
@@ -92,6 +98,32 @@ abstract class NetModule extends FilesModule {
             java.util.Map<String, JSONObject> result = found;
             handler.post(() -> finishDiscover(result));
         });
+    }
+
+    /**
+     * 把一台发现结果并入列表：过滤掉 APK 内置 agent 自己（它不是小主机，
+     * 选了也连不上 Termux 后端）；同 hostname 只留一条，优先 127.0.0.1
+     * （同机回环不受 VPN/局域网路由影响），其次保留先到的一条。
+     */
+    protected void putFound(java.util.Map<String, JSONObject> found,
+                            String ip, JSONObject o) {
+        if (o == null) return;
+        String host = o.optString("hostname").trim();
+        if (!host.isEmpty() && host.equals(agentHostname)) return;
+        if (!host.isEmpty()) {
+            for (java.util.Map.Entry<String, JSONObject> e
+                    : new java.util.ArrayList<>(found.entrySet())) {
+                if (host.equals(e.getValue().optString("hostname").trim())) {
+                    if ("127.0.0.1".equals(ip)
+                            && !"127.0.0.1".equals(e.getKey())) {
+                        found.remove(e.getKey());
+                        found.put(ip, o);
+                    }
+                    return;
+                }
+            }
+        }
+        if (!found.containsKey(ip)) found.put(ip, o);
     }
 
     protected void finishDiscover(java.util.Map<String, JSONObject> found) {
@@ -111,7 +143,7 @@ abstract class NetModule extends FilesModule {
             JSONObject o = found.get(ips.get(0));
             String host = o.optString("hostname").trim();
             new AlertDialog.Builder(this).setTitle("确认使用这台小主机？")
-                .setMessage((host.isEmpty() ? "小主机" : host) + "（" + ips.get(0) + ":" + discoverPort(o) + "）· "
+                .setMessage((host.isEmpty() ? "小主机" : host) + "（" + displayIp(ips.get(0)) + ":" + discoverPort(o) + "）· "
                     + ((o.optBoolean("configured") && !o.optBoolean("need_activation")) ? "已配置" : "未配置")
                     + "\n请核对名称/IP 是你自己的小主机，确认后才保存地址。")
                 .setNegativeButton("不是这台", null)
@@ -125,7 +157,7 @@ abstract class NetModule extends FilesModule {
             boolean configured = o.optBoolean("configured")
                     && !o.optBoolean("need_activation");
             labels[i] = (host.isEmpty() ? "小主机" : host)
-                    + "（" + ips.get(i) + ":" + discoverPort(o) + "）· "
+                    + "（" + displayIp(ips.get(i)) + ":" + discoverPort(o) + "）· "
                     + (configured ? "已配置" : "未配置");
         }
         new AlertDialog.Builder(this)
@@ -136,26 +168,59 @@ abstract class NetModule extends FilesModule {
                 .show();
     }
 
+    protected String displayIp(String ip) {
+        return "127.0.0.1".equals(ip) ? "本机 " + ip : ip;
+    }
+
     protected int discoverPort(JSONObject o) {
         int port = o.optInt("chat_port", 8766);
         return port > 0 && port <= 65535 ? port : 8766;
     }
 
-    /** 把找到的小主机地址填入 serverInput 并保存，随后探测聊天连接。 */
+    /**
+     * 把选中的小主机地址填入 serverInput 并保存，随后探测聊天连接。
+     * 保存前先按 hostname 验证候选地址真的连到选中的那台：同机双 agent
+     * 时局域网 IP 可能被 VPN 路由吞掉、或端口上是另一台 agent，
+     * 优先试 127.0.0.1（选中地址是本机 IP 时），验证通过才保存。
+     */
     protected void applyDiscovered(String ip, JSONObject o) {
-        String addr = "http://" + ip + ":" + discoverPort(o);
-        if (!addr.equals(serverBase())) lastMsgId = 0;
-        serverInput.setText(addr);
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putString(KEY_SERVER, addr).apply();
+        int port = discoverPort(o);
         String host = o.optString("hostname").trim();
-        String msg = "已找到小主机" + (host.isEmpty() ? "" : "（" + host + "）")
-                + "，已填入并保存：" + addr;
-        if (!o.optBoolean("configured") || o.optBoolean("need_activation")) {
-            msg += "。它尚未配置组网，管理员可在下方粘贴机密或 HC2: 授权码后点“下发组网配置到小主机”";
+        java.util.List<String> candidates = new java.util.ArrayList<>();
+        if ("127.0.0.1".equals(ip) || localIPv4Addresses(false).contains(ip)) {
+            candidates.add("127.0.0.1");
         }
-        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
-        checkChatConnection();
+        if (!candidates.contains(ip)) candidates.add(ip);
+        io.execute(() -> {
+            String chosen = null;
+            for (String cand : candidates) {
+                JSONObject probe = fetchDiscover(cand, port, 2000);
+                if (probe != null && (host.isEmpty()
+                        || host.equals(probe.optString("hostname").trim()))) {
+                    chosen = cand;
+                    break;
+                }
+            }
+            String useIp = chosen != null ? chosen : ip;
+            boolean verified = chosen != null;
+            String addr = "http://" + useIp + ":" + port;
+            handler.post(() -> {
+                if (!addr.equals(serverBase())) lastMsgId = 0;
+                serverInput.setText(addr);
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString(KEY_SERVER, addr).apply();
+                String msg = "已找到小主机" + (host.isEmpty() ? "" : "（" + host + "）")
+                        + "，已填入并保存：" + addr;
+                if (!verified) {
+                    msg += "。但刚验证没连上，请确认小主机在线后点“测试连接”重试";
+                }
+                if (!o.optBoolean("configured") || o.optBoolean("need_activation")) {
+                    msg += "。它尚未配置组网，管理员可在下方粘贴机密或 HC2: 授权码后点“下发组网配置到小主机”";
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                checkChatConnection();
+            });
+        });
     }
 
     /** UDP 广播发现：发 "FAMILY_NAS_DISCOVER v1" 到 8767，收集约 2 秒的 JSON 回复。 */
@@ -234,9 +299,13 @@ abstract class NetModule extends FilesModule {
 
     protected void sendDiscover(DatagramSocket socket, byte[] payload,
                               java.util.Set<String> targets) throws Exception {
+        // 标准发现端口 8767 + 同机双 agent 备用端口 8770 都发，
+        // 后启动的那台 agent 在备用端口上也能被发现。
         for (String target : targets) {
-            socket.send(new DatagramPacket(payload, payload.length,
-                    InetAddress.getByName(target), 8767));
+            for (int port : new int[]{8767, 8770}) {
+                socket.send(new DatagramPacket(payload, payload.length,
+                        InetAddress.getByName(target), port));
+            }
         }
     }
 
@@ -259,8 +328,14 @@ abstract class NetModule extends FilesModule {
                 String host = prefix + i;
                 if (mine.contains(host)) continue;
                 futures.add(pool.submit(() -> {
-                    JSONObject o = fetchDiscover(host);
-                    if (o != null) found.put(host, o);
+                    for (int port : new int[]{8766, 8768}) {
+                        JSONObject o = fetchDiscover(host, port, 400);
+                        if (o != null) {
+                            synchronized (found) {
+                                putFound(found, host, o);
+                            }
+                        }
+                    }
                 }));
             }
         }
@@ -276,12 +351,12 @@ abstract class NetModule extends FilesModule {
     }
 
     /** 裸连 GET /api/discover（不带任何令牌头，避免把令牌发给局域网里每台设备）。 */
-    protected JSONObject fetchDiscover(String ip) {
+    protected JSONObject fetchDiscover(String ip, int port, int timeoutMs) {
         try {
             HttpURLConnection c = (HttpURLConnection) new URL(
-                    "http://" + ip + ":8766/api/discover").openConnection();
-            c.setConnectTimeout(400);
-            c.setReadTimeout(600);
+                    "http://" + ip + ":" + port + "/api/discover").openConnection();
+            c.setConnectTimeout(timeoutMs);
+            c.setReadTimeout(timeoutMs + 200);
             int code = c.getResponseCode();
             if (code != 200) {
                 c.disconnect();
