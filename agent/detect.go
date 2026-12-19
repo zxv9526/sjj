@@ -45,7 +45,11 @@ else {
   } catch { J BitLocker 'unknown' }
 }
 J Model "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
-try { Get-Disk | ForEach-Object { J DiskStyle "$($_.Number) $($_.PartitionStyle) Bus=$($_.BusType) Boot=$($_.IsBoot) $([math]::Round($_.Size/1GB))GB" } } catch { J DiskStyle 'unknown' }
+# Removable 判定：BusType=USB，或 Win32_DiskDrive 按 Index 对应到
+# 移动/外置介质。Debian 防刷错盘依赖此标记拒绝 removable/USB 目标盘。
+$removableByIndex = @{}
+try { Get-CimInstance Win32_DiskDrive | ForEach-Object { $removableByIndex[[int]$_.Index] = [bool]($_.MediaType -match 'Removable|External' -or $_.InterfaceType -eq 'USB') } } catch {}
+try { Get-Disk | ForEach-Object { $rem = [bool]("$($_.BusType)" -eq 'USB' -or $removableByIndex[[int]$_.Number]); J DiskStyle "$($_.Number) $($_.PartitionStyle) Bus=$($_.BusType) Boot=$($_.IsBoot) Removable=$rem $([math]::Round($_.Size/1GB))GB" } } catch { J DiskStyle 'unknown' }
 J OS (Get-CimInstance Win32_OperatingSystem).Caption
 try { J IsAdmin ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { J IsAdmin 'unknown' }
 try {

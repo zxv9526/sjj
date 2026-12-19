@@ -123,11 +123,10 @@ abstract class FamilyModule extends ChatModule {
         membersList.removeAllViews();
         membersList.addView(text("联系人"
                 + (contactNames.isEmpty() ? "" : "（" + contactNames.size() + "人）"),
-                18, DARK, true));
+                18, cText, true));
         if (contactNames.isEmpty()) {
-            View empty = memberRow("暂无联系人", contactsEmptyDesc);
-            empty.setOnClickListener(v -> showPage(4));
-            membersList.addView(empty);
+            membersList.addView(emptyState("暂无联系人", contactsEmptyDesc,
+                    "去设置加入家庭", () -> showPage(4)));
             return;
         }
         for (int i = 0; i < contactNames.size(); i++) {
@@ -199,7 +198,7 @@ abstract class FamilyModule extends ChatModule {
     protected LinearLayout buildFamilyPage() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setBackgroundColor(BG);
+        page.setBackgroundColor(cBg);
         page.addView(pageTitle("家庭"));
 
         LinearLayout top = new LinearLayout(this);
@@ -303,8 +302,8 @@ abstract class FamilyModule extends ChatModule {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(14), 0, 0, 0);
-        col.addView(text(name + (name.equals(pref(KEY_NAME)) ? "（我）" : ""), 17, DARK, true));
-        col.addView(text(desc, 14, GRAY, false));
+        col.addView(text(name + (name.equals(pref(KEY_NAME)) ? "（我）" : ""), 17, cText, true));
+        col.addView(text(desc, 14, cSub, false));
         row.addView(col);
         return row;
     }

@@ -161,6 +161,12 @@ func uiGuard(next http.Handler) http.Handler {
 		// 本地 UI 鉴权：本机其他进程/用户无令牌不能读配对码、ack danger
 		// 或改配置。令牌每进程随机生成、写状态目录 ui-token(0600)；
 		// 浏览器由程序带 ?t= 打开后种 HttpOnly cookie，APK 读令牌文件带头。
+		// /healthz 无机密（只报 ok/已入网/尾网 IP），供 firstboot/
+		// health-check 脚本裸 curl 探活，免 UI 令牌；Host 校验仍生效。
+		if r.URL.Path == "/healthz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if uiAuthToken != "" && !uiAuthed(r) {
 			if q := r.URL.Query().Get("t"); q != "" && constantTimeEqual(q, uiAuthToken) {
 				http.SetCookie(w, &http.Cookie{Name: "ui_token", Value: uiAuthToken,
@@ -266,6 +272,7 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 <h2 id="mt"></h2><p id="mb" style="font-size:19px;line-height:1.7;white-space:pre-line"></p>
 <p id="mcheckWrap" style="display:none;font-size:17px"><label><input type="checkbox" id="mcheck" onchange="updateDangerBtn()"> 我已知晓风险并已做好备份</label></p>
 <button id="mok" style="font-size:19px;padding:14px 44px;border-radius:10px;background:#07c160;color:#fff;border:0;cursor:pointer"></button>
+<button id="mreject" style="font-size:17px;padding:12px 30px;border-radius:10px;background:#fff;color:#b00020;border:2px solid #b00020;cursor:pointer;margin-left:10px">拒绝</button>
 </div></div>
 <script>
 let shownId=0, wasActivation=%v, exited=false;
@@ -396,8 +403,8 @@ async function poll(){
   }
   if(wasActivation && !s.need_activation){ location.reload(); return; }
   const d=await (await fetch('/instruct')).json();
-  if(d.expired && d.id===shownId){ document.getElementById('mask').style.display='none'; }
-  if(d.id>shownId && !d.acked && !d.expired){
+  if((d.expired || d.rejected || d.acked) && d.id===shownId){ document.getElementById('mask').style.display='none'; }
+  if(d.id>shownId && !d.acked && !d.expired && !d.rejected){
     if(dangerTimer){ clearInterval(dangerTimer); dangerTimer=null; }
     shownId=d.id;
     document.getElementById('mt').innerText=d.title;
@@ -409,11 +416,13 @@ async function poll(){
       mt.innerText='【重要】'+d.title; ok.style.background='#b00020';
       document.getElementById('mcheckWrap').style.display='block';
       document.getElementById('mcheck').checked=false;
+      document.getElementById('mreject').innerText='拒绝执行';
       dangerConfirm=d.confirm; dangerLeft=5; updateDangerBtn();
       clearInterval(dangerTimer);
       dangerTimer=setInterval(()=>{ dangerLeft--; if(dangerLeft<=0) clearInterval(dangerTimer); updateDangerBtn(); },1000);
     }else{
       dangerLeft=0;
+      document.getElementById('mreject').innerText='暂不处理';
       box.style.border=''; mt.style.color=''; ok.style.background='#07c160';
       document.getElementById('mcheckWrap').style.display='none';
       ok.disabled=false; ok.style.opacity='1';
@@ -429,9 +438,16 @@ document.getElementById('mok').onclick=async()=>{
  await fetch('/instruct/ack',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:shownId})});
  document.getElementById('mask').style.display='none';
 };
+document.getElementById('mreject').onclick=async()=>{
+ if(dangerTimer){ clearInterval(dangerTimer); dangerTimer=null; }
+ dangerLeft=0;
+ await fetch('/instruct/reject',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:shownId})});
+ document.getElementById('mask').style.display='none';
+};
 poll();
 </script></body></html>`, displayVersion(), snap.NeedActivation)
 	})
+	mux.HandleFunc("/healthz", handleHealthz)
 	mux.HandleFunc("/uistatus", func(w http.ResponseWriter, r *http.Request) {
 		go refreshPeers()
 		snap := snapshotUI()
@@ -518,7 +534,7 @@ poll();
 		instructMu.Lock()
 		defer instructMu.Unlock()
 		now := time.Now()
-		writeJSON(w, map[string]any{"id": instructID, "title": instructTitle, "body": instructBody, "confirm": instructConfirm, "acked": instructAckedLocked(now), "danger": instructDanger, "expired": instructExpiredLocked(now), "consumed": instructConsumed})
+		writeJSON(w, map[string]any{"id": instructID, "title": instructTitle, "body": instructBody, "confirm": instructConfirm, "acked": instructAckedLocked(now), "danger": instructDanger, "expired": instructExpiredLocked(now), "consumed": instructConsumed, "rejected": instructRejected})
 	})
 	mux.HandleFunc("/instruct/ack", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -536,6 +552,23 @@ poll();
 		}
 		addOp("您已确认：" + title)
 		writeJSON(w, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/instruct/reject", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var rejReq struct {
+			ID int `json:"id"`
+		}
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&rejReq)
+		title, ok := rejectInstruct(rejReq.ID)
+		if !ok {
+			writeJSON(w, map[string]any{"ok": false, "error": "该弹窗已失效，无法拒绝，请联系客服"})
+			return
+		}
+		addOp("您已拒绝：" + title)
+		writeJSON(w, map[string]any{"ok": true, "rejected": true})
 	})
 	mux.HandleFunc("/activate", func(w http.ResponseWriter, r *http.Request) {
 		// 兼容旧激活码表单：转到管理员配置保存逻辑
@@ -587,7 +620,7 @@ poll();
 		}
 		cfg := currentConfig()
 		cfg.RemoteAssist = &req.Enabled
-		if err := saveTailscaleConfig(cfg); err != nil {
+		if err := saveTailscaleConfigLocal(cfg); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": "保存失败：" + err.Error()})
 			return
 		}
@@ -686,4 +719,15 @@ func saveAdminConfig(input, control string) string {
 		triggerConfigReload()
 	}
 	return ""
+}
+
+// handleHealthz 无机密探活：只回 ok/已入网/尾网 IP，不含令牌，
+// 供 firstboot/health-check 脚本裸 curl（uiGuard 对它免 UI 令牌）。
+func handleHealthz(w http.ResponseWriter, r *http.Request) {
+	snap := snapshotUI()
+	ip := ""
+	if snap.IPs != "" {
+		ip = strings.TrimSpace(strings.Split(snap.IPs, ",")[0])
+	}
+	writeJSON(w, map[string]any{"ok": true, "connected": snap.Status == "已连接成功！" && ip != "", "tailnet_ip": ip})
 }

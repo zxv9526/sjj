@@ -91,6 +91,99 @@ abstract class AppBase extends Activity {
     protected static final int GRAY = 0xFF666666;
     protected static final int BG = 0xFFF5F5F5;
 
+    // ---- 主题变量（跟随系统深色模式，initTheme 在建界面前赋值）----
+    protected boolean darkMode;
+    protected int cBg = BG;              // 页面背景
+    protected int cCard = Color.WHITE;   // 卡片/顶栏/导航底
+    protected int cText = DARK;          // 主文字
+    protected int cSub = GRAY;           // 次要文字
+    protected int cDivider = 0xFFE5E5E5; // 分割线/进度条底
+    protected int cInput = Color.WHITE;  // 输入框底
+    protected int cChatBg = 0xFFEDEDED;  // 聊天/AI 页背景
+    protected int cDanger = 0xFFB00020;  // 错误/断线
+    protected int cNavSel = 0xFFE6F7EE;  // 导航选中胶囊底（浅绿）
+
+    /** 按系统 uiMode 初始化主题色。系统切换深色会重建 Activity（manifest 未声明
+        uiMode configChanges），重建时重新走这里，五页统一用变量不硬编码白底。 */
+    protected void initTheme() {
+        int mode = getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+        darkMode = mode == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        if (darkMode) {
+            cBg = 0xFF111111; cCard = 0xFF1E1E1E; cText = 0xFFF2F2F2;
+            cSub = 0xFFAAAAAA; cDivider = 0xFF333333; cInput = 0xFF2A2A2A;
+            cChatBg = 0xFF161616; cDanger = 0xFFFF6B6B; cNavSel = 0xFF123B26;
+        } else {
+            cBg = BG; cCard = Color.WHITE; cText = DARK; cSub = GRAY;
+            cDivider = 0xFFE5E5E5; cInput = Color.WHITE; cChatBg = 0xFFEDEDED;
+            cDanger = 0xFFB00020; cNavSel = 0xFFE6F7EE;
+        }
+    }
+
+    // ---- 字号三档 / 间距 / 圆角 / 触控统一常量 ----
+    protected static final int SP_TITLE = 24;   // 页标题
+    protected static final int SP_HEAD = 17;    // 卡片标题/按钮/导航
+    protected static final int SP_BODY = 16;    // 正文/输入
+    protected static final int SP_SUB = 14;     // 辅助说明
+    protected static final int PAD_PAGE = 20;
+    protected static final int RADIUS_CARD = 12;
+    protected static final int RADIUS_BTN = 10;
+    protected static final int RADIUS_INPUT = 8;
+    protected static final int TOUCH_MIN = 48;  // 最小触控高度 dp
+
+    // 当前页与聊天未读（底部导航角标；轮询收到家人新消息且不在聊天页时累加）
+    protected int currentPage;
+    protected int unreadCount;
+    protected TextView navBadge;
+    protected TextView connBanner;
+
+    /** 更新聊天未读角标：0 隐藏，>99 显示 99+。 */
+    protected void setUnread(int n) {
+        unreadCount = Math.max(0, n);
+        if (navBadge == null) return;
+        if (unreadCount == 0) { navBadge.setVisibility(View.GONE); return; }
+        navBadge.setText(unreadCount > 99 ? "99+" : String.valueOf(unreadCount));
+        navBadge.setVisibility(View.VISIBLE);
+    }
+
+    /** 空状态：说明 + 行动按钮（家庭空去设置、文件空去上传等）。 */
+    protected View emptyState(String title, String desc, String btnText, Runnable action) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.setPadding(dp(12), dp(28), dp(12), dp(12));
+        TextView t = text(title, SP_HEAD, cText, true);
+        t.setGravity(Gravity.CENTER);
+        col.addView(t);
+        TextView d = text(desc, SP_SUB, cSub, false);
+        d.setGravity(Gravity.CENTER);
+        d.setPadding(0, dp(8), 0, 0);
+        col.addView(d);
+        if (btnText != null && action != null) {
+            Button b = button(btnText, GREEN, Color.WHITE);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(TOUCH_MIN));
+            lp.topMargin = dp(16);
+            b.setLayoutParams(lp);
+            b.setPadding(dp(28), 0, dp(28), 0);
+            b.setOnClickListener(v -> action.run());
+            col.addView(b);
+        }
+        return col;
+    }
+
+    /** 深色模式下输入框文字/提示色统一（建完界面后遍历一次）。 */
+    protected void styleInputs(View v) {
+        if (v instanceof EditText) {
+            ((EditText) v).setTextColor(cText);
+            ((EditText) v).setHintTextColor(cSub);
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) styleInputs(g.getChildAt(i));
+        }
+    }
+
     // 设置页
     protected TextView statusView;
     protected Button startStopBtn;
@@ -242,9 +335,10 @@ abstract class AppBase extends Activity {
     protected Button button(String s, int bg, int fg) {
         Button btn = new Button(this);
         btn.setText(s);
-        btn.setTextSize(17);
+        btn.setTextSize(SP_HEAD);
         btn.setTextColor(fg);
-        btn.setBackground(roundBg(bg, 10));
+        btn.setBackground(roundBg(bg, RADIUS_BTN));
+        btn.setMinHeight(dp(TOUCH_MIN));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(56));
         lp.topMargin = dp(12);
@@ -263,8 +357,8 @@ abstract class AppBase extends Activity {
     // ---------- 整体布局：内容区 + 底部导航 ----------
 
     protected TextView pageTitle(String s) {
-        TextView t = text(s, 24, DARK, true);
-        t.setPadding(dp(20), dp(24), dp(20), dp(8));
+        TextView t = text(s, SP_TITLE, cText, true);
+        t.setPadding(dp(PAD_PAGE), dp(24), dp(PAD_PAGE), dp(8));
         return t;
     }
 
@@ -465,11 +559,11 @@ abstract class AppBase extends Activity {
     protected LinearLayout card() {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
-        c.setBackground(roundBg(Color.WHITE, 12));
+        c.setBackground(roundBg(cCard, RADIUS_CARD));
         c.setPadding(dp(18), dp(16), dp(18), dp(16));
         LinearLayout.LayoutParams lp = matchWrap(12);
-        lp.leftMargin = dp(20);
-        lp.rightMargin = dp(20);
+        lp.leftMargin = dp(PAD_PAGE);
+        lp.rightMargin = dp(PAD_PAGE);
         c.setLayoutParams(lp);
         return c;
     }
@@ -482,7 +576,7 @@ abstract class AppBase extends Activity {
     // ---------- 设置页（原 agent 功能） ----------
 
     protected TextView sectionTitle(String s) {
-        TextView t = text(s, 15, GRAY, true);
+        TextView t = text(s, 15, cSub, true);
         t.setPadding(dp(4), dp(26), 0, dp(4));
         return t;
     }

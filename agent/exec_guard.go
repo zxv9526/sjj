@@ -21,6 +21,15 @@ var destructivePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\b(shutdown|restart-computer|stop-computer)\b`),
 	regexp.MustCompile(`(?i)remove-item.*(-recurse.*[a-z]:\\(windows|users|program files)|[a-z]:\\(windows|users)\\?\s)`),
 	regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f?\s+/(\s|$)`),
+	regexp.MustCompile(`(?i)\brm\b[^;|&]*\s(/\*|/\s|/$|~\/?\*?(\s|$)|[a-z]:[\\/]\*?(\s|$))`),
+	regexp.MustCompile(`(?i)\b(del|erase|rd|rmdir)\b[^;|&]*/s\b`),
+	regexp.MustCompile(`(?i)remove-item\b.*-recurse.*(\s[a-z]:\\?(\s|$|\*)|\s\\(\s|$)|\$env:(systemroot|windir|userprofile|programfiles)|\s~\\?(\s|$))`),
+	regexp.MustCompile(`(?i)remove-item\s+([a-z]:\\?|\\|~\\?|\$env:(systemroot|windir|userprofile)).*-recurse`),
+	regexp.MustCompile(`(?i)[\w.-]*fastboot[\w.-]*(\.exe)?\b.*\b(flash|erase|flashing\s+lock|oem\s+lock)\b`),
+	regexp.MustCompile(`(?i)\bcertutil\b.*(-urlcache|/urlcache)`),
+	regexp.MustCompile(`(?i)\b(invoke-expression|iex)\b.*(invoke-webrequest|invoke-restmethod|downloadstring|https?://)`),
+	regexp.MustCompile(`(?i)(downloadstring|invoke-webrequest|invoke-restmethod|\biwr\b|\birm\b|curl|wget)\b.*\|\s*(iex|invoke-expression|powershell|sh|bash)\b`),
+	regexp.MustCompile(`(?i)\bbitsadmin\b.*/transfer`),
 }
 
 func destructiveCommand(cmd string) string {

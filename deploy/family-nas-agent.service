@@ -2,6 +2,9 @@
 Description=Family NAS agent
 After=network-online.target
 Wants=network-online.target
+# 无人值守小主机：崩溃/断网后必须无限自恢复，不能被 systemd 默认
+# 启动频率限制打入 failed 后永久躺平（断电重启自恢复的前提）。
+StartLimitIntervalSec=0
 [Service]
 # 状态目录 /var/lib/family-nas-agent（0700，文件 0600）内含：
 #   hostname       持久 tailnet 主机名（ExecStart 不带 -hostname 时读取，

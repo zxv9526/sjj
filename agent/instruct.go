@@ -18,6 +18,11 @@ var (
 	instructAcked   bool
 	instructDanger  bool
 	instructBinding string
+	// instructRejected 客户在弹窗点“拒绝”：与 acked 互斥，客服查
+	// /phone/instruct/status 能看到 rejected/state=rejected；
+	// 被拒后 ack/consume 一律失败，必须重新推送新弹窗。
+	instructRejected   bool
+	instructRejectedAt time.Time
 )
 
 func handleInstruct(w http.ResponseWriter, r *http.Request) {
@@ -26,13 +31,15 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Title   string `json:"title"`
-		Body    string `json:"body"`
-		Confirm string `json:"confirm"`
-		Danger  bool   `json:"danger"`
-		Binding string `json:"binding"`
+		Title   string      `json:"title"`
+		Body    string      `json:"body"`
+		Confirm string      `json:"confirm"`
+		Danger  bool        `json:"danger"`
+		Binding string      `json:"binding"`
+		Plan    *DangerPlan `json:"plan"`
+		Note    string      `json:"note"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || req.Body == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || (req.Body == "" && req.Plan == nil) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
@@ -45,20 +52,39 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 	if !guardRemote(w, "推送弹窗："+req.Title) {
 		return
 	}
-	if req.Danger && req.Binding == "" {
-		http.Error(w, "bad request: danger requires binding", http.StatusBadRequest)
-		return
+	deprecated := false
+	if req.Danger && req.Plan != nil {
+		if err := req.Plan.validate(); err != nil {
+			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		req.Title, req.Body, req.Confirm = renderPlanText(req.Plan, req.Note)
+		req.Binding = req.Plan.planID()
+	} else if req.Danger {
+		// 旧自由文本 danger：兼容保留，标记 deprecated，新流程必须用 plan。
+		deprecated = true
+		if req.Binding == "" {
+			http.Error(w, "bad request: danger requires binding", http.StatusBadRequest)
+			return
+		}
 	}
 	instructMu.Lock()
 	instructID++
 	instructTitle, instructBody, instructConfirm, instructDanger, instructBinding = req.Title, req.Body, req.Confirm, req.Danger, req.Binding
+	instructPlan, instructDeprecated = req.Plan, deprecated
+	instructPlanID, instructAckNonce = "", ""
+	if req.Plan != nil {
+		instructPlanID = req.Plan.planID()
+	}
 	instructAcked = false
+	instructRejected = false
+	instructRejectedAt = time.Time{}
 	instructConsumed = false
 	instructCreatedAt = time.Now()
 	instructAckedAt = time.Time{}
 	id := instructID
 	instructMu.Unlock()
-	writeJSON(w, map[string]any{"ok": true, "id": id})
+	writeJSON(w, map[string]any{"ok": true, "id": id, "plan_id": instructPlanID, "deprecated": deprecated})
 }
 
 func handleInstructStatus(w http.ResponseWriter, r *http.Request) {
@@ -94,19 +120,40 @@ func instructExpiredLocked(now time.Time) bool {
 }
 
 func instructAckedLocked(now time.Time) bool {
-	return instructAcked && !instructConsumed && !instructExpiredLocked(now)
+	return instructAcked && !instructRejected && !instructConsumed && !instructExpiredLocked(now)
+}
+
+// rejectInstruct 本地 UI 点击拒绝时调用。已确认但尚未消费时拒绝
+// 同样生效（撤销确认）；已消费的不能事后拒绝。重复拒绝幂等。
+func rejectInstruct(id int) (string, bool) {
+	instructMu.Lock()
+	defer instructMu.Unlock()
+	if id <= 0 || id != instructID || instructConsumed {
+		return instructTitle, false
+	}
+	if !instructRejected {
+		instructRejected = true
+		instructRejectedAt = time.Now()
+	}
+	instructAcked = false
+	instructAckedAt = time.Time{}
+	return instructTitle, true
 }
 
 // ackInstruct 本地 UI 点击确认时调用；danger 过期/已消费则拒绝。
 func ackInstruct(id int) (string, bool) {
 	instructMu.Lock()
 	defer instructMu.Unlock()
-	if id <= 0 || id != instructID || instructExpiredLocked(time.Now()) {
+	if id <= 0 || id != instructID || instructRejected || instructExpiredLocked(time.Now()) {
 		return instructTitle, false
 	}
 	if !instructAcked {
 		instructAcked = true
 		instructAckedAt = time.Now()
+		if instructPlan != nil {
+			instructAckNonce = newAckNonce()
+		}
+		auditDanger("ack", instructPlanID, "ok")
 	}
 	return instructTitle, true
 }
@@ -116,7 +163,7 @@ func consumeDangerConfirmation(id int, binding string) bool {
 	instructMu.Lock()
 	defer instructMu.Unlock()
 	now := time.Now()
-	if id <= 0 || id != instructID || !instructDanger || binding == "" || binding != instructBinding || !instructAckedLocked(now) {
+	if id <= 0 || id != instructID || !instructDanger || instructRejected || binding == "" || binding != instructBinding || !instructAckedLocked(now) {
 		return false
 	}
 	instructConsumed = true
@@ -127,9 +174,42 @@ func instructStatusFields() map[string]any {
 	instructMu.Lock()
 	defer instructMu.Unlock()
 	now := time.Now()
+	state := "pending"
+	switch {
+	case instructID == 0:
+		state = "none"
+	case instructRejected:
+		state = "rejected"
+	case instructConsumed:
+		state = "consumed"
+	case instructExpiredLocked(now):
+		state = "expired"
+	case instructAckedLocked(now):
+		state = "acked"
+	}
+	rejectedAt := ""
+	if instructRejected && !instructRejectedAt.IsZero() {
+		rejectedAt = instructRejectedAt.Format(time.RFC3339)
+	}
 	return map[string]any{
 		"id": instructID, "acked": instructAckedLocked(now),
 		"danger": instructDanger, "consumed": instructConsumed,
 		"expired": instructExpiredLocked(now), "binding": instructBinding,
+		"rejected": instructRejected, "rejected_at": rejectedAt,
+		"state": state, "plan_id": instructPlanID,
+		"ack_nonce": instructAckNonce, "deprecated": instructDeprecated,
+	}
+}
+
+// revokeDangerOnPause 客户暂停远程即撤销已确认未消费的 danger：
+// 恢复后客服必须重新推送、客户重新确认，不能拿暂停前的确认办事。
+func revokeDangerOnPause() {
+	instructMu.Lock()
+	defer instructMu.Unlock()
+	if instructDanger && instructAcked && !instructConsumed {
+		instructAcked = false
+		instructAckedAt = time.Time{}
+		instructRejected = true
+		instructRejectedAt = time.Now()
 	}
 }

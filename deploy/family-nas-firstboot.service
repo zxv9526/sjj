@@ -1,0 +1,21 @@
+[Unit]
+Description=Family NAS first-boot agent install
+After=network-online.target
+Wants=network-online.target
+# 完成标记存在则跳过：断电重启只靠 family-nas-agent.service 自启恢复，
+# 不重复下载/重启 agent。标记由首启脚本健康检查通过后才写入。
+ConditionPathExists=!/var/lib/family-nas-agent/.firstboot-done
+StartLimitIntervalSec=0
+[Service]
+Type=oneshot
+# 手动/救援安装时把 AGENT_URL/AGENT_SHA256（或 AGENT_BIN_SRC）写进
+# /etc/family-nas-firstboot.env 并 chmod 600；自动刷机路径的嵌入脚本
+# 不依赖此文件（值已 base64 嵌入脚本），文件不存在不报错。
+EnvironmentFile=-/etc/family-nas-firstboot.env
+ExecStart=/usr/local/sbin/family-nas-firstboot.sh
+# 下载上限 600s + 健康检查 180s，默认 90s 超时会把首启杀在半路，必须放宽。
+TimeoutStartSec=900
+Restart=on-failure
+RestartSec=30
+[Install]
+WantedBy=multi-user.target

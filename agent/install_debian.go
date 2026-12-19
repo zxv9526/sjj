@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +29,7 @@ type diskInfo struct {
 	PartitionStyle string `json:"partition_style"`
 	BusType        string `json:"bus_type"`
 	IsBoot         bool   `json:"is_boot"`
+	Removable      bool   `json:"removable"`
 	Size           string `json:"size"`
 	Raw            string `json:"raw"`
 }
@@ -158,7 +161,8 @@ func isBitLockerSafe(vals []string) bool {
 	return true
 }
 
-// parseDiskInfos parses detect.go DiskStyle lines, e.g. "0 GPT Bus=NVMe Boot=True 512GB".
+// parseDiskInfos parses detect.go DiskStyle lines, e.g.
+// "0 GPT Bus=NVMe Boot=True Removable=False 512GB".
 func parseDiskInfos(parsed map[string]any) []diskInfo {
 	var out []diskInfo
 	vals, _ := parsed["DiskStyle"].([]string)
@@ -172,11 +176,18 @@ func parseDiskInfos(parsed map[string]any) []diskInfo {
 			d.PartitionStyle = f[1]
 		}
 		for _, tok := range f[2:] {
-			if strings.HasPrefix(tok, "Bus=") {
-				d.BusType = strings.TrimPrefix(tok, "Bus=")
-			} else if strings.HasPrefix(tok, "Boot=") {
-				d.IsBoot = strings.EqualFold(strings.TrimPrefix(tok, "Boot="), "true")
-			} else if strings.HasSuffix(strings.ToUpper(tok), "GB") || strings.HasSuffix(strings.ToUpper(tok), "TB") {
+			low := strings.ToLower(tok)
+			switch {
+			case strings.HasPrefix(low, "bus="):
+				d.BusType = tok[len("Bus="):]
+			case strings.HasPrefix(low, "boot="):
+				d.IsBoot = strings.EqualFold(tok[len("Boot="):], "true")
+			case strings.HasPrefix(low, "removable="):
+				v := tok[len("Removable="):]
+				// 值不是明确的 false 一律按 removable 处理（fail-closed）：
+				// 检测输出异常时宁可拒绝选盘，也不能把移动盘当内置盘刷。
+				d.Removable = !strings.EqualFold(v, "false")
+			case strings.HasSuffix(strings.ToUpper(tok), "GB") || strings.HasSuffix(strings.ToUpper(tok), "TB"):
 				d.Size = tok
 			}
 		}
@@ -382,48 +393,130 @@ func isSafeTargetDisk(d string) bool {
 	return false
 }
 
+// isRemovableOrUSB 移动盘判定：detect 标记 Removable 或总线为 USB
+// 任一成立即视为移动盘，绝不作为 Debian 安装目标（防刷错 U 盘/
+// 移动硬盘）。显式指定 target_disk 也不能绕过。
+func isRemovableOrUSB(d diskInfo) bool {
+	return d.Removable || strings.EqualFold(strings.TrimSpace(d.BusType), "USB")
+}
+
+// mapDetectedDisks 把检测到的 Windows 磁盘按 Disk Number 顺序映射为
+// Linux 整盘设备名，返回 设备名 -> 磁盘。计数按设备类分别进行
+// （NVMe: nvme<N>n1，SATA/SCSI/SAS/RAID/USB 等 sd 类: sd<X>，
+// SD/MMC: mmcblk<N>，Virtual: vd<X>）；USB/removable 盘同样占用
+// 其设备类的序号，这样显式指定的设备名才能精确对应到检测列表中
+// 的某一块盘、并能识别它是不是移动盘。无法确定映射的总线
+// （Unknown/Storage Spaces 等）不进映射表，显式指定也无法验证、
+// 一律拒绝。Disk Number 非数字或重复时映射不可信，直接报错
+// （fail-closed）。
+func mapDetectedDisks(disks []diskInfo) (map[string]diskInfo, string) {
+	sorted := append([]diskInfo(nil), disks...)
+	seen := map[int]bool{}
+	for _, d := range sorted {
+		n, err := strconv.Atoi(strings.TrimSpace(d.Number))
+		if err != nil || n < 0 {
+			return nil, fmt.Sprintf("磁盘编号无法解析 (%q)，无法确认目标盘对应关系，拒绝安装（fail-closed）", d.Number)
+		}
+		if seen[n] {
+			return nil, fmt.Sprintf("检测到重复的磁盘编号 %d，无法确认目标盘对应关系，拒绝安装（fail-closed）", n)
+		}
+		seen[n] = true
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		ni, _ := strconv.Atoi(strings.TrimSpace(sorted[i].Number))
+		nj, _ := strconv.Atoi(strings.TrimSpace(sorted[j].Number))
+		return ni < nj
+	})
+	mapped := map[string]diskInfo{}
+	nvmeIdx, sdIdx, mmcIdx, vdIdx := 0, 0, 0, 0
+	for _, d := range sorted {
+		var dev string
+		switch strings.ToUpper(strings.TrimSpace(d.BusType)) {
+		case "NVME":
+			dev = fmt.Sprintf("/dev/nvme%dn1", nvmeIdx)
+			nvmeIdx++
+		case "SATA", "ATA", "SCSI", "SAS", "RAID", "ISCSI", "FIBRE", "1394", "SSA", "IDE", "USB":
+			if sdIdx < 26 {
+				dev = "/dev/sd" + string(rune('a'+sdIdx))
+			}
+			sdIdx++
+		case "SD", "MMC":
+			dev = fmt.Sprintf("/dev/mmcblk%d", mmcIdx)
+			mmcIdx++
+		case "VIRTUAL":
+			if vdIdx < 26 {
+				dev = "/dev/vd" + string(rune('a'+vdIdx))
+			}
+			vdIdx++
+		default:
+			// 未知/不可映射总线：不猜设备名。
+			continue
+		}
+		if dev != "" {
+			mapped[dev] = d
+		}
+	}
+	return mapped, ""
+}
+
+// resolveTargetDisk 防刷错盘核心校验（fail-closed）：
+//   - 磁盘列表为空直接拒绝，显式指定 target_disk 也不能绕过；
+//   - 显式指定的 target_disk 必须精确对应检测列表中的一块盘
+//     （按 mapDetectedDisks 映射），且该盘非 removable/USB；
+//   - 未指定时仅单盘可自动映射，且 Bus=RAID 拒绝自动映射为
+//     /dev/sda（RAID 逻辑盘在 Linux 下的设备名不确定，必须由
+//     客服显式指定并经上述成员校验），removable/USB 单盘拒绝。
 func resolveTargetDisk(requested string, disks []diskInfo) (string, string) {
 	targetDisk := strings.TrimSpace(requested)
+	if targetDisk != "" && !isSafeTargetDisk(targetDisk) {
+		return "", "invalid_format"
+	}
+	if len(disks) == 0 {
+		return "", "未检测到任何磁盘（磁盘列表为空），无法确认目标盘，拒绝安装（fail-closed）；请先检查 /detect 结果"
+	}
+	mapped, mapErr := mapDetectedDisks(disks)
+	if mapErr != "" {
+		return "", mapErr
+	}
 	if targetDisk == "" {
-		if len(disks) == 0 {
-			return "", "无法解析磁盘列表，请先检查 /detect 结果并在 target_disk 明确指定目标盘（如 /dev/nvme0n1 或 /dev/sda）"
-		}
 		if len(disks) > 1 {
 			return "", "检测到多块硬盘，请在 target_disk 明确指定目标盘（如 /dev/nvme0n1 或 /dev/sda）"
 		}
 		d := disks[0]
-		bus := strings.ToUpper(d.BusType)
+		if isRemovableOrUSB(d) {
+			return "", fmt.Sprintf("唯一检测到的磁盘为 removable/USB 设备（Bus=%s Removable=%v），拒绝自动选中，也不能显式指定为目标盘；请拔掉移动设备后重试", d.BusType, d.Removable)
+		}
+		bus := strings.ToUpper(strings.TrimSpace(d.BusType))
+		if bus == "RAID" {
+			return "", "唯一检测到的磁盘 Bus=RAID，拒绝自动映射为 /dev/sda（RAID 逻辑盘在 Linux 下设备名不确定）；确认无误后请显式传入 target_disk"
+		}
 		switch bus {
-		case "NVME":
-			return "/dev/nvme0n1", ""
-		case "SATA", "ATA", "SCSI", "SAS", "RAID", "IDE":
-			return "/dev/sda", ""
-		case "USB":
-			return "", "唯一检测到的磁盘为 USB 设备（Bus=USB），拒绝自动选中；如确认安装请显式传入 target_disk"
-		default:
-			return "", fmt.Sprintf("未知磁盘总线类型 (%s)，请在 target_disk 明确指定目标盘", d.BusType)
-		}
-	}
-	if !isSafeTargetDisk(targetDisk) {
-		return "", "invalid_format"
-	}
-	if len(disks) > 0 {
-		isNVMeReq := strings.HasPrefix(targetDisk, "/dev/nvme")
-		isSDReq := strings.HasPrefix(targetDisk, "/dev/sd")
-		hasNVMe, hasNonNVMe := false, false
-		for _, d := range disks {
-			if strings.EqualFold(d.BusType, "NVMe") {
-				hasNVMe = true
-			} else {
-				hasNonNVMe = true
+		case "NVME", "SATA", "ATA", "SCSI", "SAS", "IDE":
+			for dev, md := range mapped {
+				if md.Number == d.Number {
+					return dev, ""
+				}
 			}
+			return "", fmt.Sprintf("无法把检测到的磁盘（Bus=%s）映射为 Linux 设备名，拒绝安装（fail-closed）", d.BusType)
+		default:
+			return "", fmt.Sprintf("磁盘总线类型 (%s) 不自动映射，请在 target_disk 明确指定目标盘", d.BusType)
 		}
-		if isNVMeReq && !hasNVMe {
-			return "", "target_disk 指定为 NVMe 设备，但本机未检测到 Bus=NVMe 磁盘"
+	}
+	d, ok := mapped[targetDisk]
+	if !ok {
+		known := make([]string, 0, len(mapped))
+		for dev := range mapped {
+			known = append(known, dev)
 		}
-		if isSDReq && !hasNonNVMe {
-			return "", "target_disk 指定为 SATA/sd* 设备，但本机仅检测到 NVMe 磁盘（应为 /dev/nvme0n1 等）"
+		sort.Strings(known)
+		knownStr := strings.Join(known, ", ")
+		if knownStr == "" {
+			knownStr = "无（检测到的磁盘总线均不可映射）"
 		}
+		return "", fmt.Sprintf("target_disk %s 不在检测到的磁盘列表中（检测到可映射设备: %s），拒绝安装（fail-closed）", targetDisk, knownStr)
+	}
+	if isRemovableOrUSB(d) {
+		return "", fmt.Sprintf("target_disk %s 对应 removable/USB 磁盘（Disk %s Bus=%s Removable=%v），拒绝安装；请改选内置盘", targetDisk, d.Number, d.BusType, d.Removable)
 	}
 	return targetDisk, ""
 }
@@ -510,16 +603,20 @@ else
 	log "carry-over disabled; agent will generate a new hostname/token and needs Tailscale config on first run"
 fi
 
-if [ -z "$AGENT_URL_B64" ]; then
-	log "no agent_url was provided at install time; config is in place but the agent binary must be installed manually to $AGENT_BIN (see deploy/family-nas-agent.service), then: systemctl enable --now family-nas-agent"
+if [ -z "$AGENT_URL_B64" ] && [ ! -x "$AGENT_BIN" ]; then
+	# agent_url 为空且无已装二进制：明确失败可重试，绝不写 done 假完成。
+	log "ERROR: no agent_url was provided and $AGENT_BIN is missing; install the agent binary manually (see deploy/family-nas-firstboot.sh) and re-run firstboot; NOT marking done"
 	touch "$STATE_DIR/.firstboot-manual-agent"
 	chmod 0600 "$STATE_DIR/.firstboot-manual-agent"
-	touch "$DONE_MARKER"
-	chmod 0600 "$DONE_MARKER"
-	exit 0
+	exit 1
 fi
 
 AGENT_URL=$(decode "$AGENT_URL_B64")
+if [ -z "$AGENT_URL" ]; then
+	log "no agent_url; using already-installed $AGENT_BIN"
+elif [ -f "$AGENT_BIN" ] && [ "$(sha256sum "$AGENT_BIN" | awk '{print $1}')" = "$AGENT_SHA256" ]; then
+	log "agent binary already installed and verified, skipping download"
+else
 tmp=$(mktemp /usr/local/bin/.family-nas-agent.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
 log "downloading agent binary"
@@ -529,16 +626,20 @@ chmod 0755 "$tmp"
 mv -f "$tmp" "$AGENT_BIN"
 trap - EXIT
 log "agent binary installed and sha256 verified"
+fi
 
 cat > /etc/systemd/system/family-nas-agent.service <<'UNIT_EOF'
 [Unit]
 Description=Family NAS agent
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 [Service]
 StateDirectory=family-nas-agent
 StateDirectoryMode=0700
 ExecStart=/usr/local/bin/family-nas-agent -state /var/lib/family-nas-agent
+UMask=0077
+PrivateTmp=true
 Restart=always
 RestartSec=5
 [Install]
@@ -547,10 +648,22 @@ UNIT_EOF
 chmod 0644 /etc/systemd/system/family-nas-agent.service
 systemctl daemon-reload
 systemctl enable family-nas-agent.service
-systemctl restart family-nas-agent.service
+# 健康验证通过才写 done：确认 agent 已入网（/healthz 无机密，只回 ok/connected/尾网IP）
+healthy() { curl -fsS --max-time 5 http://127.0.0.1:18080/healthz 2>/dev/null | grep -q '"connected":true'; }
+if healthy; then
+	log "agent already online, not restarting"
+else
+	systemctl restart family-nas-agent.service
+	waited=0
+	while [ "$waited" -lt 180 ] && ! healthy; do sleep 5; waited=$((waited + 5)); done
+	if ! healthy; then
+		log "health check timeout: agent not confirmed online, will retry on next boot"
+		exit 1
+	fi
+fi
 touch "$DONE_MARKER"
 chmod 0600 "$DONE_MARKER"
-log "done; family-nas-agent enabled and started"
+log "done; family-nas-agent enabled, started and confirmed online"
 `
 	r := strings.NewReplacer(
 		"__AGENT_URL_B64__", b64(opts.URL),
@@ -568,9 +681,11 @@ Description=Family NAS first-boot agent install
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=!/var/lib/family-nas-agent/.firstboot-done
+StartLimitIntervalSec=0
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/family-nas-firstboot.sh
+TimeoutStartSec=900
 Restart=on-failure
 RestartSec=30
 [Install]
