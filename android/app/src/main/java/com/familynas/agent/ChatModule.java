@@ -71,11 +71,11 @@ abstract class ChatModule extends CallModule {
     protected LinearLayout buildChatPage() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setBackgroundColor(Color.parseColor("#EDEDED"));
+        page.setBackgroundColor(cChatBg);
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.VERTICAL);
-        header.setBackgroundColor(Color.WHITE);
+        header.setBackgroundColor(cCard);
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -84,14 +84,20 @@ abstract class ChatModule extends CallModule {
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         titleRow.addView(title);
         TextView voiceCallBtn = text("📞", 20, GREEN, true);
+        voiceCallBtn.setMinHeight(dp(TOUCH_MIN));
+        voiceCallBtn.setGravity(Gravity.CENTER);
         voiceCallBtn.setPadding(dp(10), dp(12), dp(2), dp(12));
         voiceCallBtn.setOnClickListener(v -> showCallPlaceholder(false));
         titleRow.addView(voiceCallBtn);
         TextView videoCallBtn = text("📹", 20, GREEN, true);
+        videoCallBtn.setMinHeight(dp(TOUCH_MIN));
+        videoCallBtn.setGravity(Gravity.CENTER);
         videoCallBtn.setPadding(dp(8), dp(12), dp(2), dp(12));
         videoCallBtn.setOnClickListener(v -> showCallPlaceholder(true));
         titleRow.addView(videoCallBtn);
         TextView searchBtn = text("🔍 搜索", 15, GREEN, true);
+        searchBtn.setMinHeight(dp(TOUCH_MIN));
+        searchBtn.setGravity(Gravity.CENTER);
         searchBtn.setPadding(dp(12), dp(12), dp(20), dp(12));
         searchBtn.setOnClickListener(v -> {
             boolean show = searchBar.getVisibility() != View.VISIBLE;
@@ -100,7 +106,7 @@ abstract class ChatModule extends CallModule {
         });
         titleRow.addView(searchBtn);
         header.addView(titleRow);
-        chatConnView = text("未连接家庭服务器", 14, GRAY, false);
+        chatConnView = text("未连接家庭服务器", 14, cSub, false);
         chatConnView.setPadding(dp(20), 0, dp(20), dp(12));
         header.addView(chatConnView);
         searchBar = new LinearLayout(this);
@@ -110,9 +116,9 @@ abstract class ChatModule extends CallModule {
         searchBar.setVisibility(View.GONE);
         searchInput = new EditText(this);
         searchInput.setHint("搜索聊天记录（内容或名字）");
-        searchInput.setTextSize(15);
+        searchInput.setTextSize(SP_BODY);
         searchInput.setSingleLine(true);
-        searchInput.setBackground(roundBg(BG, 8));
+        searchInput.setBackground(roundBg(cBg, 8));
         searchInput.setPadding(dp(12), dp(9), dp(12), dp(9));
         searchInput.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -124,7 +130,9 @@ abstract class ChatModule extends CallModule {
             public void afterTextChanged(android.text.Editable e) { }
         });
         searchBar.addView(searchInput);
-        TextView clearBtn = text("清除", 15, GRAY, false);
+        TextView clearBtn = text("清除", 15, cSub, false);
+        clearBtn.setMinHeight(dp(TOUCH_MIN));
+        clearBtn.setGravity(Gravity.CENTER);
         clearBtn.setPadding(dp(12), dp(10), dp(4), dp(10));
         clearBtn.setOnClickListener(v -> searchInput.setText(""));
         searchBar.addView(clearBtn);
@@ -143,14 +151,14 @@ abstract class ChatModule extends CallModule {
         LinearLayout inputRow = new LinearLayout(this);
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
-        inputRow.setBackgroundColor(Color.WHITE);
+        inputRow.setBackgroundColor(cCard);
         inputRow.setPadding(dp(12), dp(8), dp(12), dp(8));
 
         Button plusBtn = new Button(this);
         plusBtn.setText("＋");
         plusBtn.setTextSize(22);
-        plusBtn.setTextColor(DARK);
-        plusBtn.setBackground(roundBg(BG, 8));
+        plusBtn.setTextColor(cText);
+        plusBtn.setBackground(roundBg(cBg, 8));
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(52), dp(48));
         plp.rightMargin = dp(8);
         plusBtn.setLayoutParams(plp);
@@ -159,8 +167,8 @@ abstract class ChatModule extends CallModule {
 
         msgInput = new EditText(this);
         msgInput.setHint("长按录制语音聊天，点击输入文本");
-        msgInput.setTextSize(16);
-        msgInput.setBackground(roundBg(BG, 8));
+        msgInput.setTextSize(SP_BODY);
+        msgInput.setBackground(roundBg(cBg, 8));
         msgInput.setPadding(dp(14), dp(10), dp(14), dp(10));
         msgInput.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -208,7 +216,7 @@ abstract class ChatModule extends CallModule {
 
         Button sendBtn = new Button(this);
         sendBtn.setText("发送");
-        sendBtn.setTextSize(16);
+        sendBtn.setTextSize(SP_BODY);
         sendBtn.setTextColor(Color.WHITE);
         sendBtn.setBackground(roundBg(GREEN, 8));
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
@@ -220,15 +228,18 @@ abstract class ChatModule extends CallModule {
         quoteBar = new LinearLayout(this);
         quoteBar.setOrientation(LinearLayout.HORIZONTAL);
         quoteBar.setGravity(Gravity.CENTER_VERTICAL);
-        quoteBar.setBackgroundColor(Color.parseColor("#F0F0F0"));
+        quoteBar.setBackgroundColor(cInput);
         quoteBar.setPadding(dp(14), dp(8), dp(14), dp(8));
         quoteBar.setVisibility(View.GONE);
-        quoteView = text("", 13, GRAY, false);
+        quoteView = text("", 13, cSub, false);
         quoteView.setMaxLines(2);
         quoteView.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         quoteBar.addView(quoteView);
-        TextView quoteCancel = text("✕", 16, GRAY, true);
+        TextView quoteCancel = text("✕", 16, cSub, true);
+        quoteCancel.setMinHeight(dp(TOUCH_MIN));
+        quoteCancel.setMinWidth(dp(TOUCH_MIN));
+        quoteCancel.setGravity(Gravity.CENTER);
         quoteCancel.setPadding(dp(12), dp(6), dp(4), dp(6));
         quoteCancel.setOnClickListener(v -> clearQuote());
         quoteBar.addView(quoteCancel);
@@ -305,11 +316,11 @@ abstract class ChatModule extends CallModule {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(mine ? Gravity.END : Gravity.START);
         String time = new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date(ms));
-        TextView meta = text(mine ? time : name + "  " + time, 12, GRAY, false);
+        TextView meta = text(mine ? time : name + "  " + time, 12, cSub, false);
         meta.setPadding(dp(4), 0, dp(4), dp(3));
         col.addView(meta);
-        TextView bubble = text(body, 16, DARK, false);
-        bubble.setBackground(roundBg(mine ? 0xFF95EC69 : Color.WHITE, 8));
+        TextView bubble = text(body, SP_BODY, mine ? DARK : cText, false);
+        bubble.setBackground(roundBg(mine ? 0xFF95EC69 : cCard, RADIUS_INPUT));
         bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
         bubble.setMaxWidth(dp(260));
         bubble.setOnLongClickListener(v -> {
@@ -340,7 +351,7 @@ abstract class ChatModule extends CallModule {
         col.addView(bubble);
         TextView status = null;
         if (mine) {
-            status = text("", 12, GRAY, false);
+            status = text("", 12, cSub, false);
             status.setPadding(dp(4), dp(3), dp(4), 0);
             col.addView(status);
         }
@@ -528,7 +539,7 @@ abstract class ChatModule extends CallModule {
                         e.statusView.setText(isText
                                 ? "发送未确认，点这里重发"
                                 : "未发送（重启后请重新发送）");
-                        e.statusView.setTextColor(Color.parseColor("#B00020"));
+                        e.statusView.setTextColor(cDanger);
                         if (isText) {
                             e.statusView.setOnClickListener(v -> doSend(e));
                         }
@@ -566,9 +577,19 @@ abstract class ChatModule extends CallModule {
 
     protected void setChatConn(boolean ok, String label) {
         chatConnected = ok;
-        if (chatConnView == null) return;
-        chatConnView.setText(label);
-        chatConnView.setTextColor(ok ? GREEN : Color.parseColor("#B00020"));
+        if (chatConnView != null) {
+            chatConnView.setText(label);
+            chatConnView.setTextColor(ok ? GREEN : cDanger);
+        }
+        // 顶部断线横幅：未连接醒目提示（点击去设置），恢复自动消失
+        if (connBanner != null) {
+            if (ok) {
+                connBanner.setVisibility(View.GONE);
+            } else {
+                connBanner.setText("⚠ " + label + "（点这里去设置）");
+                connBanner.setVisibility(View.VISIBLE);
+            }
+        }
     }
 
 
@@ -617,7 +638,7 @@ abstract class ChatModule extends CallModule {
                                     && "failed".equals(e.state)) {
                                 e.statusView.setText("发送失败，点这里重发");
                                 e.statusView.setTextColor(
-                                        Color.parseColor("#B00020"));
+                                        cDanger);
                                 e.statusView.setOnClickListener(v -> doSend(e));
                             }
                         }
@@ -653,7 +674,7 @@ abstract class ChatModule extends CallModule {
                                 pending.state = "sent";
                                 if (pending.statusView != null) {
                                     pending.statusView.setText("已发送");
-                                    pending.statusView.setTextColor(GRAY);
+                                    pending.statusView.setTextColor(cSub);
                                     pending.statusView.setOnClickListener(null);
                                 }
                             } else {
@@ -670,6 +691,9 @@ abstract class ChatModule extends CallModule {
                                 e.state = "sent";
                                 chatEntries.add(e);
                                 renderEntry(e, null);
+                                if (!mine && currentPage != 0) {
+                                    setUnread(unreadCount + 1);
+                                }
                                 if (mine && e.statusView != null) {
                                     e.statusView.setText("已发送");
                                 }
@@ -777,7 +801,7 @@ abstract class ChatModule extends CallModule {
         e.state = "sending";
         if (e.statusView != null) {
             e.statusView.setText("发送中…");
-            e.statusView.setTextColor(GRAY);
+            e.statusView.setTextColor(cSub);
             e.statusView.setOnClickListener(null);
         }
         persistChatCache();
@@ -806,7 +830,7 @@ abstract class ChatModule extends CallModule {
                     setChatConn(false, "未连接家庭服务器，请确认小主机已开机");
                     if (e.statusView != null) {
                         e.statusView.setText("发送失败，点这里重发");
-                        e.statusView.setTextColor(Color.parseColor("#B00020"));
+                        e.statusView.setTextColor(cDanger);
                         e.statusView.setOnClickListener(v -> doSend(e));
                     }
                     persistChatCache();
