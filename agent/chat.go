@@ -181,9 +181,14 @@ func handleChatMembers(w http.ResponseWriter, r *http.Request) {
 		chatMu.Lock()
 		defer chatMu.Unlock()
 		st := loadChatLocked()
-		for _, m := range st.Members {
+		for i, m := range st.Members {
 			if m.Name == name {
-				writeJSON(w, map[string]any{"ok": true, "name": m.Name, "family_token": m.Token, "existing": true})
+				// 凭配对令牌重新加入：轮换新令牌，旧令牌立即失效，
+				// 不再回吐原令牌（旧设备/泄露的令牌随之作废）。
+				st.Members[i].Token = randToken()
+				saveChatLocked(st)
+				addOp("家庭成员重新加入（令牌已轮换）：" + name)
+				writeJSON(w, map[string]any{"ok": true, "name": m.Name, "family_token": st.Members[i].Token, "existing": true})
 				return
 			}
 		}
@@ -268,6 +273,38 @@ func handleChatMessages(w http.ResponseWriter, r *http.Request) {
 
 func mediaDir() string { return filepath.Join(chatStateDir, "media") }
 
+// 媒体总量配额：单文件上限之外再限总量，防家人误传/恶意填满小主机磁盘。
+// 环境变量 FAMILY_NAS_MEDIA_QUOTA_MB 可调（MB），默认 20GB；设 0 表示不限。
+func mediaQuotaBytes() int64 {
+	if v := strings.TrimSpace(os.Getenv("FAMILY_NAS_MEDIA_QUOTA_MB")); v != "" {
+		if mb, err := strconv.ParseInt(v, 10, 64); err == nil && mb >= 0 {
+			return mb << 20
+		}
+	}
+	return 20 << 30
+}
+
+// mediaDirUsage 统计已存媒体总大小（不计 .tmp 临时文件与 .json 元数据）。
+func mediaDirUsage() int64 {
+	entries, err := os.ReadDir(mediaDir())
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() || strings.HasSuffix(e.Name(), ".tmp") || strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
+// mediaUploadMu 串行化媒体上传，避免并发上传各自算配额后一起超限。
+var mediaUploadMu sync.Mutex
+
 // 允许的扩展名 -> 类别。拒绝可执行文件；图片/语音/视频/常见文档压缩包。
 var mediaExtKind = map[string]string{
 	".jpg": "image", ".jpeg": "image", ".png": "image", ".gif": "image",
@@ -329,6 +366,8 @@ func handleChatMedia(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	mediaUploadMu.Lock()
+	defer mediaUploadMu.Unlock()
 	r.Body = http.MaxBytesReader(w, r.Body, maxMediaBytes+(1<<20))
 	var src io.Reader
 	var name, declaredType string
@@ -383,11 +422,25 @@ func handleChatMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := mediaLimit(kind)
+	if quota := mediaQuotaBytes(); quota > 0 {
+		remaining := quota - mediaDirUsage()
+		if remaining <= 0 {
+			_ = out.Close()
+			_ = os.Remove(tmpPath)
+			http.Error(w, "media storage quota exceeded: 小主机媒体空间已满，请清理旧文件或调大 FAMILY_NAS_MEDIA_QUOTA_MB", http.StatusInsufficientStorage)
+			return
+		}
+		if remaining < limit {
+			limit = remaining // 本次最多写到配额为止，超限在下面按配额报错
+		}
+	}
 	size, copyErr := io.Copy(out, io.LimitReader(src, limit+1))
 	closeErr := out.Close()
 	if copyErr != nil || closeErr != nil || size == 0 || size > limit {
 		_ = os.Remove(tmpPath)
-		if size > limit {
+		if size > limit && limit < mediaLimit(kind) {
+			http.Error(w, "media storage quota exceeded: 小主机媒体空间不足，请清理旧文件或调大 FAMILY_NAS_MEDIA_QUOTA_MB", http.StatusInsufficientStorage)
+		} else if size > limit {
 			http.Error(w, fmt.Sprintf("file too large: max %d MB for %s", limit>>20, kind),
 				http.StatusRequestEntityTooLarge)
 		} else {
@@ -586,7 +639,7 @@ func handleLANAdminConfig(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]any{"ok": false, "error": "参数不正确"})
 			return
 		}
-		if !viaToken && !verifySetupCode(req.SetupCode) {
+		if !viaToken && !verifySetupCode(req.SetupCode, srcIP.String()) {
 			writeJSON(w, map[string]any{"ok": false, "error": "首次配置码不正确或尝试次数过多，请看小主机界面上的8位配置码"})
 			return
 		}

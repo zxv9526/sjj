@@ -205,12 +205,13 @@ abstract class NetModule extends FilesModule {
             boolean verified = chosen != null;
             String addr = "http://" + useIp + ":" + port;
             handler.post(() -> {
-                if (!addr.equals(serverBase())) lastMsgId = 0;
                 serverInput.setText(addr);
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                        .putString(KEY_SERVER, addr).apply();
+                boolean clearedTokens = saveServerAddress(addr);
                 String msg = "已找到小主机" + (host.isEmpty() ? "" : "（" + host + "）")
                         + "，已填入并保存：" + addr;
+                if (clearedTokens) {
+                    msg += "。服务器已更换，请在设置页重新加入家庭";
+                }
                 if (!verified) {
                     msg += "。但刚验证没连上，请确认小主机在线后点“测试连接”重试";
                 }
@@ -510,18 +511,20 @@ HttpURLConnection c = openConn(target + "/api/admin/config");
                     pushAdminBtn.setEnabled(true);
                     pushAdminBtn.setText("下发组网配置到小主机");
                 }
+                boolean clearedTokens = false;
                 if (success) {
                     // 下发用的地址与控制面一并保存，机密与机主令牌不留明文
-                    if (!target.equals(serverBase())) lastMsgId = 0;
                     serverInput.setText(target);
+                    clearedTokens = saveServerAddress(target);
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                            .putString(KEY_SERVER, target)
                             .putString("ts_control_url", control).apply();
                     authKeyInput.setText("");
                     ownerTokenInput.setText(""); if (setupCodeInput != null) setupCodeInput.setText("");
                     checkChatConnection();
                 }
-                Toast.makeText(this, m, Toast.LENGTH_LONG).show();
+                Toast.makeText(this, m + (clearedTokens
+                        ? "。服务器已更换，请重新加入家庭" : ""),
+                        Toast.LENGTH_LONG).show();
             });
         });
     }

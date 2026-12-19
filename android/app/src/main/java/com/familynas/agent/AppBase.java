@@ -75,6 +75,7 @@ abstract class AppBase extends Activity {
     protected abstract void setChatConn(boolean ok,String msg);
     protected abstract void addSystemMsg(String msg);
     protected abstract void showPage(int idx);
+    protected abstract void renderContacts();
     protected static final String PREFS = "family_nas";
     protected static final String KEY_SERVER = "chat_server";
     protected static final String KEY_NAME = "chat_name";
@@ -286,6 +287,44 @@ abstract class AppBase extends Activity {
 
     protected String pref(String k) {
         return getSharedPreferences(PREFS, MODE_PRIVATE).getString(k, "").trim();
+    }
+
+    /** 地址规范化：去首尾空白与尾斜杠，与 serverBase() 的读法一致。 */
+    private static String normalizeServerAddr(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        return s;
+    }
+
+    /**
+     * 保存家庭服务器地址的唯一入口。地址与旧值不同（规范化后比较）时，
+     * 旧主机的 family/agent 令牌必须一并清掉，否则轮询等请求会把旧令牌
+     * 带到新主机；同时清与旧服务器绑定的内存状态（消息游标、联系人列表、
+     * 令牌输入框残留）。名字、AI 设置、ts_control_url 与服务器无关，不清。
+     * 地址相同则只保存、不清任何状态。返回是否清除了旧令牌（需重新加入家庭）。
+     */
+    protected boolean saveServerAddress(String raw) {
+        String next = normalizeServerAddr(raw);
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String prev = normalizeServerAddr(p.getString(KEY_SERVER, ""));
+        SharedPreferences.Editor e = p.edit().putString(KEY_SERVER, next);
+        boolean changed = !next.equals(prev);
+        boolean clearedTokens = false;
+        if (changed) {
+            clearedTokens = !pref(KEY_FAMILY_TOKEN).isEmpty()
+                    || !pref(KEY_AGENT_TOKEN).isEmpty();
+            e.remove(KEY_FAMILY_TOKEN).remove(KEY_AGENT_TOKEN);
+        }
+        e.apply();
+        if (changed) {
+            lastMsgId = 0;
+            contactNames.clear();
+            contactDescs.clear();
+            contactsEmptyDesc = "在设置页加入家庭后，家人会出现在这里";
+            if (tokenInput != null) tokenInput.setText("");
+            renderContacts();
+        }
+        return clearedTokens;
     }
 
     protected String normalizeServerUrl(String raw) {

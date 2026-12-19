@@ -35,7 +35,7 @@ var (
 )
 
 func consumeWipeTsnetState() bool { return atomic.SwapInt32(&wipeTsnetPending, 0) == 1 }
-func consumeConfigReload() bool { return atomic.SwapInt32(&configReloadPending, 0) == 1 }
+func consumeConfigReload() bool   { return atomic.SwapInt32(&configReloadPending, 0) == 1 }
 func triggerConfigReload() {
 	atomic.StoreInt32(&configReloadPending, 1)
 	closeActiveTsnetForReload()
@@ -78,6 +78,9 @@ func reloadTailscaleConfig() bool {
 	if st, err := os.Stat(configPath()); err == nil {
 		cfgModTime = st.ModTime()
 	}
+	// 外部改 tailscale.json 里的 remote_assist 也要立即生效，
+	// 不能只在启动 loadTailscaleConfig 时恢复一次。
+	setRemoteEnabled(c.RemoteAssist == nil || *c.RemoteAssist)
 	return true
 }
 

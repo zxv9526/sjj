@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -10,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -146,11 +149,61 @@ func uiGuard(next http.Handler) http.Handler {
 				}
 			}
 		}
+
+		// 本地 UI 鉴权：本机其他进程/用户无令牌不能读配对码、ack danger
+		// 或改配置。令牌每进程随机生成、写状态目录 ui-token(0600)；
+		// 浏览器由程序带 ?t= 打开后种 HttpOnly cookie，APK 读令牌文件带头。
+		if uiAuthToken != "" && !uiAuthed(r) {
+			if q := r.URL.Query().Get("t"); q != "" && constantTimeEqual(q, uiAuthToken) {
+				http.SetCookie(w, &http.Cookie{Name: "ui_token", Value: uiAuthToken,
+					Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+			} else {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusUnauthorized)
+				fmt.Fprint(w, "<h2>请从程序重新打开界面</h2><p>直接输入网址打开的页面没有访问令牌。双击程序（或重新运行）会自动打开带令牌的界面。</p>")
+				return
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
 }
 
+// uiAuthToken 本地 UI 访问令牌（每进程随机，见 uiGuard）。
+var uiAuthToken string
+
+func uiAuthed(r *http.Request) bool {
+	if h := r.Header.Get("X-UI-Token"); h != "" && constantTimeEqual(h, uiAuthToken) {
+		return true
+	}
+	if c, err := r.Cookie("ui_token"); err == nil && constantTimeEqual(c.Value, uiAuthToken) {
+		return true
+	}
+	return false
+}
+
+func initUIAuth(stateDir string) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return
+	}
+	uiAuthToken = hex.EncodeToString(b)
+	if stateDir != "" {
+		_ = os.MkdirAll(stateDir, 0o700)
+		_ = os.WriteFile(filepath.Join(stateDir, "ui-token"), []byte(uiAuthToken), 0o600)
+	}
+}
+
+// readUITokenFile 供单实例探活/打开已有界面时读已有进程的令牌。
+func readUITokenFile(stateDir string) string {
+	b, err := os.ReadFile(filepath.Join(stateDir, "ui-token"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
 func startUI() {
+	initUIAuth(remoteStateDir)
 	checkAdminWarning() // 同步执行，首屏即显示管理员警告
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -462,7 +515,7 @@ poll();
 			uiLn = ln
 			go http.Serve(ln, uiGuard(mux))
 			if runtime.GOOS == "windows" {
-				openBrowser("http://127.0.0.1:" + port)
+				openBrowser("http://127.0.0.1:" + port + "/?t=" + uiAuthToken)
 			}
 			return
 		}

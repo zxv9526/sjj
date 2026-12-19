@@ -72,7 +72,7 @@ var (
 	discInitialConfigured bool // 启动时已有机密（文件/环境/激活文件/tsnet 状态）
 	discFirstConfigUsed   bool // 无令牌首次配置已成功用过一次
 	setupCode             string
-	setupAttempts         int
+	setupAttemptsByIP     = map[string]*setupAttempt{}
 )
 
 // initSetupCode 生成/读取首次配置码：只显示在小主机本地界面，局域网下发必须填写，防同网陌生人抢先配置。
@@ -94,16 +94,53 @@ func initSetupCode(stateDir string) string {
 	return setupCode
 }
 func currentSetupCode() string { discStateMu.Lock(); defer discStateMu.Unlock(); return setupCode }
-func verifySetupCode(code string) bool {
+
+// setupAttempt 按来源 IP 记首次配置码失败次数：同网陌生人乱试只能锁自己，
+// 不能把管理员一起锁死（旧版全局计数错 5 次全员锁定）。
+type setupAttempt struct {
+	count       int
+	lockedUntil time.Time
+}
+
+const (
+	setupMaxAttempts = 5
+	setupLockout     = 5 * time.Minute
+)
+
+func verifySetupCode(code, srcIP string) bool {
 	discStateMu.Lock()
 	defer discStateMu.Unlock()
-	if setupCode == "" || setupAttempts >= 5 {
+	if setupCode == "" {
 		return false
 	}
+	now := time.Now()
+	att := setupAttemptsByIP[srcIP]
+	if att != nil && !att.lockedUntil.IsZero() {
+		if now.Before(att.lockedUntil) {
+			return false // 锁定期内即使填对也拒绝，防在线爆破
+		}
+		delete(setupAttemptsByIP, srcIP) // 锁定过期，清零重新计
+		att = nil
+	}
 	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(code)), []byte(setupCode)) == 1 {
+		delete(setupAttemptsByIP, srcIP)
 		return true
 	}
-	setupAttempts++
+	if att == nil {
+		if len(setupAttemptsByIP) > 1024 { // 防伪造源 IP 撑爆内存：清过期项
+			for ip, a := range setupAttemptsByIP {
+				if !a.lockedUntil.IsZero() && now.After(a.lockedUntil) {
+					delete(setupAttemptsByIP, ip)
+				}
+			}
+		}
+		att = &setupAttempt{}
+		setupAttemptsByIP[srcIP] = att
+	}
+	att.count++
+	if att.count >= setupMaxAttempts {
+		att.lockedUntil = now.Add(setupLockout)
+	}
 	return false
 }
 

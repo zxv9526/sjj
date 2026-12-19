@@ -180,7 +180,7 @@ abstract class FamilyModule extends ChatModule {
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.VERTICAL);
         top.setPadding(dp(20), 0, dp(20), 0);
-        Button multiVideoBtn = button("📹 多人视频聊天", GREEN, Color.WHITE);
+        Button multiVideoBtn = button("📹 多人视频聊天（开发中）", GREEN, Color.WHITE);
         ((LinearLayout.LayoutParams) multiVideoBtn.getLayoutParams()).topMargin = dp(4);
         multiVideoBtn.setOnClickListener(v -> showMultiVideoInvite());
         top.addView(multiVideoBtn);
@@ -224,7 +224,7 @@ abstract class FamilyModule extends ChatModule {
         boolean[] checked = new boolean[names.length];
         AlertDialog[] holder = new AlertDialog[1];
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("多人视频聊天（勾选要邀请的联系人）")
+                .setTitle("多人视频聊天（开发中，勾选要邀请的联系人）")
                 .setMultiChoiceItems(names, checked, (d, which, isChecked) -> {
                     checked[which] = isChecked;
                     if (holder[0] != null) updateInviteButtons(holder[0], checked);

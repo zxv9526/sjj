@@ -43,6 +43,30 @@ func guardRemote(w http.ResponseWriter, action string) bool {
 	return true
 }
 
+// 暂停状态持久化：状态目录 remote-paused 文件（"1"=暂停），
+// 重启后恢复，客户暂停了就不能因程序重启被自动恢复远程控制。
+var remoteStateDir string
+
+func initRemoteState(stateDir string) {
+	remoteStateDir = stateDir
+	if b, err := os.ReadFile(filepath.Join(stateDir, "remote-paused")); err == nil &&
+		strings.TrimSpace(string(b)) == "1" {
+		atomic.StoreInt32(&remoteEnabled, 0)
+	}
+}
+
+func persistRemoteState(enabled bool) {
+	if remoteStateDir == "" {
+		return
+	}
+	v := "0"
+	if !enabled {
+		v = "1"
+	}
+	_ = os.MkdirAll(remoteStateDir, 0o700)
+	_ = os.WriteFile(filepath.Join(remoteStateDir, "remote-paused"), []byte(v), 0o600)
+}
+
 func toggleRemote() bool {
 	for {
 		cur := atomic.LoadInt32(&remoteEnabled)
@@ -51,6 +75,7 @@ func toggleRemote() bool {
 			next = 0
 		}
 		if atomic.CompareAndSwapInt32(&remoteEnabled, cur, next) {
+			persistRemoteState(next == 1)
 			return next == 1
 		}
 	}
@@ -130,7 +155,7 @@ func acquireSingleInstance(stateDir string) {
 			fmt.Println("程序已经在运行，已为你打开已有界面，请不要重复双击。")
 			log.Printf("another instance already running, opened UI on port %s", port)
 			if runtime.GOOS == "windows" {
-				exec.Command("rundll32", "url.dll,FileProtocolHandler", "http://127.0.0.1:"+port).Start()
+				exec.Command("rundll32", "url.dll,FileProtocolHandler", "http://127.0.0.1:"+port+"/?t="+readUITokenFile(filepath.Dir(lockPath))).Start()
 			}
 			os.Exit(0)
 		}
@@ -145,8 +170,16 @@ func acquireSingleInstance(stateDir string) {
 
 func probeExistingUI() string {
 	client := &http.Client{Timeout: 600 * time.Millisecond}
+	uiTok := ""
+	if instanceLockPath != "" {
+		uiTok = readUITokenFile(filepath.Dir(instanceLockPath))
+	}
 	for _, port := range []string{"18080", "18081", "18082", "18083"} {
-		resp, err := client.Get("http://127.0.0.1:" + port + "/uistatus")
+		req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+port+"/uistatus", nil)
+		if uiTok != "" {
+			req.Header.Set("X-UI-Token", uiTok)
+		}
+		resp, err := client.Do(req)
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {

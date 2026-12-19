@@ -314,6 +314,22 @@ abstract class SettingsModule extends NetModule {
     }
 
 
+
+    /** 本机 agent 本地 UI 令牌（agent 每进程随机生成写状态目录，0600）：
+     *  本地 UI 已加鉴权，APK 请求必须带 X-UI-Token，否则 401。每次现读，
+     *  agent 重启换令牌后自动跟上。 */
+    protected String localUiToken() {
+        try {
+            java.io.File f = new java.io.File(
+                    new java.io.File(getFilesDir(), "agent-state"), "ui-token");
+            try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+                return new String(readAllBytesCompat(in), StandardCharsets.UTF_8).trim();
+            }
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     protected JSONObject postLocal(String path, JSONObject body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(
                 "http://127.0.0.1:18090" + path).openConnection();
@@ -321,6 +337,8 @@ abstract class SettingsModule extends NetModule {
             c.setRequestMethod("POST");
             c.setConnectTimeout(3000); c.setReadTimeout(3000);
             c.setRequestProperty("Content-Type", "application/json");
+            String uiTok = localUiToken();
+            if (!uiTok.isEmpty()) c.setRequestProperty("X-UI-Token", uiTok);
             c.setDoOutput(true);
             try (OutputStream out = c.getOutputStream()) {
                 out.write(body.toString().getBytes(StandardCharsets.UTF_8));
@@ -338,11 +356,10 @@ abstract class SettingsModule extends NetModule {
     protected void saveServer() {
         String s = normalizeServerUrl(serverInput.getText().toString());
         if (!s.isEmpty()) serverInput.setText(s);
-        String prev = serverBase();
-        if (!s.equals(prev)) lastMsgId = 0;
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putString(KEY_SERVER, s).apply();
-        Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
+        boolean clearedTokens = saveServerAddress(s);
+        Toast.makeText(this, clearedTokens
+                ? "已保存，服务器已更换，请重新加入家庭" : "已保存",
+                clearedTokens ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT).show();
         checkChatConnection();
     }
 
@@ -409,6 +426,8 @@ abstract class SettingsModule extends NetModule {
                     "http://127.0.0.1:18090/uistatus").openConnection();
             c.setConnectTimeout(1500);
             c.setReadTimeout(1500);
+            String uiTok = localUiToken();
+            if (!uiTok.isEmpty()) c.setRequestProperty("X-UI-Token", uiTok);
             StringBuilder sb = new StringBuilder();
             try (BufferedReader r = new BufferedReader(
                     new InputStreamReader(c.getInputStream()))) {
@@ -459,10 +478,10 @@ abstract class SettingsModule extends NetModule {
                 if (ips == null || ips.length() == 0) continue;
                 String addr = "http://" + ips.optString(0) + ":8765";
                 serverInput.setText(addr);
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                        .putString(KEY_SERVER, addr).apply();
+                boolean clearedTokens = saveServerAddress(addr);
                 Toast.makeText(this, "已自动连接小主机 "
-                        + peer.optString("hostname") + "（" + addr + "）",
+                        + peer.optString("hostname") + "（" + addr + "）"
+                        + (clearedTokens ? "，请重新加入家庭" : ""),
                         Toast.LENGTH_LONG).show();
                 checkChatConnection();
                 return;

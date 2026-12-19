@@ -138,7 +138,7 @@ func acquireSingleInstance(stateDir string) {
 			fmt.Println("程序已经在运行，已为你打开已有界面，请不要重复双击。")
 			log.Printf("another instance already running, opened UI on port %s", port)
 			if runtime.GOOS == "windows" {
-				exec.Command("rundll32", "url.dll,FileProtocolHandler", "http://127.0.0.1:"+port).Start()
+				exec.Command("rundll32", "url.dll,FileProtocolHandler", "http://127.0.0.1:"+port+"/?t="+readUITokenFile(filepath.Dir(lockPath))).Start()
 			}
 			os.Exit(0)
 		}
@@ -153,8 +153,16 @@ func acquireSingleInstance(stateDir string) {
 
 func probeExistingUI() string {
 	client := &http.Client{Timeout: 600 * time.Millisecond}
+	uiTok := ""
+	if instanceLockPath != "" {
+		uiTok = readUITokenFile(filepath.Dir(instanceLockPath))
+	}
 	for _, port := range []string{uiPort} { // 只探自己端口：同机 Termux agent 占 18080 时不能误判已有实例退出
-		resp, err := client.Get("http://127.0.0.1:" + port + "/uistatus")
+		req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+port+"/uistatus", nil)
+		if uiTok != "" {
+			req.Header.Set("X-UI-Token", uiTok)
+		}
+		resp, err := client.Do(req)
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {

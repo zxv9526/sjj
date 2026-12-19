@@ -190,7 +190,7 @@ abstract class MediaModule extends AppBase {
     protected void showAttachMenu() {
         new AlertDialog.Builder(this).setTitle("发送")
                 .setItems(new String[]{"🖼 发送图片", "📎 发送文件",
-                        "📞 语音通话", "📹 视频通话"}, (d, which) -> {
+                        "📞 语音通话（开发中）", "📹 视频通话（开发中）"}, (d, which) -> {
                     if (which == 0) pickMedia(true);
                     else if (which == 1) pickMedia(false);
                     else showCallPlaceholder(which == 3);

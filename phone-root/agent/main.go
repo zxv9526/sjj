@@ -120,6 +120,7 @@ func main() {
 	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
 	setupLogFile(*stateDir)
 	acquireSingleInstance(*stateDir)
+	initRemoteState(*stateDir) // 恢复客户暂停状态，必须在 startUI/暴露接口前
 	defer cleanupSingleInstance()
 	token = loadOrCreateToken(*stateDir)
 	setUIIdentity(*hostname, token)
@@ -348,9 +349,6 @@ func hasTsnetState(dir string) bool {
 }
 
 func readActivationFileFull(stateDir string) (string, string) {
-	if code := readEmbeddedActivation(); code != "" {
-		return parseHC2Full(code)
-	}
 	candidates := []string{filepath.Join(stateDir, "activation.txt")}
 	if exe, err := os.Executable(); err == nil {
 		d := filepath.Dir(exe)
@@ -433,53 +431,6 @@ func setupLogFile(dir string) {
 		}
 		log.SetOutput(io.MultiWriter(os.Stderr, &rotatingLogWriter{path: p, f: f, size: sz}))
 	}
-}
-
-// readEmbeddedActivation reads an HC2 code appended to the end of this
-// executable by tools/make_customer_exe.py, so each customer gets a
-// personalized exe that needs no copy-pasting: just double-click.
-func readEmbeddedActivation() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	f, err := os.Open(exe)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return ""
-	}
-	const tail = 8192
-	start := st.Size() - tail
-	if start < 0 {
-		start = 0
-	}
-	buf := make([]byte, st.Size()-start)
-	if _, err := f.ReadAt(buf, start); err != nil {
-		return ""
-	}
-	marker := []byte("\nPHONE_ROOT_ACTIVATION:")
-	idx := -1
-	for i := len(buf) - len(marker); i >= 0; i-- {
-		match := true
-		for j := range marker {
-			if buf[i+j] != marker[j] {
-				match = false
-				break
-			}
-		}
-		if match {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		return ""
-	}
-	return strings.TrimSpace(string(buf[idx+len(marker):]))
 }
 
 func sanitizeHostname(h string) string {

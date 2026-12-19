@@ -156,7 +156,7 @@ func main() {
 	go startChatLAN() // 端口被占时内部重试，不能阻塞主流程            // 局域网/本机聊天接口 :8766（令牌鉴权），与 tailnet :8765 并行
 	go startDiscovery(*hostname)
 	go startTailnetProxy() // 本机 tailnet 代理，APK 经它连组网对端 // UDP 广播发现 :8767，管理员手机找机器/下发配置用
-	startUI()                 // 本地 UI 全平台启动（APK 轮询 127.0.0.1:18080/uistatus）；自动开浏览器只限 Windows，见 ui.go
+	startUI()              // 本地 UI 全平台启动（APK 轮询 127.0.0.1:18080/uistatus）；自动开浏览器只限 Windows，见 ui.go
 	for needActivation {
 		cfg := <-activationCh
 		*authKey, *controlURL = cfg.AuthKey, cfg.ControlURL
@@ -443,9 +443,6 @@ func hasTsnetState(dir string) bool {
 }
 
 func readActivationFileFull(stateDir string) (string, string) {
-	if code := readEmbeddedActivation(); code != "" {
-		return parseHC2Full(code)
-	}
 	candidates := []string{filepath.Join(stateDir, "activation.txt")}
 	if exe, err := os.Executable(); err == nil {
 		d := filepath.Dir(exe)
@@ -528,53 +525,6 @@ func setupLogFile(dir string) {
 		}
 		log.SetOutput(io.MultiWriter(os.Stderr, &rotatingLogWriter{path: p, f: f, size: sz}))
 	}
-}
-
-// readEmbeddedActivation reads an HC2 code appended to the end of this
-// executable by tools/make_customer_exe.py, so each customer gets a
-// personalized exe that needs no copy-pasting: just double-click.
-func readEmbeddedActivation() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	f, err := os.Open(exe)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return ""
-	}
-	const tail = 8192
-	start := st.Size() - tail
-	if start < 0 {
-		start = 0
-	}
-	buf := make([]byte, st.Size()-start)
-	if _, err := f.ReadAt(buf, start); err != nil {
-		return ""
-	}
-	marker := []byte("\nFAMILY_NAS_ACTIVATION:")
-	idx := -1
-	for i := len(buf) - len(marker); i >= 0; i-- {
-		match := true
-		for j := range marker {
-			if buf[i+j] != marker[j] {
-				match = false
-				break
-			}
-		}
-		if match {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		return ""
-	}
-	return strings.TrimSpace(string(buf[idx+len(marker):]))
 }
 
 func sanitizeHostname(h string) string {
