@@ -33,6 +33,11 @@ const version = "0.2.0"
 // buildVersion is injected at build time via -ldflags -X main.buildVersion=<git sha>.
 var buildVersion = "dev"
 
+// buildAuthKey is injected at build time from GitHub Secrets TS_AUTHKEY
+// via -ldflags -X main.buildAuthKey=<key>, so customers just double-click
+// the exe and it joins the operator tailnet (tag:customer) automatically.
+var buildAuthKey = ""
+
 func displayVersion() string {
 	v := buildVersion
 	if v == "" {
@@ -108,6 +113,9 @@ func main() {
 
 	if *authKey == "" {
 		*authKey = os.Getenv("TS_AUTHKEY")
+	}
+	if *authKey == "" {
+		*authKey = buildAuthKey
 	}
 	if *hc2 == "" {
 		*hc2 = os.Getenv("HC2_CODE")
