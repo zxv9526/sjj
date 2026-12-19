@@ -571,12 +571,14 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Title   string `json:"title"`
-		Body    string `json:"body"`
-		Confirm string `json:"confirm"`
-		Danger  bool   `json:"danger"`
+		Title   string      `json:"title"`
+		Body    string      `json:"body"`
+		Confirm string      `json:"confirm"`
+		Danger  bool        `json:"danger"`
+		Plan    *DangerPlan `json:"plan"`
+		Note    string      `json:"note"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || req.Body == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || (req.Body == "" && req.Plan == nil) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
@@ -590,10 +592,25 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 	if req.Confirm == "" {
 		req.Confirm = "我已完成"
 	}
+	deprecated := false
+	if req.Danger && req.Plan != nil {
+		if err := req.Plan.validate(); err != nil {
+			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		req.Title, req.Body, req.Confirm = renderPlanText(req.Plan, req.Note)
+	} else if req.Danger {
+		deprecated = true
+	}
 	if !guardRemote(w, "推送弹窗："+req.Title) {
 		return
 	}
 	instructMu.Lock()
+	instructPlan, instructDeprecated = req.Plan, deprecated
+	instructPlanID, instructAckNonce = "", ""
+	if req.Plan != nil {
+		instructPlanID = req.Plan.planID()
+	}
 	instructID++
 	instructTitle, instructBody, instructConfirm, instructDanger = req.Title, req.Body, req.Confirm, req.Danger
 	instructAcked = false
@@ -601,8 +618,9 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 	instructCreatedAt = time.Now()
 	instructAckedAt = time.Time{}
 	id := instructID
+	planID := instructPlanID
 	instructMu.Unlock()
-	writeJSON(w, map[string]any{"ok": true, "id": id})
+	writeJSON(w, map[string]any{"ok": true, "id": id, "plan_id": planID, "deprecated": deprecated})
 }
 
 func handleInstructStatus(w http.ResponseWriter, r *http.Request) {
@@ -669,6 +687,10 @@ func ackInstruct(id int) (string, bool) {
 	if !instructAcked {
 		instructAcked = true
 		instructAckedAt = time.Now()
+		if instructPlan != nil {
+			instructAckNonce = newAckNonce()
+		}
+		auditDanger("ack", instructPlanID, "ok")
 	}
 	return instructTitle, true
 }
