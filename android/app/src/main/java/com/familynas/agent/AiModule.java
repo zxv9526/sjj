@@ -49,11 +49,11 @@ abstract class AiModule extends SettingsModule {
     protected LinearLayout buildAiPage() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setBackgroundColor(Color.parseColor("#EDEDED"));
+        page.setBackgroundColor(cChatBg);
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.VERTICAL);
-        header.setBackgroundColor(Color.WHITE);
+        header.setBackgroundColor(cCard);
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -62,11 +62,13 @@ abstract class AiModule extends SettingsModule {
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         titleRow.addView(title);
         TextView cfgBtn = text("⚙ AI 设置", 15, GREEN, true);
+        cfgBtn.setMinHeight(dp(TOUCH_MIN));
+        cfgBtn.setGravity(Gravity.CENTER);
         cfgBtn.setPadding(dp(12), dp(12), dp(20), dp(12));
         cfgBtn.setOnClickListener(v -> showAiConfig());
         titleRow.addView(cfgBtn);
         header.addView(titleRow);
-        aiStatusView = text("", 14, GRAY, false);
+        aiStatusView = text("", 14, cSub, false);
         aiStatusView.setPadding(dp(20), 0, dp(20), dp(12));
         header.addView(aiStatusView);
         page.addView(header);
@@ -79,8 +81,10 @@ abstract class AiModule extends SettingsModule {
         String[] quick = {"怎么连接小主机", "现在几点", "讲个笑话", "你能做什么"};
         for (String q : quick) {
             TextView chip = text(q, 14, GREEN, false);
-            chip.setBackground(roundBg(Color.WHITE, 16));
-            chip.setPadding(dp(12), dp(7), dp(12), dp(7));
+            chip.setBackground(roundBg(cCard, 16));
+            chip.setMinHeight(dp(TOUCH_MIN));
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(dp(14), dp(10), dp(14), dp(10));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -103,20 +107,20 @@ abstract class AiModule extends SettingsModule {
         LinearLayout inputRow = new LinearLayout(this);
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
-        inputRow.setBackgroundColor(Color.WHITE);
+        inputRow.setBackgroundColor(cCard);
         inputRow.setPadding(dp(12), dp(10), dp(12), dp(10));
         aiInput = new EditText(this);
         aiInput.setHint("问 AI，离线也能答");
-        aiInput.setTextSize(16);
+        aiInput.setTextSize(SP_BODY);
         aiInput.setMaxLines(4);
-        aiInput.setBackground(roundBg(BG, 8));
+        aiInput.setBackground(roundBg(cBg, 8));
         aiInput.setPadding(dp(12), dp(10), dp(12), dp(10));
         aiInput.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         inputRow.addView(aiInput);
         Button send = new Button(this);
         send.setText("发送");
-        send.setTextSize(16);
+        send.setTextSize(SP_BODY);
         send.setTextColor(Color.WHITE);
         send.setBackground(roundBg(GREEN, 8));
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(76), dp(48));
@@ -155,8 +159,8 @@ abstract class AiModule extends SettingsModule {
             av.setLayoutParams(alp);
             row.addView(av);
         }
-        TextView bubble = text(body, 16, DARK, false);
-        bubble.setBackground(roundBg(mine ? 0xFF95EC69 : Color.WHITE, 10));
+        TextView bubble = text(body, SP_BODY, mine ? DARK : cText, false);
+        bubble.setBackground(roundBg(mine ? 0xFF95EC69 : cCard, RADIUS_BTN));
         bubble.setPadding(dp(13), dp(10), dp(13), dp(10));
         bubble.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.72f));
         bubble.setOnLongClickListener(v -> {
@@ -252,7 +256,7 @@ abstract class AiModule extends SettingsModule {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(8), dp(20), 0);
         box.addView(text("不填就是离线模式。填了走在线接口（OpenAI 兼容），"
-                + "Key 只存在这台手机上。", 14, GRAY, false));
+                + "Key 只存在这台手机上。", 14, cSub, false));
         EditText urlIn = aiConfigInput(box, "接口地址，如 https://api.example.com/v1",
                 pref(KEY_AI_URL), false);
         EditText keyIn = aiConfigInput(box, "API Key（可空）", pref(KEY_AI_KEY), true);
@@ -293,7 +297,7 @@ abstract class AiModule extends SettingsModule {
             in.setInputType(InputType.TYPE_CLASS_TEXT
                     | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         }
-        in.setBackground(roundBg(BG, 8));
+        in.setBackground(roundBg(cBg, 8));
         in.setPadding(dp(12), dp(10), dp(12), dp(10));
         LinearLayout.LayoutParams lp = matchWrap(12);
         in.setLayoutParams(lp);

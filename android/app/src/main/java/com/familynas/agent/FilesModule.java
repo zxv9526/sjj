@@ -88,7 +88,7 @@ abstract class FilesModule extends FamilyModule {
     protected LinearLayout buildFilesPage() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setBackgroundColor(BG);
+        page.setBackgroundColor(cBg);
         page.addView(pageTitle("文件"));
 
         ScrollView scroll = new ScrollView(this);
@@ -102,13 +102,13 @@ abstract class FilesModule extends FamilyModule {
 
         // 存储容量卡
         LinearLayout storage = card();
-        storage.addView(text("小主机存储", 18, DARK, true));
-        filesStorageView = text("未连接小主机", 15, GRAY, false);
+        storage.addView(text("小主机存储", 18, cText, true));
+        filesStorageView = text("未连接小主机", 15, cSub, false);
         filesStorageView.setPadding(0, dp(8), 0, 0);
         storage.addView(filesStorageView);
         LinearLayout barBg = new LinearLayout(this);
         barBg.setOrientation(LinearLayout.HORIZONTAL);
-        barBg.setBackground(roundBg(Color.parseColor("#E0E0E0"), 4));
+        barBg.setBackground(roundBg(cDivider, 4));
         LinearLayout.LayoutParams blp = matchWrap(12);
         blp.height = dp(8);
         barBg.setLayoutParams(blp);
@@ -122,7 +122,7 @@ abstract class FilesModule extends FamilyModule {
                 LinearLayout.LayoutParams.MATCH_PARENT, 1f));
         barBg.addView(barRest);
         storage.addView(barBg);
-        filesCapView = text("容量信息连接小主机后显示", 13, GRAY, false);
+        filesCapView = text("容量信息连接小主机后显示", 13, cSub, false);
         filesCapView.setPadding(0, dp(8), 0, 0);
         storage.addView(filesCapView);
         body.addView(storage);
@@ -134,9 +134,9 @@ abstract class FilesModule extends FamilyModule {
         searchRow.setGravity(Gravity.CENTER_VERTICAL);
         filesSearchInput = new EditText(this);
         filesSearchInput.setHint("搜索小主机里的文件");
-        filesSearchInput.setTextSize(16);
+        filesSearchInput.setTextSize(SP_BODY);
         filesSearchInput.setSingleLine(true);
-        filesSearchInput.setBackground(roundBg(BG, 8));
+        filesSearchInput.setBackground(roundBg(cBg, 8));
         filesSearchInput.setPadding(dp(12), dp(10), dp(12), dp(10));
         filesSearchInput.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -160,7 +160,7 @@ abstract class FilesModule extends FamilyModule {
             refreshFiles();
         });
         headRow.addView(filesBackBtn);
-        filesPathView = text("全部文件", 18, DARK, true);
+        filesPathView = text("全部文件", 18, cText, true);
         filesPathView.setPadding(dp(6), 0, 0, 0);
         headRow.addView(filesPathView);
         listCard.addView(headRow);
@@ -186,7 +186,7 @@ abstract class FilesModule extends FamilyModule {
 
         // 最近文件（只在根目录显示）
         filesRecentCard = card();
-        filesRecentCard.addView(text("最近文件", 18, DARK, true));
+        filesRecentCard.addView(text("最近文件", 18, cText, true));
         filesRecentView = new LinearLayout(this);
         filesRecentView.setOrientation(LinearLayout.VERTICAL);
         filesRecentCard.addView(filesRecentView);
@@ -197,11 +197,11 @@ abstract class FilesModule extends FamilyModule {
     protected Button smallButton(String s) {
         Button b = new Button(this);
         b.setText(s);
-        b.setTextSize(15);
-        b.setTextColor(DARK);
-        b.setBackground(roundBg(Color.parseColor("#EEEEEE"), 8));
+        b.setTextSize(SP_SUB+1);
+        b.setTextColor(cText);
+        b.setBackground(roundBg(cInput, 8));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(44));
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(TOUCH_MIN));
         lp.leftMargin = dp(8);
         b.setLayoutParams(lp);
         return b;
@@ -227,7 +227,7 @@ abstract class FilesModule extends FamilyModule {
         String base = serverBase();
         if (base.isEmpty()) {
             filesStorageView.setText("未连接小主机（去“设置”填写服务器地址）");
-            filesStorageView.setTextColor(Color.parseColor("#B00020"));
+            filesStorageView.setTextColor(cDanger);
             filesCapView.setText("连接后可浏览、上传、下载小主机里的文件");
             setFilesBar(0);
             showFilesEmpty("还没连接小主机。去“设置”填服务器地址并加入家庭后，"
@@ -238,7 +238,7 @@ abstract class FilesModule extends FamilyModule {
         if (filesLoading) return;
         filesLoading = true;
         filesStorageView.setText("正在连接：" + base);
-        filesStorageView.setTextColor(GRAY);
+        filesStorageView.setTextColor(cSub);
         final String reqPath = filesPath;
         final String expectedBase = base;
         ioExecute(() -> {
@@ -256,7 +256,7 @@ abstract class FilesModule extends FamilyModule {
                     filesLoading = false;
                     if (!expectedBase.equals(serverBase())) return;
                     filesStorageView.setText("连不上小主机：" + base);
-                    filesStorageView.setTextColor(Color.parseColor("#B00020"));
+                    filesStorageView.setTextColor(cDanger);
                     filesCapView.setText("请确认小主机开机、手机与小主机在同一 WiFi，"
                             + "或已通过组网连接；并已在设置页加入家庭。");
                     setFilesBar(0);
@@ -312,7 +312,9 @@ abstract class FilesModule extends FamilyModule {
         filesListView.removeAllViews();
         org.json.JSONArray arr = o.optJSONArray("entries");
         if (arr == null || arr.length() == 0) {
-            filesListView.addView(emptyRow("这个文件夹是空的，点“上传文件”存第一个文件进来。"));
+            filesListView.addView(emptyState("这个文件夹是空的",
+                    "上传第一个文件进来，家人就能在这里看到。",
+                    "上传文件", () -> pickUploadFile()));
         } else {
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject e = arr.optJSONObject(i);
@@ -393,7 +395,7 @@ abstract class FilesModule extends FamilyModule {
     }
 
     protected View emptyRow(String s) {
-        TextView t = text(s, 15, GRAY, false);
+        TextView t = text(s, 15, cSub, false);
         t.setPadding(0, dp(16), 0, dp(4));
         return t;
     }
@@ -401,7 +403,10 @@ abstract class FilesModule extends FamilyModule {
     protected void showFilesEmpty(String s) {
         if (filesListView == null) return;
         filesListView.removeAllViews();
-        filesListView.addView(emptyRow(s));
+        boolean noServer = serverBase().isEmpty();
+        filesListView.addView(emptyState("暂无文件", s,
+                noServer ? "去设置连接小主机" : "刷新重试",
+                noServer ? () -> showPage(4) : () -> refreshFiles()));
     }
 
     protected View entryRow(JSONObject e) {
@@ -428,9 +433,9 @@ abstract class FilesModule extends FamilyModule {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(0, dp(12), 0, dp(2));
-        TextView ic = text(icon, 20, DARK, false);
+        TextView ic = text(icon, 20, cText, false);
         ic.setGravity(Gravity.CENTER);
-        ic.setBackground(roundBg(BG, 10));
+        ic.setBackground(roundBg(cBg, 10));
         ic.setLayoutParams(new LinearLayout.LayoutParams(dp(44), dp(44)));
         row.addView(ic);
         LinearLayout col = new LinearLayout(this);
@@ -438,10 +443,10 @@ abstract class FilesModule extends FamilyModule {
         col.setPadding(dp(14), 0, 0, 0);
         col.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        col.addView(text(name, 17, DARK, true));
-        col.addView(text(desc, 14, GRAY, false));
+        col.addView(text(name, 17, cText, true));
+        col.addView(text(desc, 14, cSub, false));
         row.addView(col);
-        row.addView(text(isDir ? "›" : "⬇", 18, GRAY, false));
+        row.addView(text(isDir ? "›" : "⬇", 18, cSub, false));
         row.setOnClickListener(v -> {
             if (isDir) {
                 filesPath = path;
