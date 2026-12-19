@@ -473,6 +473,8 @@ func handleInstructStatusWithReject(w http.ResponseWriter, r *http.Request) {
 		"danger": instructDanger, "consumed": instructConsumed,
 		"expired":  instructExpiredLocked(now),
 		"rejected": rejected, "rejected_at": rejectedAt, "state": state,
+		"plan_id": instructPlanID, "ack_nonce": instructAckNonce,
+		"deprecated": instructDeprecated,
 		// 未接入标注：真实刷机接口尚不存在，danger 确认未把关刷机。
 		"danger_wired": false, "flash_execution_wired": false,
 		"note": "consumeDangerConfirmation 未接入真实刷机接口：刷机执行未开放，/phone/stage 标记 flash running/done 将被拒绝",
