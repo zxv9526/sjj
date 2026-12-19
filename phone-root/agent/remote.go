@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -119,15 +122,21 @@ func guardRemoteReadOnly(w http.ResponseWriter, action string) bool {
 }
 
 // 暂停状态持久化：状态目录 remote-paused 文件（"1"=暂停），重启后恢复，
-// 客户暂停了不能因程序重启被自动恢复。原子写（临时文件+改名）防写一半
-// 断电留下残缺内容被误读成“未暂停”；内容无法识别时按暂停处理（fail closed）。
+// 客户暂停了不能因程序重启被自动恢复。原子写（临时文件 fsync+改名+
+// 目录 fsync）防写一半断电留下残缺内容被误读成“未暂停”，也防改名
+// 未落盘回滚成旧的“开启”；首次无文件保持可连客服，文件存在但内容
+// 无法识别/读不了时按暂停处理（fail closed）。
 var remoteStateDir string
 
 func initRemoteState(stateDir string) {
 	remoteStateDir = stateDir
 	b, err := os.ReadFile(filepath.Join(stateDir, "remote-paused"))
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if os.IsNotExist(err) {
+			// 首次运行还没暂停状态文件：保持可连客服。显式置开启，
+			// 与下面“文件存在但损坏/读不了则暂停”明确区分。
+			atomic.StoreInt32(&remoteEnabled, 1)
+		} else {
 			log.Printf("read remote-paused failed, starting paused: %v", err)
 			atomic.StoreInt32(&remoteEnabled, 0)
 		}
@@ -158,17 +167,55 @@ func persistRemoteState(enabled bool) error {
 	return writeFileAtomic(filepath.Join(remoteStateDir, "remote-paused"), []byte(v), 0o600)
 }
 
+// syncDir fsync 目录本身，让 rename 产生的目录项落盘；只 fsync 文件
+// 不 fsync 目录，断电后 rename 仍可能丢失，暂停状态会回滚成旧的
+// “开启”。Windows 不支持对目录句柄 FlushFileBuffers，跳过（文件本身
+// 仍 fsync）。
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		d.Close()
+		return err
+	}
+	return d.Close()
+}
+
 // writeFileAtomic 写临时文件再改名，读者永远看到完整旧值或完整新值。
+// 临时文件写完 fsync 再改名、改名后 fsync 目录：暂停状态（及 ui-token
+// 等同样走这里的状态文件）点完立刻断电，重启读到的也必须是新值。
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	tmp := path + ".tmp-" + randHex(4)
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	return nil
+	// rename 已生效但目录项未确认落盘时上报失败，调用方留痕，
+	// 不能假装暂停已持久化。
+	return syncDir(filepath.Dir(path))
 }
 
 func toggleRemote() bool {
@@ -343,4 +390,140 @@ func probeExistingUI() string {
 		}
 	}
 	return ""
+}
+
+// ---- danger 弹窗拒绝路径（状态本体在 phone.go，这里不改 phone.go）----
+//
+// 拒绝按弹窗 ID 记录：handleInstruct 推送新弹窗时 instructID 自增，
+// 旧 ID 的拒绝记录自动失效，不会误伤新弹窗。拒绝同时撤销已给出的
+// 确认（instructAcked=false），因此 phone.go 的
+// consumeDangerConfirmation 对被拒弹窗必然失败；本地 UI 的 ack
+// 入口（ui.go）另查 instructIsRejected，被拒后不能再点确认。
+var (
+	instructRejectedID int
+	instructRejectedAt time.Time
+)
+
+// instructRejectedLocked 调用方须持有 instructMu。
+func instructRejectedLocked() bool {
+	return instructID != 0 && instructRejectedID == instructID
+}
+
+func instructIsRejected(id int) bool {
+	instructMu.Lock()
+	defer instructMu.Unlock()
+	return id > 0 && id == instructID && instructRejectedLocked()
+}
+
+// rejectInstruct 本地 UI 点击拒绝时调用。已确认但尚未消费时拒绝
+// 同样生效（撤销确认）；已消费的不能事后拒绝。重复拒绝幂等。
+func rejectInstruct(id int) (string, bool) {
+	instructMu.Lock()
+	defer instructMu.Unlock()
+	if id <= 0 || id != instructID || instructConsumed {
+		return instructTitle, false
+	}
+	if instructRejectedID != id {
+		instructRejectedID = id
+		instructRejectedAt = time.Now()
+	}
+	instructAcked = false
+	instructAckedAt = time.Time{}
+	return instructTitle, true
+}
+
+// handleInstructStatusWithReject 客服查询弹窗状态：含客户是否已拒绝。
+// 明确标注未接入：phone.go 的 consumeDangerConfirmation 目前没有
+// 任何真实刷机接口调用它（刷机执行接口不存在，/phone/stage 只是
+// 进度展示），danger_wired=false，不得假装确认已把关刷机。
+func handleInstructStatusWithReject(w http.ResponseWriter, r *http.Request) {
+	if !tokenOK(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !guardRemoteReadOnly(w, "查看弹窗确认状态") {
+		return
+	}
+	instructMu.Lock()
+	now := time.Now()
+	rejected := instructRejectedLocked()
+	state := "pending"
+	switch {
+	case instructID == 0:
+		state = "none"
+	case rejected:
+		state = "rejected"
+	case instructConsumed:
+		state = "consumed"
+	case instructExpiredLocked(now):
+		state = "expired"
+	case instructAckedLocked(now):
+		state = "acked"
+	}
+	rejectedAt := ""
+	if rejected && !instructRejectedAt.IsZero() {
+		rejectedAt = instructRejectedAt.Format(time.RFC3339)
+	}
+	fields := map[string]any{
+		"id": instructID, "acked": instructAckedLocked(now) && !rejected,
+		"danger": instructDanger, "consumed": instructConsumed,
+		"expired":  instructExpiredLocked(now),
+		"rejected": rejected, "rejected_at": rejectedAt, "state": state,
+		// 未接入标注：真实刷机接口尚不存在，danger 确认未把关刷机。
+		"danger_wired": false, "flash_execution_wired": false,
+		"note": "consumeDangerConfirmation 未接入真实刷机接口：刷机执行未开放，/phone/stage 标记 flash running/done 将被拒绝",
+	}
+	instructMu.Unlock()
+	writeJSON(w, fields)
+}
+
+// handlePhoneStageGuarded 包住 phone.go 的 handlePhoneStage（进度展示）。
+// 真实刷机接口未接入 danger 确认前，拒绝把 flash 步骤标记为
+// running/done（不假装已刷/正在刷）；blocked/error/idle 展示照常。
+// 客户已拒绝 danger 时同样拒绝，并在响应里带 rejected 让客服看到。
+func handlePhoneStageGuarded(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		if !tokenOK(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var req struct {
+			Step   string `json:"step"`
+			Status string `json:"status"`
+		}
+		if json.Unmarshal(body, &req) == nil && strings.TrimSpace(req.Step) == "flash" {
+			switch strings.TrimSpace(req.Status) {
+			case "", "running", "done":
+				if !remoteIsEnabled() {
+					logPausedAttempt("更新刷机步骤")
+					writePaused(w)
+					return
+				}
+				instructMu.Lock()
+				rejected := instructRejectedLocked()
+				instructMu.Unlock()
+				addOp("客服尝试标记刷机执行，已被系统拒绝（刷机接口未接入）")
+				writeJSON(w, map[string]any{
+					"ok":           false,
+					"error":        "真实刷机接口未接入 danger 确认（consumeDangerConfirmation 未被任何刷机接口调用），拒绝执行/标记刷入；须先实现结构化刷机接口并消费客户确认后才能开放",
+					"danger_wired": false, "flash_execution_wired": false,
+					"rejected": rejected, "stage": getFlashStage(),
+					// 无自动回滚：给出手工救援路径入口，半刷绝不重启。
+					"rescue_hint": "自动回滚未实现。GET /phone/flash/journal 查看回滚/救援命令顺序（或读备份目录 flash-journal.json）；半刷状态保持 fastboot 连接、绝不重启绝不拔线，按 rescue_plan 顺序手工刷回原厂镜像，全部成功后才重启",
+				})
+				return
+			}
+		}
+	}
+	handlePhoneStage(w, r)
 }

@@ -254,6 +254,7 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 <h2 id="mt"></h2><p id="mb" style="font-size:19px;line-height:1.7;white-space:pre-line"></p>
 <p id="mcheckWrap" style="display:none;font-size:17px"><label><input type="checkbox" id="mcheck" onchange="updateDangerBtn()"> 我已知晓风险并已做好备份</label></p>
 <button id="mok" style="font-size:19px;padding:14px 44px;border-radius:10px;background:#07c160;color:#fff;border:0;cursor:pointer"></button>
+<button id="mreject" style="font-size:17px;padding:12px 30px;border-radius:10px;background:#fff;color:#b00020;border:2px solid #b00020;cursor:pointer;margin-left:10px">拒绝</button>
 </div></div>
 <script>
 let shownId=0, wasActivation=%v, exited=false;
@@ -360,8 +361,8 @@ async function poll(){
   }
   if(wasActivation && !s.need_activation){ location.reload(); return; }
   const d=await (await fetch('/instruct')).json();
-  if(d.expired && d.id===shownId){ document.getElementById('mask').style.display='none'; }
-  if(d.id>shownId && !d.acked && !d.expired){
+  if((d.expired || d.rejected || d.acked) && d.id===shownId){ document.getElementById('mask').style.display='none'; }
+  if(d.id>shownId && !d.acked && !d.expired && !d.rejected){
     if(dangerTimer){ clearInterval(dangerTimer); dangerTimer=null; }
     shownId=d.id;
     document.getElementById('mt').innerText=d.title;
@@ -373,11 +374,13 @@ async function poll(){
       mt.innerText='【重要】'+d.title; ok.style.background='#b00020';
       document.getElementById('mcheckWrap').style.display='block';
       document.getElementById('mcheck').checked=false;
+      document.getElementById('mreject').innerText='拒绝执行';
       dangerConfirm=d.confirm; dangerLeft=5; updateDangerBtn();
       clearInterval(dangerTimer);
       dangerTimer=setInterval(()=>{ dangerLeft--; if(dangerLeft<=0) clearInterval(dangerTimer); updateDangerBtn(); },1000);
     }else{
       dangerLeft=0;
+      document.getElementById('mreject').innerText='暂不处理';
       box.style.border=''; mt.style.color=''; ok.style.background='#07c160';
       document.getElementById('mcheckWrap').style.display='none';
       ok.disabled=false; ok.style.opacity='1';
@@ -391,6 +394,12 @@ document.getElementById('mok').onclick=async()=>{
  if(dangerTimer){ clearInterval(dangerTimer); dangerTimer=null; }
  dangerLeft=0;
  await fetch('/instruct/ack',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:shownId})});
+ document.getElementById('mask').style.display='none';
+};
+document.getElementById('mreject').onclick=async()=>{
+ if(dangerTimer){ clearInterval(dangerTimer); dangerTimer=null; }
+ dangerLeft=0;
+ await fetch('/instruct/reject',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:shownId})});
  document.getElementById('mask').style.display='none';
 };
 poll();
@@ -487,7 +496,7 @@ poll();
 		instructMu.Lock()
 		defer instructMu.Unlock()
 		now := time.Now()
-		writeJSON(w, map[string]any{"id": instructID, "title": instructTitle, "body": instructBody, "confirm": instructConfirm, "acked": instructAckedLocked(now), "danger": instructDanger, "expired": instructExpiredLocked(now), "consumed": instructConsumed})
+		writeJSON(w, map[string]any{"id": instructID, "title": instructTitle, "body": instructBody, "confirm": instructConfirm, "acked": instructAckedLocked(now), "danger": instructDanger, "expired": instructExpiredLocked(now), "consumed": instructConsumed, "rejected": instructRejectedLocked()})
 	})
 	mux.HandleFunc("/instruct/ack", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -498,6 +507,12 @@ poll();
 			ID int `json:"id"`
 		}
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&ackReq)
+		// 已拒绝的弹窗不能再确认（ackInstruct 在 phone.go 不查拒绝
+		// 状态，本地 UI 是唯一确认入口，在这里 fail closed）。
+		if instructIsRejected(ackReq.ID) {
+			writeJSON(w, map[string]any{"ok": false, "error": "您已拒绝该操作，如需继续请联系客服重新发送确认弹窗", "rejected": true})
+			return
+		}
 		title, ok := ackInstruct(ackReq.ID)
 		if !ok {
 			writeJSON(w, map[string]any{"ok": false, "error": "确认已过期或已使用，请联系客服重新发送"})
@@ -505,6 +520,23 @@ poll();
 		}
 		addOp("您已确认：" + title)
 		writeJSON(w, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/instruct/reject", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var rejReq struct {
+			ID int `json:"id"`
+		}
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&rejReq)
+		title, ok := rejectInstruct(rejReq.ID)
+		if !ok {
+			writeJSON(w, map[string]any{"ok": false, "error": "该弹窗已失效，无法拒绝，请联系客服"})
+			return
+		}
+		addOp("您已拒绝：" + title)
+		writeJSON(w, map[string]any{"ok": true, "rejected": true})
 	})
 	mux.HandleFunc("/activate", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
