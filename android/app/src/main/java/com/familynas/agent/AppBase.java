@@ -190,11 +190,8 @@ abstract class AppBase extends Activity {
     /** Activity 已销毁后丢弃所有 handler 回调，避免对已销毁界面弹框/更新 View。 */
     protected volatile boolean destroyed;
     protected final Handler handler = new Handler(Looper.getMainLooper()) {
-        @Override public boolean post(Runnable r) {
-            return !destroyed && super.post(r);
-        }
-        @Override public boolean postDelayed(Runnable r, long delayMillis) {
-            return !destroyed && super.postDelayed(r, delayMillis);
+        @Override public void handleMessage(android.os.Message msg) {
+            if (!destroyed) super.handleMessage(msg);
         }
     };
     protected final ExecutorService io = Executors.newCachedThreadPool();

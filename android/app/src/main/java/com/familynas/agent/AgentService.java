@@ -169,7 +169,7 @@ public class AgentService extends Service {
             pb.redirectOutput(new File(getFilesDir(), "agent.log"));
             Process p = pb.start();
             process = p;
-            writePidFile((int) p.pid());
+            writePidFile(processPid(p));
             // 进程秒退（如架构不匹配 exec format error）时记录原因并同步通知，
             // 界面/通知据此报错而不是一直“正在启动/运行中”
             new Thread(() -> {
@@ -180,7 +180,7 @@ public class AgentService extends Service {
                         unexpected = process == p && !stopping;
                         if (process == p) {
                             process = null;
-                            clearPidFile((int) p.pid());
+                            clearPidFile(processPid(p));
                         }
                     }
                     if (unexpected) {
@@ -228,6 +228,17 @@ public class AgentService extends Service {
                 failAndStop();
             }
         }, "agent-adopted-watcher").start();
+    }
+
+    /** Android 的 Process 没有 pid()（Java 9 API），反射读内部 pid 字段。 */
+    private static int processPid(Process p) {
+        try {
+            java.lang.reflect.Field f = p.getClass().getDeclaredField("pid");
+            f.setAccessible(true);
+            return f.getInt(p);
+        } catch (Exception e) {
+            return 0;
+        }
     }
 
     private File pidFile() {
@@ -297,7 +308,7 @@ public class AgentService extends Service {
         Process p = process;
         process = null;
         if (p != null) {
-            clearPidFile((int) p.pid());
+            clearPidFile(processPid(p));
             p.destroy();
         }
         int pid = adoptedPid;
