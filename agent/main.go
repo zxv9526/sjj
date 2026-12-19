@@ -377,6 +377,7 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !remoteIsEnabled() {
+		auditExec(req.Cmd, -1, true, "blocked_paused")
 		addOp("客服尝试远程操作，已被您暂停")
 		writeJSON(w, map[string]any{"error": "remote control paused by customer"})
 		return
@@ -392,6 +393,7 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 	case execSem <- struct{}{}:
 		defer func() { <-execSem }()
 	default:
+		auditExec(req.Cmd, -1, true, "blocked_concurrency")
 		writeJSON(w, map[string]any{"error": "too many concurrent exec"})
 		return
 	}
@@ -403,13 +405,20 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 	// 暂停竞态：remoteContext 已保证暂停后 ctx 必取消，这里在真正
 	// 启动进程前再确认一次，暂停状态下绝不启动新命令。
 	if ctx.Err() != nil || !remoteIsEnabled() {
+		auditExec(req.Cmd, -1, true, "blocked_paused")
 		addOp("客服尝试远程操作，已被您暂停")
 		writeJSON(w, map[string]any{"error": "remote control paused by customer"})
 		return
 	}
 	if destructiveCommand(req.Cmd) != "" {
+		auditExec(req.Cmd, -1, true, "blocked_destructive")
 		addOp("客服尝试执行危险命令，已被系统拦截")
 		writeJSON(w, map[string]any{"error": "destructive command blocked: use structured install/flash flow with customer confirmation"})
+		return
+	}
+	if err := ensureExecAuditWritable(); err != nil {
+		log.Printf("exec refused: audit log not writable: %v", err)
+		writeJSON(w, map[string]any{"error": "exec audit log not writable, refusing to execute unaudited command"})
 		return
 	}
 	addOp("客服执行了远程命令")
@@ -433,6 +442,7 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 	// Unix 进程组），超时、客户暂停、请求断开都走同一条杀树路径。
 	tree, err := startCmdTree(cmd)
 	if err != nil {
+		auditExec(req.Cmd, -1, false, "start_error")
 		writeJSON(w, map[string]any{"output": "", "error": err.Error()})
 		return
 	}
@@ -446,11 +456,115 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 		out = append(out, []byte("\n...(output truncated)")...)
 	}
 	resp := map[string]any{"output": string(out)}
+	exitCode := -1
+	if cmd.ProcessState != nil {
+		exitCode = cmd.ProcessState.ExitCode()
+		resp["exit_code"] = exitCode
+	}
+	outcome := "executed"
 	if err != nil {
 		resp["error"] = err.Error()
+		outcome = "executed_error"
+		if ctx.Err() == context.DeadlineExceeded {
+			outcome = "timeout"
+		} else if rctx.Err() != nil {
+			outcome = "cancelled"
+		}
 	}
+	auditExec(req.Cmd, exitCode, false, outcome)
 	log.Printf("exec: %d bytes output", len(out))
 	writeJSON(w, resp)
+}
+
+// ---- exec 审计落盘 ----
+// 追加写 state 目录 exec-audit.log（JSON 行，0600，5MB 轮转一份 .1）：
+// 只记时间/命令 SHA256/命令长度/退出码/是否拦截/结果类别，
+// 绝不记命令原文与任何令牌（命令里可能带机密）。审计文件不可写时
+// 拒绝执行新命令（fail closed），不做无审计的远程执行。
+var (
+	execAuditMu   sync.Mutex
+	execAuditPath string
+)
+
+func setExecAuditDir(dir string) {
+	if dir == "" {
+		return
+	}
+	execAuditMu.Lock()
+	execAuditPath = filepath.Join(dir, "exec-audit.log")
+	execAuditMu.Unlock()
+}
+
+// execAuditFileLocked 调用方须持有 execAuditMu；未设 state 目录时
+// 退到 exe 同目录。
+func execAuditFileLocked() string {
+	if execAuditPath != "" {
+		return execAuditPath
+	}
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), "exec-audit.log")
+	}
+	return ""
+}
+
+func ensureExecAuditWritable() error {
+	execAuditMu.Lock()
+	defer execAuditMu.Unlock()
+	p := execAuditFileLocked()
+	if p == "" {
+		return fmt.Errorf("exec audit path unavailable")
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// auditExec 追加一条审计记录；exitCode=-1 表示未执行（被拦截/启动失败）。
+func auditExec(cmd string, exitCode int, blocked bool, outcome string) {
+	sum := sha256.Sum256([]byte(cmd))
+	rec := map[string]any{
+		"time":       time.Now().Format(time.RFC3339),
+		"cmd_sha256": hex.EncodeToString(sum[:]),
+		"cmd_len":    len(cmd),
+		"exit_code":  exitCode,
+		"blocked":    blocked,
+		"outcome":    outcome,
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	execAuditMu.Lock()
+	defer execAuditMu.Unlock()
+	p := execAuditFileLocked()
+	if p == "" {
+		log.Printf("exec audit: no audit path")
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		log.Printf("exec audit mkdir failed: %v", err)
+		return
+	}
+	if st, err := os.Stat(p); err == nil && st.Size() >= maxLogBytes {
+		backup := p + ".1"
+		os.Remove(backup)
+		os.Rename(p, backup)
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		log.Printf("exec audit open failed: %v", err)
+		return
+	}
+	defer f.Close()
+	_ = os.Chmod(p, 0o600)
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		log.Printf("exec audit write failed: %v", err)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -668,6 +782,7 @@ func (w *rotatingLogWriter) Write(p []byte) (int, error) {
 }
 
 func setupLogFile(dir string) {
+	setExecAuditDir(dir)
 	os.MkdirAll(dir, 0o700)
 	p := filepath.Join(dir, "agent.log")
 	if st, err := os.Stat(p); err == nil && st.Size() >= maxLogBytes {
