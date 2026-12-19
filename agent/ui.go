@@ -161,6 +161,12 @@ func uiGuard(next http.Handler) http.Handler {
 		// 本地 UI 鉴权：本机其他进程/用户无令牌不能读配对码、ack danger
 		// 或改配置。令牌每进程随机生成、写状态目录 ui-token(0600)；
 		// 浏览器由程序带 ?t= 打开后种 HttpOnly cookie，APK 读令牌文件带头。
+		// /healthz 无机密（只报 ok/已入网/尾网 IP），供 firstboot/
+		// health-check 脚本裸 curl 探活，免 UI 令牌；Host 校验仍生效。
+		if r.URL.Path == "/healthz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if uiAuthToken != "" && !uiAuthed(r) {
 			if q := r.URL.Query().Get("t"); q != "" && constantTimeEqual(q, uiAuthToken) {
 				http.SetCookie(w, &http.Cookie{Name: "ui_token", Value: uiAuthToken,
@@ -441,6 +447,7 @@ document.getElementById('mreject').onclick=async()=>{
 poll();
 </script></body></html>`, displayVersion(), snap.NeedActivation)
 	})
+	mux.HandleFunc("/healthz", handleHealthz)
 	mux.HandleFunc("/uistatus", func(w http.ResponseWriter, r *http.Request) {
 		go refreshPeers()
 		snap := snapshotUI()
@@ -613,7 +620,7 @@ poll();
 		}
 		cfg := currentConfig()
 		cfg.RemoteAssist = &req.Enabled
-		if err := saveTailscaleConfig(cfg); err != nil {
+		if err := saveTailscaleConfigLocal(cfg); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": "保存失败：" + err.Error()})
 			return
 		}
@@ -712,4 +719,15 @@ func saveAdminConfig(input, control string) string {
 		triggerConfigReload()
 	}
 	return ""
+}
+
+// handleHealthz 无机密探活：只回 ok/已入网/尾网 IP，不含令牌，
+// 供 firstboot/health-check 脚本裸 curl（uiGuard 对它免 UI 令牌）。
+func handleHealthz(w http.ResponseWriter, r *http.Request) {
+	snap := snapshotUI()
+	ip := ""
+	if snap.IPs != "" {
+		ip = strings.TrimSpace(strings.Split(snap.IPs, ",")[0])
+	}
+	writeJSON(w, map[string]any{"ok": true, "connected": snap.Status == "已连接成功！" && ip != "", "tailnet_ip": ip})
 }

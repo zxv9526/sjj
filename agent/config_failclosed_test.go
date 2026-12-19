@@ -142,14 +142,19 @@ func TestReloadConfigCorruptPausesAndRecovers(t *testing.T) {
 	if !remoteIsEnabled() {
 		t.Fatal("saving repaired config did not keep remote enabled")
 	}
-	// 再次改坏后，外部修复为合法文件应按文件内容恢复。
+	// 再次改坏后，外部修复为合法文件也不能恢复（防洗暂停），
+	// 只能本地 UI 恢复。
 	writeConfig(t, dir, "{corrupt again")
 	if !reloadTailscaleConfig() || remoteIsEnabled() {
 		t.Fatal("second corruption did not pause remote")
 	}
 	writeConfig(t, dir, `{"remote_assist":true}`)
-	if !reloadTailscaleConfig() || !remoteIsEnabled() {
-		t.Fatal("repaired config did not re-enable remote")
+	reloadTailscaleConfig()
+	if remoteIsEnabled() {
+		t.Fatal("external repair washed away fail-closed pause")
+	}
+	if !toggleRemote() {
+		t.Fatal("local UI toggle should resume")
 	}
 }
 
@@ -173,8 +178,9 @@ func TestReloadConfigDeletedAfterSeenPauses(t *testing.T) {
 		t.Fatal("still-missing config re-triggered reload")
 	}
 	writeConfig(t, dir, `{}`)
-	if !reloadTailscaleConfig() || !remoteIsEnabled() {
-		t.Fatal("restored config did not re-enable remote")
+	reloadTailscaleConfig()
+	if remoteIsEnabled() {
+		t.Fatal("restoring config file washed away pause; resume is local UI only")
 	}
 }
 
@@ -221,7 +227,7 @@ func TestSaveConfigPausePersists(t *testing.T) {
 		t.Fatal("pause not restored after restart")
 	}
 	enabled := true
-	if err := saveTailscaleConfig(tailscaleConfig{RemoteAssist: &enabled}); err != nil {
+	if err := saveTailscaleConfigLocal(tailscaleConfig{RemoteAssist: &enabled}); err != nil {
 		t.Fatal(err)
 	}
 	setRemoteEnabled(false)

@@ -90,6 +90,7 @@ func setRemoteEnabled(on bool) {
 		atomic.StoreInt32(&remoteEnabled, 1)
 	} else {
 		atomic.StoreInt32(&remoteEnabled, 0)
+		revokeDangerOnPause()
 		cancelRemoteOps()
 		cancelDownloadByPause()
 	}
@@ -104,6 +105,7 @@ func toggleRemote() bool {
 		}
 		if atomic.CompareAndSwapInt32(&remoteEnabled, cur, next) {
 			if next == 0 {
+				revokeDangerOnPause()
 				cancelRemoteOps()
 				cancelDownloadByPause()
 			}

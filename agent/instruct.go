@@ -176,3 +176,16 @@ func instructStatusFields() map[string]any {
 		"state": state,
 	}
 }
+
+// revokeDangerOnPause 客户暂停远程即撤销已确认未消费的 danger：
+// 恢复后客服必须重新推送、客户重新确认，不能拿暂停前的确认办事。
+func revokeDangerOnPause() {
+	instructMu.Lock()
+	defer instructMu.Unlock()
+	if instructDanger && instructAcked && !instructConsumed {
+		instructAcked = false
+		instructAckedAt = time.Time{}
+		instructRejected = true
+		instructRejectedAt = time.Now()
+	}
+}
