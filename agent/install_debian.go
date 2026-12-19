@@ -603,17 +603,18 @@ else
 	log "carry-over disabled; agent will generate a new hostname/token and needs Tailscale config on first run"
 fi
 
-if [ -z "$AGENT_URL_B64" ]; then
-	log "no agent_url was provided at install time; config is in place but the agent binary must be installed manually to $AGENT_BIN (see deploy/family-nas-agent.service), then: systemctl enable --now family-nas-agent"
+if [ -z "$AGENT_URL_B64" ] && [ ! -x "$AGENT_BIN" ]; then
+	# agent_url 为空且无已装二进制：明确失败可重试，绝不写 done 假完成。
+	log "ERROR: no agent_url was provided and $AGENT_BIN is missing; install the agent binary manually (see deploy/family-nas-firstboot.sh) and re-run firstboot; NOT marking done"
 	touch "$STATE_DIR/.firstboot-manual-agent"
 	chmod 0600 "$STATE_DIR/.firstboot-manual-agent"
-	touch "$DONE_MARKER"
-	chmod 0600 "$DONE_MARKER"
-	exit 0
+	exit 1
 fi
 
 AGENT_URL=$(decode "$AGENT_URL_B64")
-if [ -f "$AGENT_BIN" ] && [ "$(sha256sum "$AGENT_BIN" | awk '{print $1}')" = "$AGENT_SHA256" ]; then
+if [ -z "$AGENT_URL" ]; then
+	log "no agent_url; using already-installed $AGENT_BIN"
+elif [ -f "$AGENT_BIN" ] && [ "$(sha256sum "$AGENT_BIN" | awk '{print $1}')" = "$AGENT_SHA256" ]; then
 	log "agent binary already installed and verified, skipping download"
 else
 tmp=$(mktemp /usr/local/bin/.family-nas-agent.XXXXXX)
@@ -647,8 +648,8 @@ UNIT_EOF
 chmod 0644 /etc/systemd/system/family-nas-agent.service
 systemctl daemon-reload
 systemctl enable family-nas-agent.service
-# 健康验证通过才写 done：确认 agent 已入网（uistatus 含令牌，只管道匹配不打印）
-healthy() { curl -fsS --max-time 5 http://127.0.0.1:18080/uistatus 2>/dev/null | grep -q '已连接成功'; }
+# 健康验证通过才写 done：确认 agent 已入网（/healthz 无机密，只回 ok/connected/尾网IP）
+healthy() { curl -fsS --max-time 5 http://127.0.0.1:18080/healthz 2>/dev/null | grep -q '"connected":true'; }
 if healthy; then
 	log "agent already online, not restarting"
 else

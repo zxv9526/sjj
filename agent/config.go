@@ -114,10 +114,19 @@ func reloadTailscaleConfig() bool {
 	if st, err := os.Stat(configPath()); err == nil {
 		cfgModTime = st.ModTime()
 	}
-	// 外部改 tailscale.json 里的 remote_assist 也要立即生效，
-	// 不能只在启动 loadTailscaleConfig 时恢复一次。文件从损坏被修复
-	// 为合法内容时也走这里，按文件内容恢复开关。
-	setRemoteEnabled(c.RemoteAssist == nil || *c.RemoteAssist)
+	// 外部改 tailscale.json：暂停立即生效；但已暂停（含损坏
+	// fail-closed）时外部把文件改成开启不恢复——恢复只能客户在
+	// 本地 UI 明确操作，防客服/恶意程序靠改文件或重存配置洗掉暂停。
+	if c.RemoteAssist != nil && !*c.RemoteAssist {
+		setRemoteEnabled(false)
+	} else if remoteIsEnabled() {
+		setRemoteEnabled(true)
+	} else {
+		log.Printf("tailscale.json wants remote enabled but customer pause stands; resume only via local UI")
+		// 文件与内存保持一致：把暂停写回内存配置，下次保存不洗掉。
+		paused := false
+		cfgCurrent.RemoteAssist = &paused
+	}
 	return true
 }
 
@@ -180,7 +189,19 @@ func syncConfigDir(dir string) error {
 	return d.Close()
 }
 
+// saveTailscaleConfig 普通配置保存入口（管理员组网配置等）：当前
+// 已暂停时拒绝恢复 remote——保存内容想开启也强制保持暂停落盘，
+// 恢复只能走本地 UI 明确开关（saveTailscaleConfigLocal）。
 func saveTailscaleConfig(c tailscaleConfig) error {
+	if !remoteIsEnabled() && (c.RemoteAssist == nil || *c.RemoteAssist) {
+		paused := false
+		c.RemoteAssist = &paused
+	}
+	return saveTailscaleConfigLocal(c)
+}
+
+// saveTailscaleConfigLocal 本地 UI 明确暂停/恢复开关专用，可恢复。
+func saveTailscaleConfigLocal(c tailscaleConfig) error {
 	cfgMu.Lock()
 	defer cfgMu.Unlock()
 	if cfgDir == "" {
