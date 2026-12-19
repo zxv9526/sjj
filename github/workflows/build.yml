@@ -1,7 +1,27 @@
 name: build
 on: [push, workflow_dispatch]
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: agent/go.mod}
+      - name: Vet and test agent
+        working-directory: agent
+        run: |
+          go vet -tags ts_omit_logtail ./...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet -tags ts_omit_logtail ./...
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go vet -tags ts_omit_logtail ./...
+          go test -tags ts_omit_logtail -count=1 -timeout 5m ./...
+      - name: Vet and test phone-root agent
+        working-directory: phone-root/agent
+        run: |
+          go vet -tags ts_omit_logtail ./...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet -tags ts_omit_logtail ./...
+          go test -tags ts_omit_logtail -count=1 -timeout 5m ./...
   binaries:
+    needs: check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +55,7 @@ jobs:
             phone-root-agent.exe
             phone-root-agent-windows.zip
   apk:
+    needs: check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

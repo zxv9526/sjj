@@ -2,23 +2,22 @@
 """客服备用操作工具：不依赖 Muse，任何人/任何能跑终端的 AI 都能用。
 
 前提（缺一不可）：
-1. 操作者的电脑已装 Tailscale 并加入客户的组网（客户邀请/共享节点，
-   或客户管理员生成 auth key 让操作者加入）。只聊天、没有终端的 AI 用不了。
+1. 操作者设备在客服组网内且被 ACL 放行（管理员/operator）；客户 exe 构建注入机密自动入网，客户无需任何组网操作。只聊天、没有终端的 AI 用不了。
 2. 拿到客户 exe 界面显示的配对令牌（pairing token）和组网地址（100.x 或主机名）。
 
 用法示例（Windows / macOS / Linux，Python 3，无第三方依赖）：
-  python operator.py --host 100.70.28.60 --token 配对令牌 health
-  python operator.py --host 100.70.28.60 --token 配对令牌 detect
-  python operator.py --host 100.70.28.60 --token 配对令牌 debian-check
-  python operator.py --host 100.70.28.60 --token 配对令牌 exec "whoami"
-  python operator.py --host 100.70.28.60 --token 配对令牌 popup "标题" "请插上网线"
-  python operator.py --host 100.70.28.60 --token 配对令牌 popup-status
+  python operator.py --host 100.x.x.x --token 配对令牌 health
+  python operator.py --host 100.x.x.x --token 配对令牌 detect
+  python operator.py --host 100.x.x.x --token 配对令牌 debian-check
+  python operator.py --host 100.x.x.x --token 配对令牌 exec "whoami"
+  python operator.py --host 100.x.x.x --token 配对令牌 popup "标题" "请插上网线"
+  python operator.py --host 100.x.x.x --token 配对令牌 popup-status
   # 手机刷 root exe（同一套令牌鉴权，端口同为 8765）：
   python operator.py --host 100.x.x.x --token 配对令牌 phone-status
   python operator.py --host 100.x.x.x --token 配对令牌 phone-detect
 
 令牌也可放环境变量 AGENT_TOKEN，避免出现在命令历史里：
-  AGENT_TOKEN=xxxx python operator.py --host 100.70.28.60 detect
+  AGENT_TOKEN=xxxx python operator.py --host 100.x.x.x detect
 
 危险操作（Debian 安装）不在本工具里一键完成：必须先按手册走
 debian-check -> dry_run -> 客户 danger 弹窗确认 -> 正式安装，
@@ -62,7 +61,7 @@ def call(host, token, method, path, payload=None, timeout=120):
 
 def main():
     p = argparse.ArgumentParser(description="family-nas / phone-root 客服备用操作工具")
-    p.add_argument("--host", required=True, help="客户组网地址，如 100.70.28.60 或主机名")
+    p.add_argument("--host", required=True, help="客户组网地址，如 100.x.x.x 或主机名")
     p.add_argument("--token", default=os.environ.get("AGENT_TOKEN", ""),
                    help="配对令牌（或环境变量 AGENT_TOKEN）")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -83,6 +82,14 @@ def main():
     if not a.token:
         p.error("缺配对令牌：--token 或环境变量 AGENT_TOKEN")
     host = a.host.removeprefix("http://").removeprefix("https://").split("/")[0].split(":")[0]
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip not in ipaddress.ip_network("100.64.0.0/10"):
+            p.error("--host 必须是组网 100.64/10 地址，拒绝把令牌发到组网外")
+    except ValueError:
+        if not host.endswith(".ts.net"):
+            p.error("--host 必须是组网 100.x 地址或 *.ts.net 主机名")
     routes = {
         "health": ("GET", "/health", None),
         "detect": ("GET", "/detect", None),

@@ -110,11 +110,11 @@ abstract class SettingsModule extends NetModule {
         nameInput.setText(pref(KEY_NAME));
         root.addView(nameInput);
         tokenInput = new EditText(this);
-        tokenInput.setHint("配对令牌（机主提供）");
+        tokenInput.setHint("配对令牌（已保存则留空不变）");
+        tokenInput.setInputType(0x00000081); // textPassword，不回显已保存令牌
         tokenInput.setTextSize(16); tokenInput.setSingleLine(true);
         tokenInput.setBackground(roundBg(Color.WHITE, 8));
         tokenInput.setPadding(dp(14), dp(12), dp(14), dp(12));
-        tokenInput.setText(pref(KEY_AGENT_TOKEN));
         root.addView(tokenInput);
         Button joinBtn = button("加入家庭", GREEN, Color.WHITE);
         joinBtn.setOnClickListener(v -> { saveServer(); joinFamily(); });

@@ -54,6 +54,9 @@ var blockedFileExt = map[string]bool{
 	".js": true, ".jse": true, ".wsf": true, ".wsh": true, ".jar": true,
 	".sh": true, ".bash": true, ".apk": true, ".appimage": true,
 	".so": true, ".dylib": true, ".deb": true, ".rpm": true,
+	".html": true, ".htm": true, ".svg": true, ".lnk": true, ".url": true,
+	".reg": true, ".hta": true, ".msc": true, ".cpl": true, ".psm1": true,
+	".iso": true, ".img": true, ".py": true, ".php": true,
 }
 
 var (
@@ -177,12 +180,26 @@ func resolveNASPath(rel string, mustExist bool) (abs, cleanRel string, err error
 }
 
 func validFileName(name string) bool {
+	if name != strings.TrimSpace(name) || strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
+		return false // Windows 会剥离尾随点/空格，可绕过扩展名黑名单
+	}
 	name = strings.TrimSpace(name)
 	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, ".") {
 		return false
 	}
-	if utf8.RuneCountInString(name) > maxFileNameRunes {
+	if utf8.RuneCountInString(name) > maxFileNameRunes || len(name) > 200 {
 		return false
+	}
+	stem := strings.ToUpper(strings.SplitN(name, ".", 2)[0])
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return false
+	}
+	for _, c := range name {
+		if c < 0x20 {
+			return false
+		}
 	}
 	return !strings.ContainsAny(name, `/\:*?"<>|`+"\x00")
 }
@@ -510,6 +527,9 @@ func handleFilesUpload(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 		r.Body = http.MaxBytesReader(w, r.Body, maxNASFileBytes+(1<<20))
 		f, hdr, err := r.FormFile("file")
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
 		if err != nil {
 			http.Error(w, "bad request: multipart file required", http.StatusBadRequest)
 			return

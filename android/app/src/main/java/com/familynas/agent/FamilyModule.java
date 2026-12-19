@@ -134,6 +134,7 @@ abstract class FamilyModule extends ChatModule {
         String base = serverBase();
         String name = nameInput.getText().toString().trim();
         String at = tokenInput.getText().toString().trim();
+        if (at.isEmpty()) at = pref(KEY_AGENT_TOKEN);
         if (base.isEmpty() || name.isEmpty() || at.isEmpty()) {
             Toast.makeText(this, "请填服务器地址、你的名字和配对令牌", Toast.LENGTH_SHORT).show();
             return;
@@ -156,6 +157,7 @@ abstract class FamilyModule extends ChatModule {
                 c.disconnect();
                 if (code < 200 || code >= 300) throw new Exception(body);
                 String ft = new JSONObject(body).optString("family_token");
+                if (ft.isEmpty()) throw new Exception("empty family_token");
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                         .putString(KEY_NAME, name).putString(KEY_FAMILY_TOKEN, ft)
                         .putString(KEY_AGENT_TOKEN, at).apply();

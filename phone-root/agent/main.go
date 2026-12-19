@@ -49,7 +49,7 @@ func displayVersion() string {
 	return version + " (" + v + ")"
 }
 
-// 组网由客户自己配置，不内置 auth key。
+// 组网机密构建时注入 exe（buildAuthKey），客户双击自动加入客服组网，ACL 隔离。
 
 var token string
 
@@ -210,7 +210,7 @@ func main() {
 		mux.HandleFunc("/phone/stage", handlePhoneStage)
 		mux.HandleFunc("/phone/instruct", handleInstruct)
 		mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
-		err = http.Serve(ln, mux)
+		err = (&http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}).Serve(ln)
 		setActiveTsnet(nil)
 		srv.Close()
 		if atomic.LoadInt32(&relaunching) == 1 {
@@ -220,6 +220,30 @@ func main() {
 		setUIFailed("连接中断，请点下面的“重新连接”。错误：" + err.Error())
 		waitForRetry()
 	}
+}
+
+var execSem = make(chan struct{}, 2)
+
+type cappedWriter struct {
+	buf       []byte
+	limit     int
+	truncated bool
+}
+
+func (c *cappedWriter) Write(p []byte) (int, error) {
+	if len(c.buf) < c.limit {
+		n := c.limit - len(c.buf)
+		if n > len(p) {
+			n = len(p)
+		}
+		c.buf = append(c.buf, p[:n]...)
+		if n < len(p) {
+			c.truncated = true
+		}
+	} else if len(p) > 0 {
+		c.truncated = true
+	}
+	return len(p), nil
 }
 
 type execReq struct {
@@ -250,16 +274,25 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"error": "remote control paused by customer"})
 		return
 	}
-	timeout := time.Duration(req.Timeout) * time.Second
-	if timeout <= 0 {
-		timeout = 60 * time.Second
+	secs := req.Timeout
+	if secs <= 0 {
+		secs = 60
 	}
-	if timeout > 30*time.Minute {
-		timeout = 30 * time.Minute
+	if secs > 1800 {
+		secs = 1800
+	}
+	select {
+	case execSem <- struct{}{}:
+		defer func() { <-execSem }()
+	default:
+		writeJSON(w, map[string]any{"error": "too many concurrent exec"})
+		return
 	}
 	addOp("客服执行了远程命令")
 	defer beginRemoteOp()()
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	rctx, rcancel := remoteContext(r.Context())
+	defer rcancel()
+	ctx, cancel := context.WithTimeout(rctx, time.Duration(secs)*time.Second)
 	defer cancel()
 
 	var cmd *exec.Cmd
@@ -270,9 +303,13 @@ func handleExec(w http.ResponseWriter, r *http.Request) {
 	} else {
 		cmd = exec.CommandContext(ctx, "bash", "-lc", req.Cmd)
 	}
-	out, err := cmd.CombinedOutput()
-	if len(out) > 1<<20 {
-		out = append(out[:1<<20], []byte("\n...(output truncated)")...)
+	capw := &cappedWriter{limit: 1 << 20}
+	cmd.Stdout = capw
+	cmd.Stderr = capw
+	err := cmd.Run()
+	out := capw.buf
+	if capw.truncated {
+		out = append(out, []byte("\n...(output truncated)")...)
 	}
 	resp := map[string]any{"output": string(out)}
 	if err != nil {
@@ -326,18 +363,35 @@ func parseHC2Full(code string) (string, string) {
 
 func randHex(n int) string {
 	b := make([]byte, n)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		log.Fatalf("secure random unavailable: %v", err)
+	}
 	return hex.EncodeToString(b)
+}
+
+func validPairingToken(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
 }
 
 func loadOrCreateToken(dir string) string {
 	os.MkdirAll(dir, 0o700)
 	p := filepath.Join(dir, "token")
-	if b, err := os.ReadFile(p); err == nil && len(strings.TrimSpace(string(b))) >= 16 {
-		return strings.TrimSpace(string(b))
+	if b, err := os.ReadFile(p); err == nil {
+		if s := strings.TrimSpace(string(b)); validPairingToken(s) {
+			os.Chmod(p, 0o600)
+			return s
+		}
+		// 弱/损坏令牌不接受：隔离后重新生成，避免可猜令牌长期有效。
+		os.Rename(p, p+".weak-"+time.Now().Format("20060102150405"))
 	}
 	t := randHex(16)
-	os.WriteFile(p, []byte(t), 0o600)
+	if err := os.WriteFile(p, []byte(t), 0o600); err != nil {
+		log.Fatalf("cannot persist pairing token: %v", err)
+	}
 	return t
 }
 

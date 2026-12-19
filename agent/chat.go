@@ -97,33 +97,66 @@ func loadChatLocked() *chatStore {
 		return chatCache
 	}
 	st := &chatStore{NextID: 1}
-	if b, err := os.ReadFile(chatPath()); err == nil {
-		_ = json.Unmarshal(b, st)
-		if st.NextID <= 0 {
-			st.NextID = int64(len(st.Messages)) + 1
+	b, err := os.ReadFile(chatPath())
+	if err == nil {
+		if uerr := json.Unmarshal(b, st); uerr != nil {
+			// 损坏文件隔离保留，优先恢复上一份好备份，绝不静默空库覆盖。
+			quarantine := chatPath() + ".corrupt-" + time.Now().Format("20060102150405")
+			_ = os.Rename(chatPath(), quarantine)
+			st = &chatStore{NextID: 1}
+			if bb, berr := os.ReadFile(chatPath() + ".bak"); berr == nil {
+				_ = json.Unmarshal(bb, st)
+			}
+		}
+		var maxID int64
+		for _, m := range st.Messages {
+			if m.ID > maxID {
+				maxID = m.ID
+			}
+		}
+		if st.NextID <= maxID {
+			st.NextID = maxID + 1
 		}
 	}
 	chatCache = st
 	return st
 }
 
-func saveChatLocked(st *chatStore) {
+func saveChatLocked(st *chatStore) error {
 	if len(st.Messages) > maxChatMessages {
 		st.Messages = st.Messages[len(st.Messages)-maxChatMessages:]
 	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
 	tmp := chatPath() + ".tmp"
-	if os.WriteFile(tmp, b, 0o600) == nil {
-		_ = os.Rename(tmp, chatPath())
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
 	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if old, err := os.ReadFile(chatPath()); err == nil {
+		_ = os.WriteFile(chatPath()+".bak", old, 0o600)
+	}
+	return os.Rename(tmp, chatPath())
 }
 
 func randToken() string {
 	b := make([]byte, 16)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		panic("secure random unavailable: " + err.Error())
+	}
 	return hex.EncodeToString(b)
 }
 
@@ -350,8 +383,11 @@ func sanitizeMediaName(name string) string {
 		return "file"
 	}
 	if r := []rune(name); len(r) > 120 {
-		ext := filepath.Ext(name)
-		name = string(r[:120-len([]rune(ext))]) + ext
+		ext := []rune(filepath.Ext(name))
+		if len(ext) > 20 {
+			ext = ext[:20]
+		}
+		name = string(r[:120-len(ext)]) + string(ext)
 	}
 	return name
 }
@@ -373,6 +409,9 @@ func handleChatMedia(w http.ResponseWriter, r *http.Request) {
 	var name, declaredType string
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 		f, hdr, err := r.FormFile("file")
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
 		if err != nil {
 			http.Error(w, "bad request: multipart file required", http.StatusBadRequest)
 			return

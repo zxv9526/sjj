@@ -280,7 +280,7 @@ func lanIPs() []string {
 				ip = v.IP
 			}
 			ip4 := ip.To4()
-			if ip4 == nil || !ip4.IsPrivate() {
+			if ip4 == nil || !isPrivateSourceIP(ip4) {
 				continue
 			}
 			s := ip4.String()
@@ -482,7 +482,17 @@ func isPrivateSourceIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	return ip.IsPrivate() || ip.IsLoopback()
+	if ip.IsLoopback() {
+		return true
+	}
+	// 显式 RFC1918 + IPv6 ULA；net.IP.IsPrivate 含 100.64/10 CGNAT（Tailscale），必须排除。
+	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"} {
+		_, n, _ := net.ParseCIDR(cidr)
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // remoteAddrIP 从 RemoteAddr 取来源 IP。只认 TCP 连接的真实对端，

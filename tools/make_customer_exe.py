@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""生成客户专属 exe：把 HC2 激活码嵌进 exe 尾部，客户双击即可，不用复制粘贴。
+"""已下线：组网机密改为构建时注入 exe（TS_AUTHKEY），不再用 HC2 尾部嵌入。
+保留仅供考古，默认拒绝运行，加 --force-legacy 才执行旧逻辑。
+生成客户专属 exe：把 HC2 激活码嵌进 exe 尾部，客户双击即可，不用复制粘贴。
 
 用法:
   python3 make_customer_exe.py family-nas-agent.exe "HC2:..." 客户名.exe
@@ -37,6 +39,11 @@ def pack_phone_root_zip(src_exe, dst_exe):
 
 
 def main():
+    import sys as _sys
+    if '--force-legacy' not in _sys.argv:
+        print('已下线：机密构建注入 exe，不再生成 HC2 专属 exe。确需旧流程加 --force-legacy')
+        return
+    _sys.argv.remove('--force-legacy')
     if len(sys.argv) not in (4, 5):
         print(__doc__)
         sys.exit(1)

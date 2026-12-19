@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -156,6 +157,15 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	serial := ready[0]
+	backupBindMu.Lock()
+	if lastDetectSerial != "" && lastDetectSerial != serial {
+		backupBind = nil
+		flashMu.Lock()
+		flashSt.BackupVerified = false
+		flashMu.Unlock()
+	}
+	lastDetectSerial = serial
+	backupBindMu.Unlock()
 	state = "device"
 	allProps := parseBulkGetprop(runTool(adb, "-s", serial, "shell", "getprop"))
 	props := map[string]string{}
@@ -175,7 +185,11 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 			props[k] = runTool(adb, "-s", serial, "shell", "getprop", k)
 		}
 	}
-	updateFlashStage("detect", "done", strings.TrimSpace(props["ro.product.model"]+" ("+props["ro.product.device"]+")"))
+	if strings.TrimSpace(props["ro.product.device"]) == "" && strings.TrimSpace(props["ro.build.fingerprint"]) == "" {
+		updateFlashStage("detect", "blocked", "手机属性读取失败，请重新插拔并授权 USB 调试")
+	} else {
+		updateFlashStage("detect", "done", strings.TrimSpace(props["ro.product.model"]+" ("+props["ro.product.device"]+")"))
+	}
 	writeJSON(w, map[string]any{"adb_state": state, "serial": serial, "props": props, "adb_devices": devices, "adb_device_list": list})
 }
 
@@ -431,8 +445,14 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 	if len(partitions) == 0 {
 		partitions = []string{"boot", "init_boot", "vbmeta"}
 	}
+	clearBackupBinding() // 任何一次新校验（含早期失败）都先作废旧结果
 	for i := range partitions {
 		partitions[i] = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(partitions[i])), ".img")
+	}
+	if err := validateBackupPartitions(partitions); err != nil {
+		markBackupVerified(false, "备份校验清单不合规")
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "partitions": partitions})
+		return
 	}
 	if dir == "" {
 		if exe, err := os.Executable(); err == nil {
@@ -545,6 +565,18 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	ok := len(missing) == 0 && len(invalid) == 0
 	if ok {
+		hashes := map[string]string{}
+		for part, e := range files {
+			if m, isMap := e.(map[string]any); isMap {
+				if h, isStr := m["sha256"].(string); isStr {
+					hashes[part] = h
+				}
+			}
+		}
+		backupBindMu.Lock()
+		backupBind = &backupBinding{Device: device, Serial: serial, Dir: target,
+			Partitions: append([]string{}, partitions...), Hashes: hashes, VerifiedAt: time.Now()}
+		backupBindMu.Unlock()
 		markBackupVerified(true, "原厂分区校验通过（"+strings.Join(partitions, "、")+"）")
 	} else {
 		markBackupVerified(false, "原厂分区备份不完整")
@@ -587,9 +619,15 @@ func verifyPartitionImage(part, path string) map[string]any {
 	head := make([]byte, 8)
 	n, _ := io.ReadFull(f, head)
 	head = head[:n]
-	f.Seek(0, io.SeekStart)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		entry["error"] = err.Error()
+		return entry
+	}
 	h := sha256.New()
-	io.Copy(h, f)
+	if _, err := io.Copy(h, f); err != nil {
+		entry["error"] = err.Error()
+		return entry
+	}
 	entry["sha256"] = hex.EncodeToString(h.Sum(nil))
 	base := strings.TrimSuffix(part, "_a")
 	base = strings.TrimSuffix(base, "_b")
@@ -657,9 +695,21 @@ type flashStageState struct {
 	UpdatedAt      string `json:"updated_at,omitempty"`
 }
 
+type backupBinding struct {
+	Device     string
+	Serial     string
+	Dir        string
+	Partitions []string
+	Hashes     map[string]string
+	VerifiedAt time.Time
+}
+
 var (
-	flashMu sync.Mutex
-	flashSt = flashStageState{
+	backupBindMu     sync.Mutex
+	backupBind       *backupBinding
+	lastDetectSerial string
+	flashMu          sync.Mutex
+	flashSt          = flashStageState{
 		Step:       "detect",
 		StepNum:    1,
 		TotalSteps: len(flashSteps),
@@ -697,6 +747,46 @@ func updateFlashStage(step, status, detail string) {
 	flashSt.Detail = detail
 	flashSt.UpdatedAt = time.Now().Format("15:04:05")
 	flashMu.Unlock()
+}
+
+func clearBackupBinding() {
+	backupBindMu.Lock()
+	backupBind = nil
+	backupBindMu.Unlock()
+	flashMu.Lock()
+	flashSt.BackupVerified = false
+	flashMu.Unlock()
+}
+
+func backupBindingValid() bool {
+	backupBindMu.Lock()
+	defer backupBindMu.Unlock()
+	return backupBind != nil && time.Since(backupBind.VerifiedAt) < 2*time.Hour
+}
+
+var requiredBackupPartitions = []string{"boot", "init_boot", "vbmeta"}
+var knownBackupPartitions = map[string]bool{
+	"boot": true, "init_boot": true, "vendor_boot": true, "vbmeta": true,
+	"dtbo": true, "recovery": true,
+}
+
+func validateBackupPartitions(parts []string) error {
+	seen := map[string]bool{}
+	for _, part := range parts {
+		if !knownBackupPartitions[part] {
+			return fmt.Errorf("unknown partition %q", part)
+		}
+		if seen[part] {
+			return fmt.Errorf("duplicate partition %q", part)
+		}
+		seen[part] = true
+	}
+	for _, req := range requiredBackupPartitions {
+		if !seen[req] {
+			return fmt.Errorf("required partition %q missing from verify list", req)
+		}
+	}
+	return nil
 }
 
 func markBackupVerified(verified bool, detail string) {
@@ -750,7 +840,7 @@ func handlePhoneStage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	flashMu.Lock()
-	if def.Key == "flash" && !flashSt.BackupVerified {
+	if def.Key == "flash" && (!flashSt.BackupVerified || !backupBindingValid()) {
 		flashMu.Unlock()
 		writeJSON(w, map[string]any{
 			"ok":    false,

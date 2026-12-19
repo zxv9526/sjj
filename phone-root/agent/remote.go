@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
@@ -21,6 +22,34 @@ var remoteEnabled int32 = 1
 var activeRemoteOps int32
 
 func remoteIsEnabled() bool { return atomic.LoadInt32(&remoteEnabled) == 1 }
+
+// 暂停远程控制时统一取消正在运行的远程操作（exec 等）。
+var (
+	remoteCtxMu     sync.Mutex
+	remoteCtx       context.Context
+	remoteCtxCancel context.CancelFunc
+)
+
+func remoteContext(parent context.Context) (context.Context, context.CancelFunc) {
+	remoteCtxMu.Lock()
+	if remoteCtx == nil {
+		remoteCtx, remoteCtxCancel = context.WithCancel(context.Background())
+	}
+	base := remoteCtx
+	remoteCtxMu.Unlock()
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(base, cancel)
+	return ctx, func() { stop(); cancel() }
+}
+
+func cancelRemoteOps() {
+	remoteCtxMu.Lock()
+	if remoteCtxCancel != nil {
+		remoteCtxCancel()
+	}
+	remoteCtx, remoteCtxCancel = context.WithCancel(context.Background())
+	remoteCtxMu.Unlock()
+}
 
 func beginRemoteOp() func() {
 	atomic.AddInt32(&activeRemoteOps, 1)
@@ -76,6 +105,10 @@ func toggleRemote() bool {
 		}
 		if atomic.CompareAndSwapInt32(&remoteEnabled, cur, next) {
 			persistRemoteState(next == 1)
+			if next == 0 {
+				cancelRemoteOps()
+				cancelDownloadByPause()
+			}
 			return next == 1
 		}
 	}

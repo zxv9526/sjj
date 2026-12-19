@@ -161,6 +161,8 @@ public class MainActivity extends AiModule {
         super.onResume();
         polling = true;
         handler.post(poll);
+        handler.removeCallbacks(msgPollRunnable);
+        handler.postDelayed(msgPollRunnable, 500);
         refreshButtons();
     }
 
@@ -169,6 +171,7 @@ public class MainActivity extends AiModule {
         if (recording) finishRecording(true);
         polling = false;
         handler.removeCallbacks(poll);
+        handler.removeCallbacks(msgPollRunnable); // 后台不轮询，省电
         super.onPause();
     }
 
