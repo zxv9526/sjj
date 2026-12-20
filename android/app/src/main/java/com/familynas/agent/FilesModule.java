@@ -295,12 +295,14 @@ abstract class FilesModule extends FamilyModule {
                 handler.post(() -> {
                     filesLoading = false;
                     if (!isKnownServerBase(expectedBase)) return;
-                    filesStorageView.setText("连不上小主机：" + base);
+                    // 401/403 与断网分开说，不一律报“连不上”
+                    filesStorageView.setText(connErrorLabel(e));
                     filesStorageView.setTextColor(cDanger);
-                    filesCapView.setText("请确认小主机开机、手机与小主机在同一 WiFi，"
-                            + "或已通过组网连接；并已在设置页加入家庭。");
+                    filesCapView.setText(httpStatusOf(e) > 0
+                            ? "处理好后点“刷新”重试。"
+                            : "地址：" + base);
                     setFilesBar(0);
-                    showFilesEmpty("暂时连不上小主机，点“刷新”重试。");
+                    showFilesEmpty("暂时看不到文件，点“刷新”重试。");
                     filesRecentCard.setVisibility(View.GONE);
                 });
             }
@@ -417,7 +419,8 @@ abstract class FilesModule extends FamilyModule {
                 });
             } catch (Exception e) {
                 handler.post(() -> Toast.makeText(this,
-                        "搜索失败，请确认小主机在线", Toast.LENGTH_SHORT).show());
+                        "搜索失败：" + connErrorLabel(e),
+                        Toast.LENGTH_LONG).show());
             }
         });
     }

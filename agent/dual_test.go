@@ -61,7 +61,7 @@ func TestFindBootEntries(t *testing.T) {
 
 func TestSwitchPlanValid(t *testing.T) {
 	for _, target := range []string{"debian", "windows"} {
-		p := buildSwitchPlan(target, true)
+		p := buildSwitchPlan(target, true, "0002")
 		if err := p.validate(); err != nil {
 			t.Fatal(err)
 		}
@@ -69,7 +69,7 @@ func TestSwitchPlanValid(t *testing.T) {
 			t.Fatalf("bad plan %+v", p)
 		}
 	}
-	if buildSwitchPlan("debian", true).planID() == buildSwitchPlan("windows", true).planID() {
+	if buildSwitchPlan("debian", true, "{11111111-2222-3333-4444-555555555555}").planID() == buildSwitchPlan("windows", true, "0002").planID() {
 		t.Fatal("different targets must have different plan_id")
 	}
 }

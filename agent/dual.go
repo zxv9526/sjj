@@ -146,15 +146,21 @@ var (
 // BindingSHA256，plan_id 随之不同。执行时 reboot 与已确认 plan
 // 不一致即拒绝并回 required_plan，绝不拿只确认了“下次启动”的
 // 确认去立即重启（反之亦然）。
-func buildSwitchPlan(target string, reboot bool) *DangerPlan {
+// buildSwitchPlan entry 为预检实测到的实际引导项（GUID/编号），
+// 进 BindingSHA256 与 BootEntry 双重绑定：确认后引导项被删/被
+// 替换成另一个 GUID，plan_id 变化、旧确认自动失效，必须重新
+// 预检+重新确认，绝不拿旧确认切未经确认的引导项。
+func buildSwitchPlan(target string, reboot bool, entry string) *DangerPlan {
 	name := map[string]string{"debian": "Debian", "windows": "Windows"}[target]
-	sum := sha256.Sum256([]byte(fmt.Sprintf("system_switch|target=%s|reboot=%v", target, reboot)))
+	sum := sha256.Sum256([]byte(fmt.Sprintf("system_switch|target=%s|reboot=%v|boot_entry=%s",
+		target, reboot, strings.ToLower(entry))))
 	plan := &DangerPlan{
 		Op:            "system_switch",
 		Device:        "system:" + target,
 		Partition:     target,
 		Reversible:    true,
 		BindingSHA256: hex.EncodeToString(sum[:]),
+		BootEntry:     entry,
 	}
 	if reboot {
 		plan.EraseScope = "无擦除：设置下次启动进入 " + name + "（一次性）并立即重启，不改默认系统"
@@ -280,16 +286,37 @@ func parseEFIBootNext(out string) string {
 	return ""
 }
 
+// resolveSwitchBootEntry 正式执行/dry-run 前预检目标引导项真实
+// 存在并返回其 GUID/编号（只读枚举，不改启动项）。找不到即
+// 失败停住：调用方必须在消费 danger 确认之前调用，预检不过不
+// 烧客户确认，修好引导项后可带同一确认重试（但引导项变化会
+// 让 plan_id 变化，仍须重新确认，见 buildSwitchPlan）。
+func resolveSwitchBootEntry(ctx context.Context, target string) (string, error) {
+	switch {
+	case runtime.GOOS == "windows" && target == "debian":
+		return findDebianBootGUID(ctx)
+	case runtime.GOOS == "linux" && target == "windows":
+		return findWindowsBootNum(ctx)
+	}
+	return "", fmt.Errorf("当前系统 %s 不能切换到 %s", currentSystem(), target)
+}
+
 // setBootNext 设一次性下次启动并回读校验；只动 BootNext/
 // bootsequence，不动默认项。回读不到目标即报错（调用方审计），
 // 绝不把“命令没报错”当“已生效”报给 APK。
-func setBootNext(ctx context.Context, target string) error {
+func setBootNext(ctx context.Context, target, entry string) error {
+	// 写入前复核引导项仍是客户确认的那个：预检与写入之间引导
+	// 项被删/替换即停住，不写 BootNext、不猜新引导项。
+	cur, err := resolveSwitchBootEntry(ctx, target)
+	if err != nil {
+		return err
+	}
+	if entry == "" || !strings.EqualFold(cur, entry) {
+		return fmt.Errorf("目标引导项已变化（确认时 %s，当前 %s），已停止，未改启动项；请重新预检并重新确认", entry, cur)
+	}
 	switch {
 	case runtime.GOOS == "windows" && target == "debian":
-		guid, err := findDebianBootGUID(ctx)
-		if err != nil {
-			return err
-		}
+		guid := entry
 		out, err := runBootCmd(ctx, "bcdedit", "/bootsequence", guid)
 		if err != nil {
 			return fmt.Errorf("bcdedit /bootsequence 失败: %v %s", err, strings.TrimSpace(out))
@@ -305,10 +332,7 @@ func setBootNext(ctx context.Context, target string) error {
 		}
 		return fmt.Errorf("BootNext 回读校验失败：bootsequence 中未找到目标 %s，未确认已生效，已停止（未重启）", guid)
 	case runtime.GOOS == "linux" && target == "windows":
-		num, err := findWindowsBootNum(ctx)
-		if err != nil {
-			return err
-		}
+		num := entry
 		out, err := runBootCmd(ctx, "efibootmgr", "-n", num)
 		if err != nil {
 			return fmt.Errorf("efibootmgr -n 失败: %v %s", err, strings.TrimSpace(out))
@@ -466,6 +490,7 @@ func handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"current_system": currentSystem(),
 		"os":             runtime.GOOS,
+		"identity_ok":    identityOK(),
 	}
 	paused := !remoteIsEnabled()
 	resp["paused"] = paused
@@ -500,11 +525,12 @@ func handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleSystemSwitch POST /system/switch
-// {target, reboot, dry_run} → 回 required_plan（plan 绑定 target
-// 与 reboot，文案明说是否立即重启）；带 instruct_id/plan_id/
+// {target, reboot, dry_run} → 回 required_plan（plan 绑定 target、
+// reboot 与预检实测的实际引导项 GUID/编号，文案明说是否立即
+// 重启）；带 instruct_id/plan_id/
 // ack_nonce 正式执行（danger plan 本机确认后）。执行 reboot 必须
 // 与已确认 plan 一致，不一致拒绝并回 required_plan。权限预检、
-// 忙碌检查都在消费确认之前；执行挂 remoteContext/beginRemoteOp，
+// 引导项预检、忙碌检查都在消费确认之前；执行挂 remoteContext/beginRemoteOp，
 // 客户确认后暂停能中止（暂停发生在 BootNext 已设、重启前时不
 // 重启）。冷却 5 分钟（失败尝试也记冷却）、失败即停并审计。
 func handleSystemSwitch(w http.ResponseWriter, r *http.Request) {
@@ -541,34 +567,38 @@ func handleSystemSwitch(w http.ResponseWriter, r *http.Request) {
 			"current_system": currentSystem()})
 		return
 	}
-	plan := buildSwitchPlan(req.Target, req.Reboot)
-	if busy := switchBusy(false); busy != "" {
-		writeJSON(w, map[string]any{"ok": false, "error": busy,
-			"required_plan": plan, "plan_id": plan.planID()})
+	// 权限预检与引导项预检都在消费确认之前：权限不够/引导项不
+	// 存在不烧客户确认，修好后可带同一确认重试。plan 绑定预检
+	// 实测的实际 GUID/编号，引导项变化 plan_id 即变化。
+	permErr := switchPrivilegePrecheck(r.Context())
+	pctx, pcancel := remoteContext(r.Context())
+	entry, entryErr := resolveSwitchBootEntry(pctx, req.Target)
+	pcancel()
+	if entryErr != nil {
+		auditDanger("system_switch", "", "boot_entry_precheck_failed")
+		resp := map[string]any{"ok": false, "dry_run": req.DryRun,
+			"error": entryErr.Error(), "current_system": currentSystem(),
+			"target": req.Target, "reboot": req.Reboot,
+			"permission_ok": permErr == nil, "boot_entry_ok": false}
+		writeJSON(w, resp)
 		return
 	}
-	// 权限预检在消费确认之前：权限不够不烧客户确认。
-	permErr := switchPrivilegePrecheck(r.Context())
+	plan := buildSwitchPlan(req.Target, req.Reboot, entry)
+	if busy := switchBusy(false); busy != "" && !req.DryRun {
+		writeJSON(w, map[string]any{"ok": false, "error": busy,
+			"required_plan": plan, "plan_id": plan.planID(), "boot_entry": entry})
+		return
+	}
 	if req.DryRun {
-		// dry-run 只验引导项存在与权限，不消费确认、不改启动项。
-		rctx, rcancel := remoteContext(r.Context())
-		defer rcancel()
-		var err error
-		if runtime.GOOS == "windows" {
-			_, err = findDebianBootGUID(rctx)
-		} else if runtime.GOOS == "linux" {
-			_, err = findWindowsBootNum(rctx)
-		} else {
-			err = fmt.Errorf("当前系统 %s 不支持切换", currentSystem())
-		}
-		resp := map[string]any{"ok": err == nil && permErr == nil, "dry_run": true,
+		// dry-run 只验引导项存在与权限，不消费确认、不改启动项；
+		// 回的 required_plan 已绑定实际引导项，可原样推送确认。
+		resp := map[string]any{"ok": permErr == nil, "dry_run": true,
 			"required_plan": plan, "plan_id": plan.planID(),
+			"boot_entry": entry, "boot_entry_ok": true,
 			"current_system": currentSystem(), "target": req.Target,
 			"reboot": req.Reboot, "permission_ok": permErr == nil}
 		if permErr != nil {
 			resp["error"] = permErr.Error()
-		} else if err != nil {
-			resp["error"] = err.Error()
 		}
 		writeJSON(w, resp)
 		return
@@ -642,7 +672,7 @@ func handleSystemSwitch(w http.ResponseWriter, r *http.Request) {
 			"error": "remote control paused by customer（确认已消费、未改启动项，请恢复后重新推送确认）"})
 		return
 	}
-	if err := setBootNext(rctx, req.Target); err != nil {
+	if err := setBootNext(rctx, req.Target, entry); err != nil {
 		// 失败尝试也记冷却，防反复试错刷引导项；并审计。
 		switchMu.Lock()
 		lastSwitchAt = time.Now()
@@ -655,7 +685,7 @@ func handleSystemSwitch(w http.ResponseWriter, r *http.Request) {
 	lastSwitchAt = time.Now()
 	switchMu.Unlock()
 	auditDanger("system_switch", req.PlanID, "bootnext_set:"+req.Target)
-	resp := map[string]any{"ok": true, "target": req.Target,
+	resp := map[string]any{"ok": true, "target": req.Target, "boot_entry": entry,
 		"current_system": currentSystem(), "boot_next": req.Target,
 		"reboot":  req.Reboot,
 		"message": "已设置下次启动进入 " + req.Target + "（一次性，已回读校验）"}

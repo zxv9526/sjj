@@ -281,6 +281,7 @@ abstract class MediaModule extends AppBase {
                                       Runnable onBubbleClick) {
         ChatEntry e = new ChatEntry();
         e.localId = java.util.UUID.randomUUID().toString();
+        e.clientMsgId = e.localId; // 幂等 id 与本机条目同生，重发不换
         e.from = mySenderName();
         e.text = display;
         e.serverText = serverLabel;
@@ -296,9 +297,10 @@ abstract class MediaModule extends AppBase {
     }
 
     /**
-     * 上传媒体。响应带 message.id/media_id（现有协议已支持）则对账标记已发送；
-     * 失败保留条目可点重发，并轮询一次对账响应丢失但服务端已收到的情况。
-     * 与文本相同：无 client_msg_id 时重发无法服务端幂等，见 ChatModule.doSend。
+     * 上传媒体，带 client_msg_id 幂等键（查询参数，重发复用同一值；
+     * 服务端需按它去重并回显，见 ChatModule.doSend 说明）。
+     * 响应带 message.id/media_id 则对账标记已发送；失败保留条目可点
+     * 重发，并轮询一次对账响应丢失但服务端已收到的情况。
      */
     protected void uploadMedia(ChatEntry e, String kind, String name, long size,
                                String mime, int durationSec,
@@ -311,6 +313,7 @@ abstract class MediaModule extends AppBase {
             persistChatCache();
             return;
         }
+        ensureClientMsgId(e); // 旧缓存条目补齐；已有则复用，重发不换 id
         e.state = "sending";
         if (e.statusView != null) {
             e.statusView.setText("上传中…");
@@ -325,7 +328,9 @@ abstract class MediaModule extends AppBase {
             try {
                 String url = base + "/api/media?kind=" + kind
                         + "&duration_sec=" + durationSec + "&from="
-                        + URLEncoder.encode(mySenderName(), "UTF-8");
+                        + URLEncoder.encode(mySenderName(), "UTF-8")
+                        + "&client_msg_id="
+                        + URLEncoder.encode(ensureClientMsgId(e), "UTF-8");
                 c = openConn(url);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
@@ -371,9 +376,13 @@ abstract class MediaModule extends AppBase {
                         if (msg != null) {
                             serverId = msg.optLong("id");
                             serverMediaId = msg.optString("media_id");
+                            e.memberId = memberIdOf(msg);
+                            learnMyMemberId(e.memberId);
                         }
                     } catch (Exception ignored) {
                     }
+                } else {
+                    serverId = -code; // 负值编码状态码，-1=连接层失败
                 }
             } catch (Exception ignored) {
             } finally {
@@ -397,8 +406,12 @@ abstract class MediaModule extends AppBase {
                     pollMessages();
                 } else {
                     e.state = "failed";
+                    int failCode = sid < -1 ? (int) -sid : -1;
+                    setChatConn(false, connErrorLabel(failCode));
                     if (e.statusView != null) {
-                        e.statusView.setText("上传失败，点这里重发");
+                        e.statusView.setText(failCode == 401 || failCode == 403
+                                ? "上传失败：没通过验证，重新加入家庭后点这里重发"
+                                : "上传失败，点这里重发");
                         e.statusView.setTextColor(cDanger);
                         e.statusView.setOnClickListener(v -> uploadMedia(
                                 e, kind, name, size, mime, durationSec, supplier));

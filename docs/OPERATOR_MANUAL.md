@@ -18,6 +18,14 @@ exe 不是只能 Muse 连。它在客户组网里开了一个标准 HTTP 接口�
 配对令牌就是客户 exe 界面显示的 pairing token，别发公开渠道，
 用完让客户在界面暂停远程控制，或退出 exe。
 
+关于 `exec` 先说清：它是带配对令牌鉴权、客户可暂停、命令哈希
+审计的任意命令执行入口，另有一层黑名单式守卫拦截已知破坏性/
+刷机类命令模式。**黑名单不是沙箱、不保证穷尽所有绕过写法**
+（代码注释即如此定位），不能把“会被拦截”当安全承诺，更不能
+靠它绕过结构化流程（Debian 安装、双系统切换、手机刷机）或
+试探绕过。能走结构化接口的不要走 exec；exec 只做只读排查与
+确有必要的部署动作，命令先想清楚再发。
+
 ## 工具
 
 `tools/operator.py`，Python 3 无第三方依赖。令牌不要写进命令行
@@ -52,14 +60,20 @@ python operator.py --host 客户组网地址100.x debian-check
 2. `debian-check` 前置检查。`ready=false` 就按 `blocking_reasons`
    让客户处理（关 BitLocker、插网线、关 SecureBoot 等），不要绕过。
 3. 弹窗指导客户：`popup "标题" "内容"`，`popup-status` 查确认。
-4. Debian 安装是危险操作：必须先 dry_run，再推 danger 弹窗
-   （binding 必须与安装参数一致，确认一次一用、会过期，
-   dry_run 也消费确认，正式安装前重新推送）。
-   参数和 binding 格式见 `agent/install_debian.go` 的
-   `handleDebianInstall`。**当前版本引导写入（ESP/BCD）和重启未实现，
-   只到 staged，不能跟客户说已刷完。**
-5. `exec "命令"` 是高权限后门，只在确有必要时用，
-   客户界面会留操作记录，暂停远程控制后拒绝执行。
+4. Debian 安装是危险操作：先不带确认调一次拿到服务端生成的
+   结构化 `required_plan`，原样以 `{danger:true, plan:required_plan}`
+   推弹窗（note 只能作补充说明，改 plan 字段确认即失效），客户
+   确认后从 instruct status 取 `instruct_id`/`plan_id`/`ack_nonce`
+   回传。TTL（NAS 版）：推送后 30 分钟内须确认，确认后 5 分钟内
+   须消费，确认一次一用。`dry_run` 与正式共用同一 plan，
+   **dry_run 只校验不消费确认**，同一确认可在确认后 5 分钟内
+   接着用于正式 staged，不用重新推送；过期/参数变化才重推。
+   参数格式见 `agent/install_debian.go` 的 `handleDebianInstall`。
+   **当前版本引导写入（ESP/BCD）和重启未实现，只到 staged，
+   不能跟客户说已刷完。**
+5. `exec "命令"` 是高权限任意命令入口（守卫边界见开头），
+   只在确有必要时用，客户界面会留操作记录（审计只记命令
+   哈希），暂停远程控制后拒绝执行。
 
 ## Debian 刷好后接管流程
 
@@ -110,12 +124,16 @@ python operator.py --host 新100.x health
 python operator.py --host 新100.x exec "uname -a; systemctl is-enabled family-nas-agent"
 ```
 
-`health` 通 + `exec` 能跑 = 远程控制闭环接管成功。之后 NAS 服务
+`health` 通 + 只读 `exec`（如上面 uname）能跑，只能说明远程
+通道与令牌可用，不等于 NAS 已部署/可用。之后 NAS 服务
 （Docker/Samba/Immich）**不会自动部署**：preseed 只建了 `/srv/*` 目录，
-需客服经 `exec` 按 `deploy/` 手动装 Docker、`init-nas-dirs.sh`、
-填 `.env` 强密码再 `sudo bash deploy/up.sh`（先过 check-env 门禁；直接
-`docker compose up` 也会被 compose 内 env-check 拦弱密码）。端口默认只绑
-127.0.0.1，家里设备要用 Samba/Immich 时在 `.env` 设 `BIND_ADDR=小主机局域网IP`
+需客服按 `deploy/` 手动部署：装 Docker、跑 `init-nas-dirs.sh`、
+填 `.env` 强密码再 `sudo bash deploy/up.sh`（Samba 默认起，
+Immich 加 `--profile immich`；先过 check-env 门禁，直接
+`docker compose up` 也会被 compose 内 env-check 拦弱密码）。
+compose 编排清单已备（镜像钉版），但**不是一键部署、未经
+真机验证**，拉镜像/国内镜像源等问题需现场处理，不要对客户
+承诺刷完自动有 Samba/Immich。端口默认只绑 127.0.0.1，家里设备要用 Samba/Immich 时在 `.env` 设 `BIND_ADDR=小主机局域网IP`
 再重启服务，不要在路由器做端口转发。不要跟客户说刷完即是 NAS。
 备份/恢复走 `deploy/backup.sh` / `deploy/restore.sh`（包内含密码与配对令牌，
 按机密保管），流程与演练清单见 `docs/BACKUP_RESTORE.md`；真机演练未做前
@@ -173,19 +191,21 @@ python operator.py --host 新100.x exec "uname -a; systemctl is-enabled family-n
    `executable=false`/`danger_wired=false`，不执行命令、不消费
    danger 确认，计划 5 分钟过期；生成前复核 detect 新鲜度
    30 分钟+电量+单设备+备份哈希）。**不能靠 `exec` 手工刷**：
-   `exec` 里的 fastboot/adb 刷入、解锁、擦除、sideload、进
-   bootloader/recovery 等子命令一律被黑名单拦截（只读
-   devices/getvar 放行），不要尝试绕过。danger 弹窗确认 TTL
-   统一 5 分钟（推送后 5 分钟内确认、确认后 5 分钟内消费），
-   且确认尚未接入任何真刷接口，不能拿确认当刷机授权。
+   `exec` 里已知的 fastboot/adb 刷入、解锁、擦除、sideload、进
+   bootloader/recovery 等命令模式会被黑名单守卫拦截（只读
+   devices/getvar 放行），但黑名单不保证穷尽所有写法（见
+   开头），禁止尝试绕过。danger 弹窗确认 TTL（刷机版）：
+   推送后 5 分钟内确认、确认后 5 分钟内消费（与 NAS 版推送后
+   30 分钟不同，别混），且确认尚未接入任何真刷接口，不能拿
+   确认当刷机授权。
 6. journal 只登记手工步骤状态（不执行）：登记 running/done 前
    复核 detect 新鲜度（30 分钟）+电量+单设备，登记 done 另复核
    该分区镜像哈希；done 是终态不能改回 planned/failed；登记
    failed/planned 不受电量/连接门禁阻挡。`phone-flash-journal`
    读取只限备份根（绑定目录或 exe `backup/` 之下）。
 7. 刷坏救援**只能在客户电脑本地终端手工执行**（cmd/PowerShell
-   进 tools 目录逐条敲 rescue_plan 命令，经 `exec` 执行会被
-   拦截）：`phone-flash-journal` 查 rescue_plan，命令带
+   进 tools 目录逐条敲 rescue_plan 命令，不要经 `exec` 执行，
+   已知刷入模式会被守卫拦截、绕过尝试更禁止）：`phone-flash-journal` 查 rescue_plan，命令带
    `-s <序列号>` 锁定本机、镜像路径带引号，按顺序刷回原厂镜像
    （dtbo→vendor_boot→init_boot→boot→recovery→vbmeta 最后，
    双槽对应刷，主副本坏用 `.copy`），全部成功后才
@@ -200,5 +220,6 @@ python operator.py --host 新100.x exec "uname -a; systemctl is-enabled family-n
 令牌头 X-Agent-Token。先装 Tailscale 加入客户组网，
 再用 operator.py 按手册流程操作；危险操作走 danger 弹窗确认；
 Debian 引导写入未实现（只到 staged），手机真刷未开放
-（只有 dry-run 计划，exec 刷入命令会被拦截，救援只能客户
-电脑本地手工执行），不要假装已完成。」
+（只有 dry-run 计划，exec 是黑名单守卫的任意命令入口、不是
+沙箱，禁止靠它刷机或绕过结构化确认，救援只能客户电脑本地
+手工执行），不要假装已完成。」

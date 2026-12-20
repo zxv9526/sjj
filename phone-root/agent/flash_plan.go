@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,21 +12,28 @@ import (
 // ---- 结构化刷机 dry-run 计划（真刷未开放）----
 //
 // POST /phone/flash/plan 只做计划回显与前置校验：目标序列号/机型/
-// 版本/槽位、每步分区与镜像、备份覆盖、单设备与电量。明确不执行
-// 任何 fastboot 命令、不消费 danger 确认（danger_wired=false、
-// flash_execution_wired=false、executable=false）。将来真刷接口
-// 必须另行实现并消费客户确认，不能把本计划当授权。
+// 版本/槽位/解锁状态、每步分区与镜像名+哈希、备份覆盖、单设备
+// 与电量。校验通过后把单一服务端计划对象（DangerPlan，绑
+// serial/机型/指纹/槽位/解锁/备份目录/必需清单/每步镜像与备份
+// 哈希）保存下来并回 plan_id+过期时刻；danger 弹窗只能引用这份
+// plan_id，客户确认后生成一次性 nonce。生成/重生成 dry-run 与
+// peek 校验都不消费确认。明确不执行任何 fastboot 命令
+// （danger_wired=false、flash_execution_wired=false、
+// executable=false，真刷未开放）。将来真刷接口必须另行实现并
+// 一次性消费 plan_id+nonce，不能把 dry-run 本身当授权。
 //
 // 请求（JSON）：
 //	{"serial":"...","device":"...",
 //	 "steps":[{"partition":"boot","image_name":"patched-boot.img",
 //	            "image_sha256":"<64hex>"}]}
-// 兼容简写 "partitions":["boot","init_boot"]（无镜像信息）。
-// serial/device 可省略，传了必须与 detect/备份绑定一致。
-// 任一前置不满足（无有效备份绑定、绑定哈希复检失败、detect 字段
-// 缺失或与绑定不一致、单设备枚举超时/解析失败、电量不足、分区
-// 未知/重复/槽位对不上、必需备份未覆盖该分区当前槽）一律拒绝
-// 生成计划（fail closed），不回半份计划。
+// 每步必须带 image_name+image_sha256：计划要绑镜像哈希，无哈希
+// 的简写不生成可确认计划。serial/device 可省略，传了必须与
+// detect/备份绑定一致。任一前置不满足（无有效备份绑定、绑定
+// 哈希复检失败、detect 字段缺失或与绑定不一致、Bootloader
+// 锁定/解锁状态未知、单设备枚举超时/解析失败、电量不足、分区
+// 未知/机型实际不存在/重复/槽位对不上、必需备份未覆盖该分区
+// 当前槽）一律拒绝生成计划（fail closed），不回半份计划、
+// 不保存计划。
 
 type flashPlanStepReq struct {
 	Partition string `json:"partition"`
@@ -102,6 +107,10 @@ func handleFlashPlan(w http.ResponseWriter, r *http.Request) {
 		fail(err.Error())
 		return
 	}
+	if err := unlockGateError(snap); err != nil {
+		fail(err.Error())
+		return
+	}
 	bind := getBackupBinding()
 	if bind == nil || time.Since(bind.VerifiedAt) >= 2*time.Hour {
 		fail("no valid backup binding: run /phone/detect and /phone/backup/verify first")
@@ -140,6 +149,11 @@ func handleFlashPlan(w http.ResponseWriter, r *http.Request) {
 		fail("backup manifest unreadable: re-run /phone/backup/verify")
 		return
 	}
+	required := requiredBackupPartitionsFor(snap)
+	if err := manifestCoversRequired(manifest, snap.Slot, required); err != nil {
+		fail("backup manifest does not cover required partitions for this device: " + err.Error())
+		return
+	}
 
 	type planStep struct {
 		Order             int      `json:"order"`
@@ -163,6 +177,10 @@ func handleFlashPlan(w http.ResponseWriter, r *http.Request) {
 			fail(fmt.Sprintf("unknown partition %q", st.Partition))
 			return
 		}
+		if present, known := snap.hasDevicePartition(base); known && !present {
+			fail(fmt.Sprintf("partition %q not present on this device per partition table", base))
+			return
+		}
 		// 解析目标槽：无槽位名在 A/B 机型上落到当前槽；显式另一槽
 		// 拒绝（计划不能把镜像刷到非当前槽）；非 A/B 带槽位拒绝。
 		resolved := part
@@ -182,14 +200,14 @@ func handleFlashPlan(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[resolved] = true
 		imageName := strings.TrimSpace(st.ImageName)
-		if imageName != "" && (imageName != filepath.Base(imageName) ||
-			strings.ContainsAny(imageName, "\r\n") || len([]rune(imageName)) > 200) {
-			fail(fmt.Sprintf("bad image_name %q: basename only", st.ImageName))
+		if imageName == "" || imageName != filepath.Base(imageName) ||
+			strings.ContainsAny(imageName, "\r\n") || len([]rune(imageName)) > 200 {
+			fail(fmt.Sprintf("image_name required (basename only) for partition %q: plan must bind the image", resolved))
 			return
 		}
 		imageSHA := strings.ToLower(strings.TrimSpace(st.ImageSHA))
-		if imageSHA != "" && !planSHARe.MatchString(imageSHA) {
-			fail("image_sha256 must be 64 hex")
+		if !planSHARe.MatchString(imageSHA) {
+			fail(fmt.Sprintf("image_sha256 required (64 hex) for partition %q: plan must bind the image hash", resolved))
 			return
 		}
 		// 备份覆盖：该分区必须有当前槽（或无槽位）原厂备份可救援，
@@ -209,9 +227,6 @@ func handleFlashPlan(w http.ResponseWriter, r *http.Request) {
 		}
 		mp := manifest.Partitions[backupName]
 		argvImage := imageName
-		if argvImage == "" {
-			argvImage = "<patched-" + base + ".img>"
-		}
 		planSteps = append(planSteps, planStep{
 			Order: i + 1, Partition: part, ResolvedPartition: resolved,
 			ImageName: imageName, ImageSHA256: imageSHA,
@@ -222,24 +237,55 @@ func handleFlashPlan(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	// 单一服务端计划对象：绑 serial/机型/指纹/槽位/解锁/备份与
+	// 每步镜像+备份哈希，保存后 plan_id 才有效（5 分钟过期，
+	// 新计划顶替旧计划）。dry-run 不消费 danger 确认/nonce。
+	dangerSteps := make([]DangerPlanStep, 0, len(planSteps))
+	resolvedParts := make([]string, 0, len(planSteps))
+	for _, ps := range planSteps {
+		dangerSteps = append(dangerSteps, DangerPlanStep{
+			Partition: ps.ResolvedPartition, ImageName: ps.ImageName,
+			ImageSHA: ps.ImageSHA256, BackupPartition: ps.BackupPartition,
+			BackupSHA: ps.BackupSHA256})
+		resolvedParts = append(resolvedParts, ps.ResolvedPartition)
+	}
+	plan := &DangerPlan{
+		Op: "phone_flash", Device: snap.Serial, Serial: snap.Serial,
+		Partition:  strings.Join(resolvedParts, ","),
+		EraseScope: strings.Join(resolvedParts, ",") + " 分区",
+		Reversible: true,
+		Codename:   snap.Device, Model: snap.Model,
+		Fingerprint: snap.Fingerprint, Version: snap.Version,
+		Slot: snap.Slot, UnlockState: snap.UnlockState,
+		BackupDir: bind.Dir, BackupCopyDir: bind.CopyDir,
+		RequiredPartitions: required, Steps: dangerSteps,
+	}
+	if len(dangerSteps) == 1 {
+		plan.ImageName, plan.ImageSHA = dangerSteps[0].ImageName, dangerSteps[0].ImageSHA
+	}
+	planID, expiresAt, err := storeFlashPlan(plan, flashPlanTTL)
+	if err != nil {
+		fail("store flash plan failed: " + err.Error())
+		return
+	}
 	now := time.Now()
-	canonical, _ := json.Marshal(map[string]any{
-		"serial": snap.Serial, "device": snap.Device, "model": snap.Model,
-		"fingerprint": snap.Fingerprint, "slot": snap.Slot, "steps": planSteps,
-	})
-	sum := sha256.Sum256(canonical)
 	writeJSON(w, map[string]any{
 		"ok": true, "dry_run": true, "executable": false,
 		"danger_wired": false, "flash_execution_wired": false,
 		"danger_confirmation_consumed": false,
-		"plan_id":                      hex.EncodeToString(sum[:]),
+		"plan_id":                      planID,
+		"plan_stored":                  true,
+		"plan":                         plan,
 		"generated_at":                 now.Format(time.RFC3339),
-		"expires_at":                   now.Add(flashPlanTTL).Format(time.RFC3339),
+		"expires_at":                   expiresAt.Format(time.RFC3339),
 		"target": map[string]any{
 			"serial": snap.Serial, "device": snap.Device, "model": snap.Model,
 			"fingerprint": snap.Fingerprint, "version": snap.Version,
 			"slot": snap.Slot, "connection_mode": mode,
-			"battery_level": snap.Battery,
+			"battery_level": snap.Battery, "unlock_state": snap.UnlockState,
+			"device_partitions":          snap.DevicePartitions,
+			"partition_table_known":      snap.PartitionsKnown,
+			"required_backup_partitions": required,
 		},
 		"backup": map[string]any{
 			"dir": bind.Dir, "copy_dir": bind.CopyDir,
@@ -253,8 +299,10 @@ func handleFlashPlan(w http.ResponseWriter, r *http.Request) {
 			"backup binding matches detected phone and hashes rechecked (main+second copy)",
 			"exactly one device connected (enumeration timeout/parse failure would refuse)",
 			"detect snapshot fresh (within 30 minutes) and battery gate passed",
+			"bootloader unlocked (locked/unknown would refuse)",
+			"plan stored server-side bound to serial/image hashes/backup; dry-run did not consume danger confirmation",
 		},
-		"note": "仅 dry-run 计划回显：真刷未开放，本接口未执行任何 fastboot 命令、未消费 danger 确认；" +
-			"would_run_argv_not_executed 只是计划预览，经 /exec 执行会被黑名单拦截",
+		"note": "仅 dry-run 计划：已保存服务端计划对象（plan_id 5 分钟过期），真刷未开放，本接口未执行任何 fastboot 命令、未消费 danger 确认；" +
+			"danger 弹窗须引用此 plan_id，would_run_argv_not_executed 只是计划预览，经 /exec 执行会被黑名单拦截",
 	})
 }

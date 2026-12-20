@@ -100,9 +100,18 @@ abstract class NetModule extends FilesModule {
         });
     }
 
+    /** 发现回复是否带身份字段（公钥+指纹+签名齐全；真伪在保存前带 nonce 验）。 */
+    protected static boolean hasIdentityFields(JSONObject o) {
+        return o != null
+                && !o.optString("identity_pubkey").trim().isEmpty()
+                && !o.optString("identity_fingerprint").trim().isEmpty()
+                && !o.optString("identity_sig").trim().isEmpty();
+    }
+
     /**
      * 把一台发现结果并入列表：过滤掉 APK 内置 agent 自己（它不是小主机，
-     * 选了也连不上 Termux 后端）；同 hostname 只留一条，优先 127.0.0.1
+     * 选了也连不上 Termux 后端）；同 hostname 只留一条，优先带身份签名
+     * 的一条（无签名同名机器不能把真机挤出列表），其次 127.0.0.1
      * （同机回环不受 VPN/局域网路由影响），其次保留先到的一条。
      */
     protected void putFound(java.util.Map<String, JSONObject> found,
@@ -114,8 +123,12 @@ abstract class NetModule extends FilesModule {
             for (java.util.Map.Entry<String, JSONObject> e
                     : new java.util.ArrayList<>(found.entrySet())) {
                 if (host.equals(e.getValue().optString("hostname").trim())) {
-                    if ("127.0.0.1".equals(ip)
-                            && !"127.0.0.1".equals(e.getKey())) {
+                    boolean better = hasIdentityFields(o)
+                            && !hasIdentityFields(e.getValue());
+                    if (better || ("127.0.0.1".equals(ip)
+                            && !"127.0.0.1".equals(e.getKey())
+                            && hasIdentityFields(o)
+                                    == hasIdentityFields(e.getValue()))) {
                         found.remove(e.getKey());
                         found.put(ip, o);
                     }
@@ -179,9 +192,10 @@ abstract class NetModule extends FilesModule {
 
     /**
      * 把选中的小主机地址填入 serverInput 并保存，随后探测聊天连接。
-     * 保存前先按 hostname 验证候选地址真的连到选中的那台：同机双 agent
-     * 时局域网 IP 可能被 VPN 路由吞掉、或端口上是另一台 agent，
-     * 优先试 127.0.0.1（选中地址是本机 IP 时），验证通过才保存。
+     * 保存前带 nonce 验身份签名：同机双 agent 时局域网 IP 可能被 VPN
+     * 路由吞掉、或端口上是另一台 agent，优先试 127.0.0.1（选中地址
+     * 是本机 IP 时）。验签不过/无签名同名一律不保存、不清令牌
+     * （fail-closed），旧版本小主机请手动填地址保存。
      */
     protected void applyDiscovered(String ip, JSONObject o) {
         int port = discoverPort(o);
@@ -191,42 +205,70 @@ abstract class NetModule extends FilesModule {
             candidates.add("127.0.0.1");
         }
         if (!candidates.contains(ip)) candidates.add(ip);
+        // 已保存小主机的名字/身份指纹（主线程先读好，验证线程只比对）
+        String knownHost = pref(KEY_SERVER_HOSTNAME);
+        String knownFp = pref(KEY_SERVER_IDENTITY);
         ioExecute(() -> {
             String chosen = null;
             String chosenFp = "";
+            String chosenHost = "";
+            boolean sawUnsignedSameName = false;
             for (String cand : candidates) {
                 String nonce = identityNonce();
                 JSONObject probe = fetchDiscover(cand, port, 2000, nonce);
-                // hostname 对上还不够：必须验身份签名（防同名仿冒），
-                // 旧 agent 无身份字段时指纹为空，仍允许用户确认后保存
-                // （手动确认路径），但不学习指纹、备用地址不会自动存。
-                String fp = probe == null ? "" : verifyIdentity(probe, nonce);
-                if (probe != null && (host.isEmpty()
-                        || host.equals(probe.optString("hostname").trim()))) {
-                    chosen = cand;
-                    chosenFp = fp;
-                    break;
+                if (probe == null) continue;
+                String probeHost = probe.optString("hostname").trim();
+                if (!host.isEmpty() && !host.equals(probeHost)) continue;
+                // 身份 fail-closed：hostname 对上不算数，必须验签通过。
+                // 无签名/签名验不过（旧 agent 或同名仿冒）一律不保存、
+                // 不清令牌——宁可让用户手动填地址，也不能把令牌发给
+                // 一台只会报同名的机器。
+                String fp = verifyIdentity(probe, nonce);
+                if (fp.isEmpty()) {
+                    if (!knownHost.isEmpty() && knownHost.equals(probeHost)) {
+                        sawUnsignedSameName = true;
+                    }
+                    continue;
                 }
+                // 同名但指纹与已保存身份不同：仿冒或重装换了身份，
+                // 发现路径不保存不清令牌；确是自己的机器重装了，
+                // 走手动填地址保存（会二次确认）再重新加入。
+                if (!knownFp.isEmpty() && !fp.equals(knownFp)
+                        && probeHost.equals(knownHost)) {
+                    sawUnsignedSameName = true;
+                    continue;
+                }
+                chosen = cand;
+                chosenFp = fp;
+                chosenHost = probeHost;
+                break;
             }
             String verifiedFp = chosenFp;
+            String verifiedHost = chosenHost;
             boolean verified = chosen != null;
+            boolean unsignedSameName = sawUnsignedSameName;
             String addr = "http://" + (verified ? chosen : ip) + ":" + port;
             handler.post(() -> {
                 if (!verified) {
-                    // 验证失败（连不上或 hostname 对不上）：不保存地址、
-                    // 不清令牌、不动现有连接，避免一次误发现就把已加入的
-                    // 家庭配置冲掉。用户确认小主机在线后可重新自动查找，
-                    // 或手动填地址保存。
-                    Toast.makeText(this, "验证没通过：刚没连上选中的小主机"
-                            + (host.isEmpty() ? "" : "（" + host + "）")
-                            + "，或连到的不是它。已保留原地址和加入状态，"
-                            + "请确认小主机在线、手机连同一 WiFi 后重新自动查找",
+                    // 验证失败：不保存地址、不清令牌、不动现有连接，
+                    // 避免一次误发现就把已加入的家庭配置冲掉。
+                    Toast.makeText(this, unsignedSameName
+                            ? "没保存：发现一台同名机器（" + knownHost
+                                    + "）但身份签名验不过，可能不是你的小主机，"
+                                    + "或它重装后换了身份。已保留原地址和加入状态；"
+                                    + "确认是自己的小主机后，可在设置页手动填地址保存"
+                            : "验证没通过：刚没连上选中的小主机"
+                                    + (host.isEmpty() ? "" : "（" + host + "）")
+                                    + "，或它没有身份签名（版本太旧）。"
+                                    + "已保留原地址和加入状态，请确认小主机在线、"
+                                    + "手机连同一 WiFi 后重新自动查找，"
+                                    + "或在设置页手动填地址保存",
                             Toast.LENGTH_LONG).show();
                     return;
                 }
                 serverInput.setText(addr);
-                boolean clearedTokens = saveServerAddress(addr, host, verifiedFp);
-                String msg = "已找到小主机" + (host.isEmpty() ? "" : "（" + host + "）")
+                boolean clearedTokens = saveServerAddress(addr, verifiedHost, verifiedFp);
+                String msg = "已找到小主机" + (verifiedHost.isEmpty() ? "" : "（" + verifiedHost + "）")
                         + "，已填入并保存：" + addr;
                 if (clearedTokens) {
                     msg += "。服务器已更换，请在设置页重新加入家庭";

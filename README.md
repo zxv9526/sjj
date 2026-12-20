@@ -2,7 +2,7 @@
 
 把闲置小主机刷成 Debian，作家庭 NAS 和家庭聊天服务器。客户不需要敲命令行，客服远程完成检测、安装和部署。
 
-> **当前状态（2026-12-20，开发/测试中，未真机验收）**：组网、远程检测、弹窗确认、家庭聊天/文件、APK 界面已在云端与同机 Termux 后端测试；**Debian 引导写入（ESP/BCD）与重启尚未实现**，安装流程目前只到 staged（准备好 preseed/镜像校验），**还不能真正刷入 Debian**；Debian 首次开机自动回连的代码已写好但**未经真机验证**；**手机刷 root 真刷未开放**（只有检测、原厂备份校验、dry-run 刷机计划与 journal 登记，Magisk 修补/解锁/刷入未自动化，`exec` 刷入命令会被拦截，救援只能在客户电脑本地终端手工执行）；双系统（保留 Windows + Debian）目前只有检测分级与 APK 长按 BootNext 一次性切换的代码，Debian 安装本身仍只到 staged、未经真机验证，不能承诺可装双系统；语音/视频通话为**界面占位（开发中，WebRTC 未接入，还不能通话）**；APK 默认 debug 签名测试包（配齐 release 签名 Secret 后 CI 自动改出 release 签名包并验签，未配时产物明确标注 debug）；组网令牌按用户决定先保留构建注入写死。真机验收（Windows 小主机刷 Debian、真手机刷 root）完成前，不要当成可售卖的刷机服务。进度以 `PLAN.md` 为准。
+> **当前状态（2026-12-20，开发/测试中，未真机验收）**：组网、远程检测、弹窗确认、家庭聊天/文件、APK 界面已在云端与同机 Termux 后端测试；**Debian 引导写入（ESP/BCD）与重启尚未实现**，安装流程目前只到 staged（准备好 preseed/镜像校验），**还不能真正刷入 Debian**；Debian 首次开机自动回连的代码已写好但**未经真机验证**；**手机刷 root 真刷未开放**（只有检测、原厂备份校验、dry-run 刷机计划与 journal 登记，Magisk 修补/解锁/刷入未自动化，`exec` 已知刷入命令模式会被黑名单守卫拦截（非沙箱、不保证穷尽，禁止绕过），救援只能在客户电脑本地终端手工执行）；双系统（保留 Windows + Debian）目前只有检测分级与 APK 长按 BootNext 一次性切换的代码，Debian 安装本身仍只到 staged、未经真机验证，不能承诺可装双系统；语音/视频通话为**界面占位（开发中，WebRTC 未接入，还不能通话）**；APK 默认 debug 签名测试包（配齐 release 签名 Secret 后 CI 自动改出 release 签名包并验签，未配时产物明确标注 debug）；组网令牌按用户决定先保留构建注入写死。真机验收（Windows 小主机刷 Debian、真手机刷 root）完成前，不要当成可售卖的刷机服务。进度以 `PLAN.md` 为准。
 
 ## 客户使用说明
 
@@ -26,7 +26,7 @@
 10. （规划中，未真机验证）刷好 Debian 重启后自动回连：设计为首次开机小主机自己下载 agent、校验后开机自启，并沿用刷机前的组网机密、主机名和配对码。**目前引导写入未完成，这一步还走不通**，不要按已刷好处理；真机验证通过后本说明再更新
 
 ### 刷机版（`phone-root-agent-windows.zip`）
-> **手机真刷未开放**：当前刷机版只能远程检测手机、校验原厂分区备份、生成 dry-run 刷机计划和登记 journal，**还不能真正刷入 Root**（Magisk 修补/解锁/刷入未自动化，远程 `exec` 里的刷入命令会被拦截）。真机验收并开放结构化真刷前，不要当成可售卖的刷 root 服务；刷坏救援只能在客户电脑本地终端按 rescue_plan 手工执行。
+> **手机真刷未开放**：当前刷机版只能远程检测手机、校验原厂分区备份、生成 dry-run 刷机计划和登记 journal，**还不能真正刷入 Root**（Magisk 修补/解锁/刷入未自动化，远程 `exec` 里已知刷入命令模式会被黑名单守卫拦截，非沙箱、不保证穷尽，禁止绕过）。真机验收并开放结构化真刷前，不要当成可售卖的刷 root 服务；刷坏救援只能在客户电脑本地终端按 rescue_plan 手工执行。
 1. 下载 zip 后**先解压**，不要在压缩包里直接运行
 2. 双击解压出来的 `phone-root-agent.exe`（`tools/` 文件夹不要删，里面是 adb/fastboot）
 3. 界面显示配对码，复制发给客服
@@ -67,11 +67,11 @@
 - `agent/` NAS 版代理（Windows/安卓/Linux 同一份 Go 代码）
 - `phone-root/` 手机刷机版代理，独立 exe（说明见 `phone-root/README.md`）
 - `docs/DEBIAN_INSTALL_DESIGN.md` Windows → Debian 无人值守安装方案与 U 盘救援说明
-- `deploy/` Debian 上 NAS/聊天服务部署清单（`docker-compose.yml`、`init-nas-dirs.sh`、`check-env.sh`、`up.sh`、`backup.sh`/`restore.sh`、`family-nas-agent.service`；`.env` 含明文密码，chmod 600 且不要提交；端口默认只绑 127.0.0.1，局域网访问在 `.env` 设 `BIND_ADDR=小主机局域网IP`；备份/恢复说明见 `docs/BACKUP_RESTORE.md`）
+- `deploy/` Debian 上 NAS 服务部署清单（`docker-compose.yml` 编排已备：Samba 默认起、Immich 可选 profile，`init-nas-dirs.sh`、`check-env.sh`、`up.sh`、`backup.sh`/`restore.sh`、`family-nas-agent.service`；需客服手动部署、不是一键、未经真机验证；`.env` 含明文密码，chmod 600 且不要提交；端口默认只绑 127.0.0.1，局域网访问在 `.env` 设 `BIND_ADDR=小主机局域网IP`；备份/恢复说明见 `docs/BACKUP_RESTORE.md`）
 - `tools/operator.py` 客服备用操作工具（手册见 `docs/OPERATOR_MANUAL.md`）；`tools/make_customer_exe.py` 已下线
 - 组网令牌按用户决定先保留构建注入写死：构建时从仓库 Secret `TS_AUTHKEY` 注入 exe/APK（带 tag:customer，ACL 隔离），客户零输入
 - `PLAN.md` 完善清单
 - `REQUIREMENTS.txt` 项目既定决定
 - `MUSE_REVIEW.txt` 审查建议
 
-构建：推送 GitHub 后由 Actions 工作流构建（先过 check job）。含注入令牌的 exe/APK 产物仅限 main（main push 或在 main 上手动 workflow_dispatch，非 main 手动 dispatch 也不出含机密产物）；PR 与非 main 只跑检查（含不注入机密、不上传产物的 APK 编译检查，arm64-v8a 与 x86_64 都编），拿不到机密。APK 的 versionCode 取 CI 运行号递增；配齐四个 Android 签名 Secret 时出 release 签名包并验签，未配时明确标注 debug 测试包。刷机版产物为含固定版本 platform-tools（r37.0.1，SHA256 校验）的 zip；产物名：`agent-binaries` 含 `family-nas-agent.exe`/`family-nas-agent-linux`/`family-nas-agent-android-arm64`/`phone-root-agent.exe`/`phone-root-agent-windows.zip` 及 `binaries-SHA256SUMS.txt`/`binaries-BUILD_INFO.txt`，`agent-apk` 含 APK 及 `apk-SHA256SUMS.txt`/`apk-BUILD_INFO.txt`（记录 APK 签名证书 SHA-256 指纹，取不到写 unknown），exe 未签名（见顶部状态说明）。
+构建：推送 GitHub 后由 Actions 工作流构建（先过 check job）。含注入令牌的 exe/APK 产物仅限 main（main push 或在 main 上手动 workflow_dispatch，非 main 手动 dispatch 也不出含机密产物）；PR 与非 main 只跑检查（含不注入机密、不上传产物的 APK 编译检查，arm64-v8a 与 x86_64 都编），拿不到机密。APK 的 versionCode 取 CI 运行号递增；配齐四个 Android 签名 Secret 时出 release 签名包并验签，未配时明确标注 debug 测试包；证书指纹与期望值比对（仓库 Variable/Secret `ANDROID_RELEASE_CERT_SHA256`，配了不符直接失败不上传，未配明确 warning 且 BUILD_INFO 标注未核对）；`TS_AUTHKEY` 为空或非 `tskey-auth-` 前缀时构建直接失败。刷机版产物为含固定版本 platform-tools（r37.0.1，SHA256 校验）的 zip；产物名：`agent-binaries` 含 `family-nas-agent.exe`/`family-nas-agent-linux`/`family-nas-agent-android-arm64`/`phone-root-agent.exe`/`phone-root-agent-windows.zip` 及 `binaries-SHA256SUMS.txt`/`binaries-BUILD_INFO.txt`，`agent-apk` 含 APK 及 `apk-SHA256SUMS.txt`/`apk-BUILD_INFO.txt`（记录 APK 签名证书 SHA-256 指纹与是否已与期望值核对，取不到写 unknown），exe 未签名（见顶部状态说明）。

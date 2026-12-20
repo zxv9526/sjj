@@ -15,10 +15,16 @@
 4. `BitLocker` 非激活状态：C 盘或系统盘不能处于已加密/保护开启状态（防止访问或重建引导受阻；开启时提示先暂停或关闭设备加密）。
 5. `HasWiredEthernet == true`：Debian netboot 无人值守安装阶段依赖有线网卡 DHCP 联网拉包并执行首次回连，纯 Wi-Fi 设备拒绝自动无人值守，改为写离线 ISO 或 U 盘方案。
 6. `SystemDriveFreeGB >= 4.0`：至少保留 4GB 剩余空间用于存放安装镜像/临时内核文件。
-7. 客服确认：**必须**先推送 `danger: true` 弹窗（`binding` 必须与本次安装参数
-   一致，格式见 `handleDebianInstall`；确认一次一用、推送后 30 分钟内须确认、
-   确认后 10 分钟内须消费，`dry_run` 也消费确认，正式安装前重新推送），
-   并等待 `/phone/instruct/status` 返回 `acked == true`：
+7. 客服确认：**必须**先不带确认调用安装接口拿到服务端生成的
+   结构化 `required_plan`（文案由实测磁盘身份与参数生成，客服
+   自由文案不能替代），原样以 `{danger: true, plan: required_plan}`
+   推送弹窗（note 只能作补充说明），客户确认后从 instruct status
+   取 `instruct_id`/`plan_id`/`ack_nonce` 回传执行。TTL（NAS 版）：
+   推送后 30 分钟内须确认、确认后 5 分钟内须消费，确认一次一用；
+   `dry_run` 与正式共用同一 plan 且**只校验不消费确认**，同一
+   确认可在确认后 5 分钟内接着用于正式 staged，不用重新推送；
+   过期或任一绑定参数（目标盘身份/镜像/agent_url/carry_over 等）
+   变化才重新推送。格式见 `handleDebianInstall`。
    - 文案明确告知：**“即将清空整块目标磁盘并安装 Debian 服务器系统，原有 Windows 与个人文件将全部删除且无法恢复。”**
    - 客户必须勾选“我已知晓风险并已做好备份”并等待 5 秒倒计时结束才能点击确认。
 
@@ -68,11 +74,11 @@
      - `dry_run: true` 响应含 `agent_url`、`carry_over`/`carry_over_config` 与 `carry_over_has_auth_key`（只回显是否带了机密）；`preseed_preview` 中密码、token、auth key 明文与 late_command 的长 base64 块（内含机密编码）一律打码，响应不回显 auth key/token 明文。
    - 执行步骤：
      1. 再次运行前置安全校验；不满足直接拒绝并更新状态。
-     2. 校验 `instruct_id` 对应的 `danger: true` 弹窗已由客户确认（`acked == true`）。
+     2. 校验结构化 plan 确认：`instruct_id`/`plan_id`/`ack_nonce` 与本次参数重算的 plan 一致、已确认且在确认后 5 分钟窗口内；dry_run 只 peek 不消费，正式才一次性消费。仅 `acked == true` 不够。
      3. 按 `detect` 的 `DiskStyle` 总线类型（`NVMe` -> `/dev/nvme0n1`，`SATA/ATA` -> `/dev/sda`；多盘或 `USB` 盘必须由客服显式传入 `target_disk` 并校验证匹配，防装错盘）。
      4. 生成 `preseed.cfg`（锁定语言/地区避免交互卡住、启用 `hw-detect/load_firmware` 与 `apt-setup/non-free-firmware`、创建随机强密码 `nas` 用户并禁用 root 密码登录、清理旧 LVM/MD 后按 `target_disk` 整盘分区、预装 `openssh-server sudo curl ca-certificates`）。`late_command` 除开 ssh、建 `/srv/*` 目录外，还把 firstboot 脚本与 systemd oneshot 单元以 base64 嵌入、在目标系统内解码落盘（见第 3 节回连流程）；preseed 文件权限 0600，机密只进该文件与目标系统状态目录，不进日志/响应。
      5. 下载内核/initrd 到工作目录并严格校验 SHA256（缺哈希拒绝），实时同步进度到 `/install/debian/status` 与客户界面，支持客户“暂停远程控制”立即中断。
-     6. `dry_run: true` 时仅生成预览并返回，不下载不写盘；正式模式当前停在 `staged` 暂存校验完成状态，待 Windows 测试机实测后再启用 cpio 追加、ESP 写入与一次性 BCD/重启。
+     6. `dry_run: true` 时仅生成预览并返回（不写 preseed、不下载、不写盘、不消费确认、不回明文密码）；正式模式当前停在 `staged` 暂存校验完成状态，staged preseed 含机密、2 小时过期自动清理，待 Windows 测试机实测后再启用 cpio 追加、ESP 写入与一次性 BCD/重启。
 3. `GET /install/debian/status`（只读，客户暂停远程控制时也可查）
    - 返回当前阶段（`idle` / `checking` / `blocked` / `dry_run_ok` /
      `downloading` / `staged` / `cancelled` / `error`）及摘要，并同步到
@@ -89,7 +95,7 @@
 6. **机密边界**：auth key/token 只出现在 preseed 文件（0600）、目标系统 firstboot 脚本（0700）与状态目录文件（0600）中；日志只记动作不记机密与完整下载 URL，接口响应与 `preseed_preview` 打码（见第 2 节）。
 7. **deploy/ 独立版与健康检查**：`deploy/family-nas-firstboot.sh` + `deploy/family-nas-firstboot.service` 是嵌入脚本的独立版（手动/救援补装：`AGENT_URL` 或 `AGENT_BIN_SRC` + `AGENT_SHA256`，`CARRY_DIR`/`PAIRING_TOKEN_FILE` 恢复身份 0600）。两版现已同口径：启动后轮询本机 `18080/healthz` 确认 `connected:true` 才写 `.firstboot-done`，超时非零退出重试；嵌入版单元 `TimeoutStartSec=900`。独立版健康检查另查 systemd active 与本地聊天口 `/health`，且无二进制来源时同样非零退出不写 done。`deploy/health-check.sh` 做本机健康检查（不打印令牌）。代码已对齐不等于真机验证：引导写入未闭环前不要宣称首启已验证入网。agent 无主动心跳，客服侧靠后端/operator 轮询尾网 8765 `/health`。
 8. **`agent_url` 托管约束**：Linux agent 内嵌组网机密，GitHub Actions artifact 需登录且 30 天过期、不能直链；`agent_url` 必须是同批 `family-nas-agent-linux` 的短时签名 URL（SHA 取同批 `SHA256SUMS.txt`），禁止公开长期托管。签名过期是首启失败的预期故障模式之一，靠第 7 条手动补装兜底。
-9. **NAS 服务未自动部署**：preseed 只建 `/srv/*` 目录，不装 Docker/Samba/Immich；Debian 回连后由客服经远程 `exec` 按 `deploy/` 手动部署（`up.sh` + check-env 门禁，端口默认绑 127.0.0.1、局域网访问设 `BIND_ADDR`；备份/恢复见 `docs/BACKUP_RESTORE.md`，真机演练未做），刷机闭环与 NAS 闭环是两段，不要混为一谈。
+9. **NAS 服务未自动部署**：preseed 只建 `/srv/*` 目录，不装 Docker/Samba/Immich；Debian 回连后由客服按 `deploy/` 手动部署（compose 清单已备：Samba 默认、Immich 为可选 profile，`up.sh` + check-env 门禁，端口默认绑 127.0.0.1、局域网访问设 `BIND_ADDR`；但不是一键部署、未经真机验证，备份/恢复见 `docs/BACKUP_RESTORE.md`），刷机闭环与 NAS 闭环是两段，不要混为一谈。
 
 ## 4. 失败恢复与 U 盘救援方案
 

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -216,7 +217,161 @@ type detectSnapshot struct {
 	ABUpdate     bool
 	Battery      int
 	BatteryKnown bool
-	At           time.Time
+	// UnlockState unlocked/locked/unknown：由 detect 读到的
+	// ro.boot.flash.locked / vbmeta.device_state /
+	// verifiedbootstate 综合判定，冲突或读不到一律 unknown。
+	// flash plan 门禁只放行 unlocked（见 unlockGateError）。
+	UnlockState string
+	// DevicePartitions 实际分区表（by-name 列表归一化的分区基名，
+	// 如 boot/init_boot/vbmeta/super）；PartitionsKnown=false 表示
+	// 分区表读不到/不可信，必需备份按最严的 boot+init_boot+vbmeta
+	// 要求（fail closed），不猜机型没有某分区。
+	DevicePartitions []string
+	PartitionsKnown  bool
+	At               time.Time
+}
+
+// unlockStateFromProps 综合判定 Bootloader 解锁状态。信号：
+// ro.boot.flash.locked 0=unlocked/1=locked；
+// ro.boot.vbmeta.device_state unlocked/locked；
+// ro.boot.verifiedbootstate orange=unlocked、green/yellow=locked、
+// red=验证失败（按 unknown）。sys.oem_unlock_allowed 只是“允许
+// 解锁”开关、不是已解锁，不作信号。信号冲突/全无一律 unknown。
+func unlockStateFromProps(props map[string]string) string {
+	vote := ""
+	conflict := false
+	add := func(v string) {
+		if v == "" {
+			return
+		}
+		if vote == "" {
+			vote = v
+		} else if vote != v {
+			conflict = true
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(props["ro.boot.flash.locked"])) {
+	case "0":
+		add("unlocked")
+	case "1":
+		add("locked")
+	}
+	switch strings.ToLower(strings.TrimSpace(props["ro.boot.vbmeta.device_state"])) {
+	case "unlocked":
+		add("unlocked")
+	case "locked":
+		add("locked")
+	}
+	switch strings.ToLower(strings.TrimSpace(props["ro.boot.verifiedbootstate"])) {
+	case "orange":
+		add("unlocked")
+	case "green", "yellow":
+		add("locked")
+	case "red":
+		conflict = true
+	}
+	if conflict || vote == "" {
+		return "unknown"
+	}
+	return vote
+}
+
+// unlockGateError flash plan 解锁门禁：只有明确 unlocked 放行，
+// locked/unknown/空一律拒绝（fail closed）。锁定状态刷入会被
+// Bootloader 拒绝甚至触发验证失败，状态不明不能赌。
+func unlockGateError(snap detectSnapshot) error {
+	switch snap.UnlockState {
+	case "unlocked":
+		return nil
+	case "locked":
+		return fmt.Errorf("bootloader is locked: unlock it first (unlocking wipes all data), then re-run /phone/detect")
+	default:
+		return fmt.Errorf("bootloader unlock state unknown: re-run /phone/detect and ensure ro.boot.flash.locked/vbmeta.device_state/verifiedbootstate are readable and consistent")
+	}
+}
+
+var partitionNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
+
+// parsePartitionTable 解析 `ls -1 /dev/block/by-name` 输出为分区
+// 基名集合（boot_a/boot_b 归一为 boot）。可信条件：条目足够多、
+// 含 boot、且含 super/system/vendor/product/userdata 之一；
+// 否则视为读不到（known=false），调用方按最严必需清单 fail closed，
+// 不能凭一份残缺列表断定机型没有 init_boot/vbmeta。
+func parsePartitionTable(out string) ([]string, bool) {
+	lower := strings.ToLower(out)
+	if strings.Contains(lower, "permission denied") ||
+		strings.Contains(lower, "no such file") ||
+		strings.Contains(lower, "not found") {
+		return nil, false
+	}
+	bases := map[string]bool{}
+	raw := 0
+	for _, line := range strings.Split(out, "\n") {
+		name := strings.ToLower(strings.TrimSpace(line))
+		if name == "" || !partitionNameRe.MatchString(name) {
+			continue
+		}
+		raw++
+		bases[partitionBase(name)] = true
+	}
+	anchor := bases["super"] || bases["system"] || bases["vendor"] ||
+		bases["product"] || bases["userdata"]
+	if raw < 8 || !bases["boot"] || !anchor {
+		return nil, false
+	}
+	parts := make([]string, 0, len(bases))
+	for b := range bases {
+		parts = append(parts, b)
+	}
+	sort.Strings(parts)
+	return parts, true
+}
+
+// hasDevicePartition 机型实际分区表是否含该分区基名；
+// known=false 表示分区表不可信，不能据此放宽。
+func (snap detectSnapshot) hasDevicePartition(base string) (present, known bool) {
+	if !snap.PartitionsKnown {
+		return false, false
+	}
+	for _, p := range snap.DevicePartitions {
+		if p == base {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// requiredBackupPartitionsFor 按机型档案（detect 快照）定必需备份：
+// 分区表可信时 boot 必需，init_boot/vbmeta 仅在机型实际有该
+// 分区时必需（老机型/无 AVB 机型不再永远过不了）；分区表读不到
+// 时维持 boot+init_boot+vbmeta 全必需（fail closed，不猜）。
+func requiredBackupPartitionsFor(snap detectSnapshot) []string {
+	if !snap.PartitionsKnown {
+		return append([]string{}, requiredBackupPartitions...)
+	}
+	req := []string{"boot"}
+	for _, p := range []string{"init_boot", "vbmeta"} {
+		if present, _ := snap.hasDevicePartition(p); present {
+			req = append(req, p)
+		}
+	}
+	return req
+}
+
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := map[string]bool{}
+	for _, s := range a {
+		set[s] = true
+	}
+	for _, s := range b {
+		if !set[s] {
+			return false
+		}
+	}
+	return true
 }
 
 // slotFromProps 由 ro.build.slot_suffix + ro.build.ab_update 判定槽位。
@@ -667,6 +822,19 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		version = strings.TrimSpace(props["ro.build.version.release"])
 	}
 	slot, slotKnown, abUpdate := slotFromProps(props)
+	unlockState := unlockStateFromProps(props)
+	// 实际分区表：by-name 列表决定 init_boot/vbmeta 是否为该机型
+	// 必需备份；读不到/不可信标 known=false，必需清单按最严要求。
+	var devicePartitions []string
+	partitionsKnown := false
+	for _, byName := range []string{"/dev/block/by-name", "/dev/block/bootdevice/by-name"} {
+		if out, err := runToolErr(ctx, 8*time.Second, adb, "-s", serial, "shell", "ls", "-1", byName); err == nil {
+			if parts, known := parsePartitionTable(out); known {
+				devicePartitions, partitionsKnown = parts, true
+				break
+			}
+		}
+	}
 	// 电量：dumpsys battery 读不到就标记未知，备份校验/刷机门禁拒绝。
 	battery, batteryKnown := 0, false
 	if out, err := runToolErr(ctx, 8*time.Second, adb, "-s", serial, "shell", "dumpsys", "battery"); err == nil {
@@ -677,7 +845,11 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 	// 防拿上一台/旧版本的备份放行这一台刷机。
 	backupBindMu.Lock()
 	serialChanged := lastDetect.Serial != "" && lastDetect.Serial != serial
+	requiredNow := requiredBackupPartitionsFor(detectSnapshot{
+		DevicePartitions: devicePartitions, PartitionsKnown: partitionsKnown})
 	bindMismatch := backupBind != nil && (backupBind.Serial != serial ||
+		(len(backupBind.RequiredPartitions) > 0 &&
+			!sameStringSet(backupBind.RequiredPartitions, requiredNow)) ||
 		backupBind.Device == "" || !strings.EqualFold(backupBind.Device, device) ||
 		backupBind.Fingerprint == "" || backupBind.Fingerprint != fingerprint ||
 		backupBind.Model == "" || backupBind.Model != model ||
@@ -692,7 +864,9 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		Serial: serial, Device: device, Fingerprint: fingerprint,
 		Model: model, Version: version,
 		Slot: slot, SlotKnown: slotKnown, ABUpdate: abUpdate,
-		Battery: battery, BatteryKnown: batteryKnown, At: time.Now(),
+		Battery: battery, BatteryKnown: batteryKnown,
+		UnlockState: unlockState, DevicePartitions: devicePartitions,
+		PartitionsKnown: partitionsKnown, At: time.Now(),
 	}
 	backupBindMu.Unlock()
 	if serialChanged || bindMismatch {
@@ -707,6 +881,8 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		updateFlashStage("detect", "blocked", "读不到手机电量，备份校验/刷机将被拒绝，请检查连接后重新检测")
 	case battery < minBatteryPercent:
 		updateFlashStage("detect", "blocked", fmt.Sprintf("手机电量 %d%% 低于 %d%%，请先充电再备份校验/刷机", battery, minBatteryPercent))
+	case unlockState != "unlocked":
+		updateFlashStage("detect", "blocked", "Bootloader 未解锁或解锁状态未知（"+unlockState+"），刷机计划将被拒绝；备份校验可继续，解锁会清空数据请先备份")
 	default:
 		updateFlashStage("detect", "done", strings.TrimSpace(props["ro.product.model"]+" ("+device+")"))
 	}
@@ -720,7 +896,10 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		"fingerprint": fingerprint, "props": props, "adb_devices": devices, "adb_device_list": list,
 		"total_devices": 1, "single_device": true,
 		"battery_level": batteryLevel, "battery_ok": batteryKnown && battery >= minBatteryPercent,
-		"battery_min_percent": minBatteryPercent})
+		"battery_min_percent": minBatteryPercent,
+		"unlock_state":        unlockState, "device_partitions": devicePartitions,
+		"partition_table_known":      partitionsKnown,
+		"required_backup_partitions": requiredNow})
 }
 
 func parseBulkGetprop(out string) map[string]string {
@@ -767,6 +946,7 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 		Confirm string      `json:"confirm"`
 		Danger  bool        `json:"danger"`
 		Plan    *DangerPlan `json:"plan"`
+		PlanID  string      `json:"plan_id"`
 		Note    string      `json:"note"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || (req.Body == "" && req.Plan == nil) {
@@ -784,7 +964,41 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 		req.Confirm = "我已完成"
 	}
 	deprecated := false
-	if req.Danger && req.Plan != nil {
+	if req.Danger && (strings.TrimSpace(req.PlanID) != "" ||
+		(req.Plan != nil && req.Plan.Op == "phone_flash")) {
+		// phone_flash 确认只能引用 dry-run 已保存的服务端计划：
+		// 客服另拼参数、计划被新计划顶替或已过期一律拒绝，
+		// 弹窗文案从已保存计划渲染，参数以服务端对象为准。
+		planID := strings.TrimSpace(req.PlanID)
+		if req.Plan != nil {
+			if err := req.Plan.validate(); err != nil {
+				http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			if planID == "" {
+				planID = req.Plan.planID()
+			} else if planID != req.Plan.planID() {
+				http.Error(w, "bad request: plan_id does not match plan", http.StatusBadRequest)
+				return
+			}
+		}
+		stored, _, ok := getStoredFlashPlan(planID)
+		if !ok {
+			http.Error(w, "bad request: flash plan not found or expired: regenerate via /phone/flash/plan first", http.StatusBadRequest)
+			return
+		}
+		snap := getDetectSnapshot()
+		if snap.Serial != stored.Serial {
+			http.Error(w, "bad request: detected serial does not match flash plan: re-run /phone/detect and /phone/flash/plan", http.StatusBadRequest)
+			return
+		}
+		if err := unlockGateError(snap); err != nil {
+			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		req.Plan = stored
+		req.Title, req.Body, req.Confirm = renderPlanText(req.Plan, req.Note)
+	} else if req.Danger && req.Plan != nil {
 		if err := req.Plan.validate(); err != nil {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
@@ -1133,13 +1347,17 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: invalid serial", http.StatusBadRequest)
 		return
 	}
+	// 必需备份按机型档案（detect 分区表）定：无 init_boot/vbmeta
+	// 的机型不要求备不存在的分区；分区表读不到时按最严三件套。
+	snap := getDetectSnapshot()
+	required := requiredBackupPartitionsFor(snap)
 	if len(partitions) == 0 {
-		partitions = []string{"boot", "init_boot", "vbmeta"}
+		partitions = append([]string{}, required...)
 	}
 	for i := range partitions {
 		partitions[i] = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(partitions[i])), ".img")
 	}
-	if err := validateBackupPartitions(partitions); err != nil {
+	if err := validateBackupPartitionsFor(partitions, required); err != nil {
 		markBackupVerified(false, "备份校验清单不合规")
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "partitions": partitions})
 		return
@@ -1148,7 +1366,6 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 	// 槽位任一读不到、快照过期、电量读不到或低于 50% 都拒绝，
 	// 传参不能替代 detect（防没连手机/旧版本/低电量/槽位不明就拿
 	// 旧备份目录绑定放行）。
-	snap := getDetectSnapshot()
 	if err := detectBindingError(snap); err != nil {
 		markBackupVerified(false, "请先检测手机再校验备份")
 		writeJSON(w, map[string]any{"ok": false,
@@ -1193,6 +1410,19 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 		markBackupVerified(false, "设备数量不唯一或手机不在系统内")
 		writeJSON(w, map[string]any{"ok": false, "error": "single device check failed: " + err.Error()})
 		return
+	}
+	// 清单里明确要求了机型实际没有的分区：直接拒绝并说明，
+	// 不让客服去找不存在的 init_boot/vbmeta 镜像凑数。
+	if snap.PartitionsKnown {
+		for _, part := range partitions {
+			if present, _ := snap.hasDevicePartition(part); !present {
+				markBackupVerified(false, "校验清单含本机不存在的分区")
+				writeJSON(w, map[string]any{"ok": false,
+					"error":               fmt.Sprintf("partition %q not present on this device per partition table: required partitions for this device are %s", part, strings.Join(required, ",")),
+					"required_partitions": required, "device_partitions": snap.DevicePartitions})
+				return
+			}
+		}
 	}
 	if dir == "" {
 		if exe, err := os.Executable(); err == nil {
@@ -1272,6 +1502,9 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 		"scanned_partitions": scan.Names, "files": scan.Files,
 		"missing": scan.Missing, "missing_optional": scan.MissingOptional,
 		"missing_slots": scan.MissingSlots, "invalid": scan.Invalid,
+		"required_partitions": required, "unlock_state": snap.UnlockState,
+		"device_partitions":     snap.DevicePartitions,
+		"partition_table_known": snap.PartitionsKnown,
 		"flash_execution_wired": false,
 	}
 	if len(scan.Missing) > 0 || len(scan.Invalid) > 0 {
@@ -1325,6 +1558,9 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	manifest.MissingOptional = scan.MissingOptional
 	manifest.MissingSlots = scan.MissingSlots
+	manifest.RequiredPartitions = required
+	manifest.DevicePartitions = snap.DevicePartitions
+	manifest.PartitionTableKnown = snap.PartitionsKnown
 	if err := writeJSONAtomic(filepath.Join(target, backupManifestName), manifest); err != nil {
 		markBackupVerified(false, "备份 manifest 写入失败")
 		resp["error"] = "write backup manifest failed: " + err.Error()
@@ -1362,7 +1598,9 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 	backupBind = &backupBinding{Device: device, Serial: serial, Fingerprint: snap.Fingerprint,
 		Model: snap.Model, Version: snap.Version, Slot: snap.Slot,
 		Dir: target, CopyDir: copyDir, Partitions: append([]string{}, scan.Names...),
-		Hashes: hashes, Sizes: sizes, Files: files, VerifiedAt: time.Now()}
+		RequiredPartitions: required, DevicePartitions: snap.DevicePartitions,
+		PartitionsKnown: snap.PartitionsKnown,
+		Hashes:          hashes, Sizes: sizes, Files: files, VerifiedAt: time.Now()}
 	backupBindMu.Unlock()
 	markBackupVerified(true, "原厂分区校验通过（"+strings.Join(scan.Names, "、")+"）")
 	resp["ok"] = true
@@ -1585,6 +1823,12 @@ type backupManifest struct {
 	Partitions      map[string]manifestPartition `json:"partitions"`
 	MissingOptional []string                     `json:"missing_optional"`
 	MissingSlots    []string                     `json:"missing_slots"`
+	// RequiredPartitions 生成 manifest 时按机型分区表定的必需清单；
+	// DevicePartitions/PartitionTableKnown 记录当时实际分区表。
+	// 旧 manifest 无此字段时按当前 detect 必需清单复核（迁移）。
+	RequiredPartitions  []string `json:"required_partitions,omitempty"`
+	DevicePartitions    []string `json:"device_partitions,omitempty"`
+	PartitionTableKnown bool     `json:"partition_table_known,omitempty"`
 }
 
 // readJSONFileCapped 读 manifest/journal：符号链接拒绝、大小封顶，
@@ -1647,9 +1891,13 @@ func loadBackupManifest(dir string) (*backupManifest, bool, error) {
 
 // manifestCoversRequired manifest 必须覆盖全部必需分区且覆盖当前槽：
 // 无槽位条目算覆盖，带槽位条目必须是当前槽（或双槽齐全含当前槽）。
-// 只有另一槽条目的 manifest 不能放行。
-func manifestCoversRequired(m *backupManifest, slot string) error {
-	for _, req := range requiredBackupPartitions {
+// 只有另一槽条目的 manifest 不能放行。required 为按机型分区表
+// 定的必需清单，空时按最严三件套（fail closed）。
+func manifestCoversRequired(m *backupManifest, slot string, required []string) error {
+	if len(required) == 0 {
+		required = requiredBackupPartitions
+	}
+	for _, req := range required {
 		if _, ok := m.Partitions[req]; ok {
 			continue
 		}
@@ -1691,7 +1939,11 @@ func checkManifestAgainst(m *backupManifest, snap detectSnapshot, scan backupSca
 	if m.VersionStr != "" && m.VersionStr != snap.Version {
 		return fmt.Errorf("manifest firmware_version %q != detected %q", m.VersionStr, snap.Version)
 	}
-	if err := manifestCoversRequired(m, snap.Slot); err != nil {
+	required := requiredBackupPartitionsFor(snap)
+	if len(m.RequiredPartitions) > 0 && !sameStringSet(m.RequiredPartitions, required) {
+		return fmt.Errorf("manifest required_partitions %v != device profile required %v (partition table changed, re-verify backup)", m.RequiredPartitions, required)
+	}
+	if err := manifestCoversRequired(m, snap.Slot, required); err != nil {
 		return err
 	}
 	for name, want := range m.Partitions {
@@ -2493,10 +2745,15 @@ type backupBinding struct {
 	Dir         string
 	CopyDir     string
 	Partitions  []string // 条目名，含 boot_a 等槽位
-	Hashes      map[string]string
-	Sizes       map[string]int64
-	Files       map[string]string
-	VerifiedAt  time.Time
+	// RequiredPartitions 校验时按机型分区表定的必需清单，
+	// 复检/flash plan 按它判覆盖，不再一刀切三件套。
+	RequiredPartitions []string
+	DevicePartitions   []string
+	PartitionsKnown    bool
+	Hashes             map[string]string
+	Sizes              map[string]int64
+	Files              map[string]string
+	VerifiedAt         time.Time
 }
 
 var (
@@ -2588,7 +2845,9 @@ func recheckBackupBindingHashes(ctx context.Context) bool {
 		manifest.Fingerprint != bind.Fingerprint ||
 		manifest.Model != bind.Model || manifest.Slot != bind.Slot ||
 		(bind.Version != "" && manifest.VersionStr != bind.Version) ||
-		manifestCoversRequired(manifest, bind.Slot) != nil {
+		(len(manifest.RequiredPartitions) > 0 && len(bind.RequiredPartitions) > 0 &&
+			!sameStringSet(manifest.RequiredPartitions, bind.RequiredPartitions)) ||
+		manifestCoversRequired(manifest, bind.Slot, bind.RequiredPartitions) != nil {
 		clearBackupBinding()
 		return false
 	}
@@ -2664,7 +2923,17 @@ var knownBackupPartitions = map[string]bool{
 	"dtbo": true, "recovery": true,
 }
 
+// validateBackupPartitions 最严口径（分区表未知时）校验清单。
 func validateBackupPartitions(parts []string) error {
+	return validateBackupPartitionsFor(parts, requiredBackupPartitions)
+}
+
+// validateBackupPartitionsFor 清单必须含全部机型必需分区；
+// 机型没有的 init_boot/vbmeta 不在 required 里，不再误拒。
+func validateBackupPartitionsFor(parts, required []string) error {
+	if len(required) == 0 {
+		required = requiredBackupPartitions
+	}
 	seen := map[string]bool{}
 	for _, part := range parts {
 		if !knownBackupPartitions[part] {
@@ -2675,7 +2944,7 @@ func validateBackupPartitions(parts []string) error {
 		}
 		seen[part] = true
 	}
-	for _, req := range requiredBackupPartitions {
+	for _, req := range required {
 		if !seen[req] {
 			return fmt.Errorf("required partition %q missing from verify list", req)
 		}

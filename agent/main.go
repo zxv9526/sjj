@@ -72,9 +72,10 @@ func constantTimeEqual(a, b string) bool {
 // （query 会进浏览器历史/代理日志）。
 //
 // 局域网明文 HTTP（:8766/:8768）收紧：该监听口上只接受来自
-// 私有/回环/CGNAT（组网）来源的配对令牌。万一客户把 8766 端口
-// 转发到公网、或主机直接有公网 IP，公网来源即使拿到令牌也不能
-// 经明文口冒充机主（改组网配置/加成员）；tailnet :8765 与本机
+// 私有/回环来源的配对令牌（最小权限：组网 CGNAT 来源应走
+// tailnet :8765，不经明文口；万一客户把 8766 端口转发到公网、
+// 或主机直接有公网 IP，公网/组网来源即使拿到令牌也不能经明文
+// 口冒充机主改组网配置/加成员/切换系统）；tailnet :8765 与本机
 // 接口不受影响，Android 局域网（私有 IP）与本机回环照常。
 // 无法判定本地监听口时（单元测试等）不额外限制，保持兼容。
 func tokenOK(r *http.Request) bool {
@@ -85,7 +86,7 @@ func tokenOK(r *http.Request) bool {
 		if _, port, err := net.SplitHostPort(local.String()); err == nil &&
 			(port == "8766" || port == "8768") {
 			src := remoteAddrIP(r.RemoteAddr)
-			if src == nil || !(isPrivateSourceIP(src) || isCGNAT(src)) {
+			if src == nil || !isPrivateSourceIP(src) {
 				return false
 			}
 		}

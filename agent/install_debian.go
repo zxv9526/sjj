@@ -1227,6 +1227,89 @@ type debianAgentOptions struct {
 	Hostname  string          // 仅 CarryOver 时使用
 	Token     string          // 仅 CarryOver 时使用
 	Config    tailscaleConfig // 仅 CarryOver 时使用（auth_key/control_url/remote_assist）
+	// 以下状态文件内容（原文，firstboot 以 0600 落盘）：双系统
+	// 两边共用同一身份/成员/聊天，切换后 APK 认同一台、家人令牌
+	// 与聊天记录不丢。ChatJSON 必须已经过 sanitizeChatForCarry
+	// （成员明文令牌已转哈希清除）；IdentityKey 为 identity.key
+	// 原文（私钥，只进 preseed 0600 与目标状态目录 0600，预览
+	// 打码、成功后 firstboot 自删）。媒体文件体积大不进 preseed，
+	// 不携带（聊天记录里的媒体引用在新系统可能打不开，如实说明）。
+	IdentityKey string
+	ChatJSON    string
+	SetupCode   string
+}
+
+// maxCarryChatBytes chat.json 进 preseed 的上限：preseed 是单个
+// 文件且 late_command 整行传输，聊天记录过大时只带最近消息
+// （成员全带），绝不把 preseed 撑到安装器读不了。
+const maxCarryChatBytes = 2 << 20
+
+// sanitizeChatForCarry 把 chat.json 清洗成可携带版本：成员明文
+// 令牌转 SHA-256 哈希并清除明文（只带哈希，不带明文令牌外泄），
+// 消息按上限从旧到新截断。损坏 JSON 返回错误，调用方 fail-closed
+// 拒绝携带（不静默丢成员/聊天，也不带损坏文件过去）。
+func sanitizeChatForCarry(b []byte) (string, error) {
+	var st chatStore
+	if err := json.Unmarshal(b, &st); err != nil {
+		return "", fmt.Errorf("chat.json 损坏，拒绝携带（成员/聊天不会静默丢失，请先修复或关闭 carry_over_config）")
+	}
+	for i := range st.Members {
+		if st.Members[i].Token != "" {
+			if st.Members[i].TokenHash == "" {
+				st.Members[i].TokenHash = memberTokenHash(st.Members[i].Token)
+			}
+			st.Members[i].Token = ""
+		}
+	}
+	out, err := json.Marshal(st)
+	if err != nil {
+		return "", err
+	}
+	for len(out) > maxCarryChatBytes && len(st.Messages) > 0 {
+		drop := len(st.Messages) / 4
+		if drop < 1 {
+			drop = 1
+		}
+		st.Messages = st.Messages[drop:]
+		if out, err = json.Marshal(st); err != nil {
+			return "", err
+		}
+	}
+	return string(out), nil
+}
+
+// collectCarryOverState 从状态目录收集可安全携带的状态文件：
+// identity.key（校验可解析才带，损坏 fail-closed 不带坏钥匙、
+// 也不静默换钥）、chat.json（清洗后）、setup-code.txt（8 位
+// 配置码，带过去后客户本地界面配置码不变）。文件不存在则对应
+// 项为空（新系统自行生成）；存在但损坏/不可读返回错误。
+func collectCarryOverState(dir string) (identity, chat, setup string, err error) {
+	if dir == "" {
+		return "", "", "", nil
+	}
+	if b, rerr := os.ReadFile(filepath.Join(dir, "identity.key")); rerr == nil {
+		if _, perr := parseIdentityKey(b); perr != nil {
+			return "", "", "", fmt.Errorf("identity.key 损坏，拒绝携带且不静默换钥：%v（请人工检查，或关闭 carry_over_config 后新系统生成新身份）", perr)
+		}
+		identity = strings.TrimSpace(string(b))
+	} else if !os.IsNotExist(rerr) {
+		return "", "", "", fmt.Errorf("identity.key 不可读，拒绝携带")
+	}
+	if b, rerr := os.ReadFile(filepath.Join(dir, "chat.json")); rerr == nil {
+		clean, cerr := sanitizeChatForCarry(b)
+		if cerr != nil {
+			return "", "", "", cerr
+		}
+		chat = clean
+	} else if !os.IsNotExist(rerr) {
+		return "", "", "", fmt.Errorf("chat.json 不可读，拒绝携带")
+	}
+	if b, rerr := os.ReadFile(filepath.Join(dir, "setup-code.txt")); rerr == nil {
+		if code := strings.TrimSpace(string(b)); len(code) == 8 && allDigits(code) {
+			setup = code
+		}
+	}
+	return identity, chat, setup, nil
 }
 
 func b64(s string) string {
@@ -1244,9 +1327,11 @@ func b64(s string) string {
 func buildFirstbootScript(opts debianAgentOptions) string {
 	carry := "0"
 	hostname, tok, cfgJSON := "", "", ""
+	identityKey, chatJSON, setupCode := "", "", ""
 	if opts.CarryOver {
 		carry = "1"
 		hostname, tok = opts.Hostname, opts.Token
+		identityKey, chatJSON, setupCode = opts.IdentityKey, opts.ChatJSON, opts.SetupCode
 		if b, err := json.Marshal(opts.Config); err == nil {
 			cfgJSON = string(b)
 		}
@@ -1266,6 +1351,9 @@ CARRY_OVER=__CARRY_OVER__
 HOSTNAME_B64='__HOSTNAME_B64__'
 TOKEN_B64='__TOKEN_B64__'
 TAILSCALE_JSON_B64='__TAILSCALE_JSON_B64__'
+IDENTITY_KEY_B64='__IDENTITY_KEY_B64__'
+CHAT_JSON_B64='__CHAT_JSON_B64__'
+SETUP_CODE_B64='__SETUP_CODE_B64__'
 
 log() { echo "family-nas-firstboot: $*"; }
 decode() { printf %s "$1" | base64 -d; }
@@ -1292,7 +1380,10 @@ if [ "$CARRY_OVER" = "1" ]; then
 	write_secret_file "$STATE_DIR/hostname" "$HOSTNAME_B64"
 	write_secret_file "$STATE_DIR/token" "$TOKEN_B64"
 	write_secret_file "$STATE_DIR/tailscale.json" "$TAILSCALE_JSON_B64"
-	log "restored hostname/token/tailscale.json into $STATE_DIR (0600)"
+	write_secret_file "$STATE_DIR/identity.key" "$IDENTITY_KEY_B64"
+	write_secret_file "$STATE_DIR/chat.json" "$CHAT_JSON_B64"
+	write_secret_file "$STATE_DIR/setup-code.txt" "$SETUP_CODE_B64"
+	log "restored hostname/token/tailscale.json/identity.key/chat.json/setup-code.txt into $STATE_DIR (0600)"
 else
 	log "carry-over disabled; agent will generate a new hostname/token and needs Tailscale config on first run"
 fi
@@ -1371,6 +1462,9 @@ rm -f /usr/local/sbin/family-nas-firstboot.sh
 		"__HOSTNAME_B64__", b64(hostname),
 		"__TOKEN_B64__", b64(tok),
 		"__TAILSCALE_JSON_B64__", b64(cfgJSON),
+		"__IDENTITY_KEY_B64__", b64(identityKey),
+		"__CHAT_JSON_B64__", b64(chatJSON),
+		"__SETUP_CODE_B64__", b64(setupCode),
 	)
 	return r.Replace(script)
 }
@@ -2149,6 +2243,13 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 	if buildAuthKey != "" {
 		cfg.AuthKey = buildAuthKey
 	}
+	// 暂停状态必须携带：内存已暂停但配置文件 RemoteAssist 为空
+	// （损坏 fail-closed 等）时，携带过去的配置也要显式暂停，
+	// 不能让新系统开机默认开启远程、洗掉客户的暂停。
+	if !remoteIsEnabled() {
+		paused := false
+		cfg.RemoteAssist = &paused
+	}
 	agentOpts := debianAgentOptions{
 		URL:       req.AgentURL,
 		SHA256:    req.AgentSHA256,
@@ -2156,6 +2257,24 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		Hostname:  snapshotUI().Hostname,
 		Token:     token,
 		Config:    cfg,
+	}
+	if carryOver {
+		// 身份/成员/聊天/配置码一并携带（清洗与校验见
+		// collectCarryOverState）：损坏即 fail-closed 阻断，
+		// 不静默丢成员、不带坏钥匙、不带明文成员令牌。
+		_ = identityPrivateKey() // 确保身份已持久化再收集
+		if !identityOK() {
+			setDebianState(debianInstallState{State: "blocked", MirrorHost: req.MirrorHost, Checks: pre.Checks, Message: "身份密钥损坏（fail-closed），拒绝携带；请人工检查 identity.key 或关闭 carry_over_config"})
+			writeJSON(w, map[string]any{"ok": false, "state": "blocked", "error": "identity.key 损坏或不可用，拒绝携带且不静默换钥；请人工检查状态目录 identity.key，或关闭 carry_over_config（新系统将生成新身份，APK 需重新认机）"})
+			return
+		}
+		identityKey, chatJSON, setupCode, cerr := collectCarryOverState(cfgDir)
+		if cerr != nil {
+			setDebianState(debianInstallState{State: "blocked", MirrorHost: req.MirrorHost, Checks: pre.Checks, Message: cerr.Error()})
+			writeJSON(w, map[string]any{"ok": false, "state": "blocked", "error": cerr.Error()})
+			return
+		}
+		agentOpts.IdentityKey, agentOpts.ChatJSON, agentOpts.SetupCode = identityKey, chatJSON, setupCode
 	}
 	preseed := buildDebianPreseedWithIdentity(req.MirrorHost, username, password, targetDisk, targetIdentity, agentOpts)
 	maskedPreseed := maskPreseedPreview(preseed, password, token, cfg.AuthKey)
@@ -2167,8 +2286,19 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 	// 确认后变化，binding 即变化（只进哈希，不进明文）。
 	carryIDHash := ""
 	if carryOver {
-		sum := sha256.Sum256([]byte(agentOpts.Hostname + "\x00" + token + "\x00" + cfg.AuthKey + "\x00" + cfg.ControlURL))
-		carryIDHash = hex.EncodeToString(sum[:])
+		// 携带面全部进哈希：身份/聊天/配置码/暂停状态任一在确认
+		// 后变化 binding 即变化，须重新确认（只进哈希不进明文）。
+		remoteAssist := "nil"
+		if cfg.RemoteAssist != nil {
+			remoteAssist = fmt.Sprintf("%v", *cfg.RemoteAssist)
+		}
+		h := sha256.New()
+		for _, part := range []string{agentOpts.Hostname, token, cfg.AuthKey, cfg.ControlURL,
+			remoteAssist, agentOpts.IdentityKey, agentOpts.ChatJSON, agentOpts.SetupCode} {
+			h.Write([]byte(part))
+			h.Write([]byte{0})
+		}
+		carryIDHash = hex.EncodeToString(h.Sum(nil))
 	}
 	binding := debianBindingWithIdentity(targetIdentity, req.MirrorHost,
 		req.KernelURL, req.KernelSHA256, req.InitrdURL, req.InitrdSHA256,

@@ -88,6 +88,71 @@ var destructivePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(curl|wget|invoke-webrequest|invoke-restmethod|\biwr\b|\birm\b|certutil|bitsadmin|downloadfile|downloadstring)\b.*(&&|;|\|)\s*(powershell|pwsh|cmd|sh|bash|start-process|start|&|\./|\.\\).*(\.ps1|\.bat|\.cmd|\.sh|\.exe)`),
 	regexp.MustCompile(`(?i)\bpowershell(\.exe)?\b.*\s-(file|f)\s+\S+\.(ps1|bat|cmd)\b`),
 	regexp.MustCompile(`(?i)\bcertutil\b.*(-decode|/decode)\b.*(&&|;).*(\.exe|\.ps1|\.bat)`),
+	// 与 NAS 侧一致补拦：Linux/Windows 绕过 danger 的结构化操作
+	// 一律拦（本 exe 同样不开放真刷/改引导/改分区，只走结构化接口）：
+	// efibootmgr 全拦（含只读查看：看当前/默认系统走
+	// /system/status，不靠 exec 摸引导项，更不许 exec 改 BootNext/
+	// BootOrder 绕过确认与冷却）；grub-reboot/bootctl 写引导同理。
+	regexp.MustCompile(`(?i)\befibootmgr\b`),
+	regexp.MustCompile(`(?i)\b(grub-reboot|grub-set-default|grub2-reboot|grub2-set-default|efivar)\b`),
+	regexp.MustCompile(`(?i)\bbootctl\b.*\b(set-default|set-oneshot|set-timeout|install|remove|update)\b`),
+	regexp.MustCompile(`>\s*/sys/firmware/efi`),
+	// 重启/关机：systemctl/loginctl 子命令与命令位置的
+	// reboot/poweroff/halt 全拦（切换重启只走 /system/switch
+	// plan 绑定的 reboot）。adb/fastboot reboot 是手机普通重启，
+	// 不在命令位置、不命中，仍放行（见 allowed 测试）。
+	regexp.MustCompile(`(?i)\b(systemctl|loginctl)\s+(--\S+\s+)*(reboot|poweroff|halt|kexec|rescue|emergency|suspend|hibernate)\b`),
+	regexp.MustCompile(`(?i)(^|[;|&]\s*)(reboot|poweroff|halt)(\s|$|[;|&])`),
+	regexp.MustCompile(`(?i)\b(sudo|doas)\s+(-\S+\s+)*?(reboot|poweroff|halt)\b`),
+	regexp.MustCompile(`(?i)\b(command|exec|nohup|setsid|busybox|xargs)\s+(reboot|poweroff|halt)\b`),
+	regexp.MustCompile(`(?i)(\b(env|timeout)\s+(\S+\s+){0,2}?|-c\s+)(reboot|poweroff|halt)\b`),
+	regexp.MustCompile(`(?i)\b(init|telinit)\s+[06]\b`),
+	// 分区/格式化工具全拦（含 fdisk -l 等只读用法：看盘走
+	// lsblk/blkid 与 /detect，不靠 exec 摸分区表后手工改）。
+	regexp.MustCompile(`(?i)\b(parted|fdisk|sfdisk|cfdisk|sgdisk|gdisk)\b`),
+	regexp.MustCompile(`(?i)\b(pvcreate|vgcreate|lvcreate|pvremove|vgremove|lvremove|zpool\s+destroy|mdadm\b.*(--zero-superblock|--create|--stop|--fail|--remove))\b`),
+	// dd 写块设备补空格/等号变体；cp/mv/tee/install/cat 重定向
+	// 直写块设备同理（dd of=/dev/ 与 > /dev/sdX 已在上方覆盖）。
+	regexp.MustCompile(`(?i)\bdd\b.*\bof\s*=\s*/dev/`),
+	regexp.MustCompile(`(?i)\b(cp|mv|tee|install)\b[^;|&]*\s/dev/(sd[a-z]|nvme\d|mmcblk\d|hd[a-z]|vd[a-z]|xvd[a-z]|loop\d|dm-\d|mapper/|disk/)`),
+	regexp.MustCompile(`>\s*/dev/(hd[a-z]|vd[a-z]|xvd[a-z]|loop\d|dm-\d|mapper/|disk/)`),
+	// Windows 分区/卷/加密绕过：缩分区装双系统、卸卷、关 BitLocker
+	// 都必须走结构化接口+客户确认，exec 里一律拦（含只读的
+	// mountvol/manage-bde -status：看状态走 /detect，不靠 exec
+	// 摸卷 GUID 后手工改）。Get-Partition/Get-Volume 等只读 cmdlet
+	// 不在此列，仍可诊断。
+	regexp.MustCompile(`(?i)\b(resize-partition|new-partition|set-partition|set-disk|add-partitionaccesspath|remove-partitionaccesspath|set-volume|optimize-volume|repair-volume)\b`),
+	regexp.MustCompile(`(?i)\b(mountvol|manage-bde|reagentc|bootsect|bootcfg|diskshadow|cipher\s+/w)\b`),
+	regexp.MustCompile(`(?i)\b(enable-bitlocker|disable-bitlocker|suspend-bitlocker|resume-bitlocker|clear-bitlockerautounlock|unlock-bitlocker|lock-bitlocker)\b`),
+	regexp.MustCompile(`(?i)\bfsutil\s+(volume\s+(dismount|setvaliddata|setzerodata|filelayout)|dirty\s+set|file\s+setvaliddata|usn\s+deletejournal|reparsepoint\s+delete)\b`),
+	regexp.MustCompile(`(?i)\bvssadmin\s+(resize|create\s+shadow)\b`),
+	regexp.MustCompile(`(?i)\bchkdsk(\.exe)?\s+[a-z]:.*\s/[frx]\b`),
+	// 落脚本执行绕过：把命令写进 .ps1/.bat/.cmd/.vbs/.js/.sh 再
+	// 执行，等于绕过本黑名单逐条审查。写脚本文件、下载脚本文件、
+	// 执行脚本文件三步任一出现即拦；客服正常操作直接写明文命令。
+	// 读脚本（cat x.sh / Get-Content x.ps1）不在此列。
+	regexp.MustCompile(`(?i)\b(set-content|add-content|out-file|tee-object|new-item)\b[^;|&]*\.(ps1|bat|cmd|vbs|jse?|wsf|hta|sh)\b`),
+	regexp.MustCompile(`(?i)(^|[;|&]\s*)(echo|printf|cat)\b[^;|&]*>\s*[^\s;|&]*\.(ps1|bat|cmd|vbs|jse?|wsf|hta|sh)\b`),
+	regexp.MustCompile(`(?i)>\s*[^\s;|&]*\.(ps1|bat|cmd|vbs|jse?|wsf|hta|sh)(\s|$|[;|&])`),
+	regexp.MustCompile(`(?i)\b(curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|downloadfile|certutil|bitsadmin)\b[^;|&]*\.(ps1|bat|cmd|vbs|jse?|wsf|hta|sh)\b`),
+	regexp.MustCompile(`(?i)(^|[;|&]\s*)(&|call|start|start-process|invoke-item|\.\\|\./|\.\s+)\s*[^\s;|&]*\.(ps1|bat|cmd|vbs|jse?|wsf|hta|sh)\b`),
+	regexp.MustCompile(`(?i)\bcmd(\.exe)?\s+/c\s+[^;|&]*\.(bat|cmd)\b`),
+	regexp.MustCompile(`(?i)\b(wscript|cscript|mshta)(\.exe)?\b`),
+	regexp.MustCompile(`(?i)\b(powershell|pwsh)(\.exe)?\b.*\s-(file|f)\s+\S+\.(ps1|bat|cmd|vbs|jse?|wsf|hta)\b`),
+	regexp.MustCompile(`(?i)(^|[;|&]\s*)(bash|sh|zsh|source)\s+[^\s;|&]*\.sh\b`),
+	regexp.MustCompile(`(?i)\bset-executionpolicy\b`),
+	// LOLBin/持久化绕过：借系统二进制执行任意代码、建计划任务/
+	// 服务/Run 项绕开当次审查，exec 里一律拦。
+	regexp.MustCompile(`(?i)\b(rundll32|regsvr32|installutil|regasm|regsvcs|msbuild)(\.exe)?\b`),
+	regexp.MustCompile(`(?i)\b(schtasks(\.exe)?\s+/create|sc(\.exe)?\s+create|new-service)\b`),
+	regexp.MustCompile(`(?i)\bwmic\s+process\s+call\s+create\b`),
+	regexp.MustCompile(`(?i)\breg(\.exe)?\s+add\b[^;|&]*currentversion\\run`),
+	// Linux 分区/引导绕过补漏：扩缩文件系统、LVM 改大小、装引导、
+	// 挂载块设备改系统分区，与 parted/fdisk 同级全拦。
+	regexp.MustCompile(`(?i)\b(resize2fs|ntfsresize|btrfs\s+filesystem\s+resize|xfs_growfs|lvresize|lvextend|lvreduce|pvresize|mkswap|grub-install|grub2-install|update-grub|kernel-install)\b`),
+	regexp.MustCompile(`(?i)\bcryptsetup\b`),
+	regexp.MustCompile(`(?i)(^|[;|&]\s*)(sudo\s+)?mount\s+[^;|&]*(/dev/|remount)`),
+	regexp.MustCompile(`(?i)\bumount\s+(-\S+\s+)*(/|/boot|/boot/efi|/efi)(\s|$|[;|&])`),
 }
 
 var (

@@ -115,7 +115,8 @@ abstract class FamilyModule extends ChatModule {
                     loadingMembers = false;
                     if (!isKnownServerBase(base)) return;
                     if (contactNames.isEmpty())
-                        contactsEmptyDesc = "连不上小主机，确认开机后重新进入本页";
+                        contactsEmptyDesc = connErrorLabel(e)
+                                + "。处理后重新进入本页";
                     renderContacts();
                 });
             }
@@ -168,9 +169,14 @@ abstract class FamilyModule extends ChatModule {
                 InputStream respIn = code < 300 ? c.getInputStream() : c.getErrorStream();
                 String body = respIn == null ? "" : new String(
                         readAllBytesCompat(respIn), StandardCharsets.UTF_8);
-                if (code < 200 || code >= 300) throw new Exception(body);
-                String ft = new JSONObject(body).optString("family_token");
+                if (code < 200 || code >= 300) throw new HttpStatusException(code);
+                JSONObject joined = new JSONObject(body);
+                String ft = joined.optString("family_token");
                 if (ft.isEmpty()) throw new Exception("empty family_token");
+                // 服务端给了成员 id 就保存：判“我的消息”认 id 不认名字
+                String memberId = memberIdOf(joined);
+                if (memberId.isEmpty()) memberId = joined.optString("id").trim();
+                final String joinedMemberId = memberId;
                 handler.post(() -> {
                     // 加入途中服务器被切换：令牌属于旧服务器，不能存到新服务器名下
                     if (!isKnownServerBase(base)) {
@@ -183,6 +189,9 @@ abstract class FamilyModule extends ChatModule {
                     e.putString(KEY_NAME, name);
                     putSecret(e, KEY_FAMILY_TOKEN, ft);
                     putSecret(e, KEY_AGENT_TOKEN, pairingToken);
+                    if (!joinedMemberId.isEmpty()) {
+                        e.putString(KEY_MEMBER_ID, joinedMemberId);
+                    }
                     e.apply();
                     Toast.makeText(this, "已加入家庭", Toast.LENGTH_SHORT).show();
                     // 不重置消息游标：同服务器重新加入时重置会全量重拉并重复渲染；
@@ -191,8 +200,16 @@ abstract class FamilyModule extends ChatModule {
                     loadMembers();
                 });
             } catch (Exception e) {
-                handler.post(() -> Toast.makeText(this,
-                        "加入失败，请确认地址和配对令牌", Toast.LENGTH_SHORT).show());
+                int code = httpStatusOf(e);
+                String msg = code == 401 || code == 403
+                        ? "加入失败：配对令牌不对，或远程控制已暂停（"
+                                + code + "），请核对令牌后重试"
+                        : code > 0
+                                ? "加入失败：小主机返回错误（" + code + "），稍后再试"
+                                : "加入失败：连不上小主机，请确认地址正确、"
+                                        + "小主机已开机且手机连同一 WiFi 或组网已连接";
+                handler.post(() -> Toast.makeText(this, msg,
+                        Toast.LENGTH_LONG).show());
             } finally {
                 if (c != null) c.disconnect();
             }
@@ -297,8 +314,10 @@ abstract class FamilyModule extends ChatModule {
                     if (seq != systemStatusSeq || switchingSystem
                             || systemStatusText == null) return;
                     currentSystem = "";
-                    systemStatusText.setText("读不到当前系统（小主机离线或未装双系统），"
-                            + "先确认连接后再切换");
+                    systemStatusText.setText(httpStatusOf(e) > 0
+                            ? "读不到当前系统：" + connErrorLabel(e)
+                            : "读不到当前系统（小主机离线或未装双系统），"
+                                    + "先确认连接后再切换");
                     setSystemSwitchEnabled(false, "长按切换系统（先连接小主机）");
                 });
             }
@@ -392,7 +411,9 @@ abstract class FamilyModule extends ChatModule {
                 handler.post(() -> {
                     switchingSystem = false;
                     if (systemStatusText != null)
-                        systemStatusText.setText("切换未执行：" + e.getMessage()
+                        systemStatusText.setText("切换未执行："
+                                + (httpStatusOf(e) > 0 ? connErrorLabel(e)
+                                        : e.getMessage())
                                 + "（重新进入本页会刷新当前系统）");
                     // 保留错误文案不被刷新覆盖；按钮按已知当前系统恢复可用
                     boolean known = "debian".equals(currentSystem)
@@ -421,7 +442,7 @@ abstract class FamilyModule extends ChatModule {
             InputStream in = code < 300 ? c.getInputStream() : c.getErrorStream();
             String resp = in == null ? "" : new String(
                     readAllBytesCompat(in), StandardCharsets.UTF_8);
-            if (code < 200 || code >= 300) throw new Exception("http " + code + " " + resp);
+            if (code < 200 || code >= 300) throw new HttpStatusException(code);
             return resp;
         } finally {
             c.disconnect();

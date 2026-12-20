@@ -39,12 +39,19 @@ type DangerPlan struct {
 	// BindingSHA256 绑定全部执行参数（下载 URL/内容哈希/carry_over/
 	// 工作目录/preseed 打码哈希等）的哈希，只进哈希不进明文。
 	BindingSHA256 string `json:"binding_sha256,omitempty"`
+	// BootEntry 双系统切换绑定的实际引导项（Windows 侧 Debian 项
+	// GUID / Debian 侧 Windows Boot Manager 编号如 0002）：客户
+	// 确认的是这一个引导项，确认后引导项变化 plan_id 即变化、
+	// 旧确认失效，执行端不得拿旧确认去切新出现的引导项。
+	BootEntry string `json:"boot_entry,omitempty"`
 	// StageNote 当前阶段的系统说明（如 ESP/BCD 未实现未真机验证、
 	// 本次仅 staged），由系统生成并展示给客户。
 	StageNote string `json:"stage_note,omitempty"`
 }
 
 var planSHARe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
+var bootEntryRe = regexp.MustCompile(`^(\{[0-9a-fA-F-]{36}\}|[0-9a-fA-F]{4})$`)
 
 func (p *DangerPlan) validate() error {
 	if p == nil {
@@ -61,6 +68,7 @@ func (p *DangerPlan) validate() error {
 	p.BusType = strings.TrimSpace(p.BusType)
 	p.LinuxDevice = strings.TrimSpace(p.LinuxDevice)
 	p.BindingSHA256 = strings.ToLower(strings.TrimSpace(p.BindingSHA256))
+	p.BootEntry = strings.TrimSpace(p.BootEntry)
 	p.StageNote = strings.TrimSpace(p.StageNote)
 	if p.Op == "" || p.Device == "" {
 		return fmt.Errorf("plan op/device required")
@@ -68,7 +76,7 @@ func (p *DangerPlan) validate() error {
 	if p.ImageSHA != "" && !planSHARe.MatchString(p.ImageSHA) {
 		return fmt.Errorf("plan image_sha256 must be 64 hex")
 	}
-	for _, s := range []string{p.Op, p.Device, p.Partition, p.ImageName, p.EraseScope,
+	for _, s := range []string{p.Op, p.Device, p.Partition, p.ImageName, p.EraseScope, p.BootEntry,
 		p.DiskModel, p.DiskSerial, p.BusType, p.LinuxDevice, p.StageNote} {
 		if len([]rune(s)) > 300 || strings.ContainsAny(s, "\r\n") {
 			return fmt.Errorf("plan field too long or newline")
@@ -79,6 +87,14 @@ func (p *DangerPlan) validate() error {
 	}
 	if p.BindingSHA256 != "" && !planSHARe.MatchString(p.BindingSHA256) {
 		return fmt.Errorf("plan binding_sha256 must be 64 hex")
+	}
+	if p.BootEntry != "" && !bootEntryRe.MatchString(p.BootEntry) {
+		return fmt.Errorf("plan boot_entry must be a {GUID} or 4-hex EFI boot number")
+	}
+	if p.Op == "system_switch" && (p.BootEntry == "" || p.BindingSHA256 == "") {
+		// 切换 plan 必须绑定实测引导项与参数哈希：无引导项的
+		// plan（旧版/伪造）一律拒绝推送与执行，fail-closed。
+		return fmt.Errorf("system_switch plan requires boot_entry and binding_sha256")
 	}
 	if p.LinuxDevice != "" && !strings.HasPrefix(p.LinuxDevice, "/dev/") {
 		return fmt.Errorf("plan linux_device must be a /dev path")
@@ -123,6 +139,9 @@ func renderPlanText(p *DangerPlan, note string) (title, body, confirm string) {
 	}
 	if p.Partition != "" {
 		fmt.Fprintf(&sb, "分区：%s\n", p.Partition)
+	}
+	if p.BootEntry != "" {
+		fmt.Fprintf(&sb, "目标引导项：%s\n", p.BootEntry)
 	}
 	if p.ImageName != "" {
 		fmt.Fprintf(&sb, "镜像：%s\n镜像 SHA256：%s\n", p.ImageName, p.ImageSHA)

@@ -26,8 +26,8 @@ import (
 
 func TestSwitchPlanBindsReboot(t *testing.T) {
 	for _, target := range []string{"debian", "windows"} {
-		yes := buildSwitchPlan(target, true)
-		no := buildSwitchPlan(target, false)
+		yes := buildSwitchPlan(target, true, "0002")
+		no := buildSwitchPlan(target, false, "0002")
 		if yes.planID() == no.planID() {
 			t.Fatalf("%s: reboot true/false must have different plan_id", target)
 		}
@@ -106,16 +106,16 @@ func TestSetBootNextReadbackVerify(t *testing.T) {
 		}
 	}
 	runBootCmd = seq("BootNext: 0002\nBoot0001* debian\nBoot0002* Windows Boot Manager\n")
-	if err := setBootNext(context.Background(), "windows"); err != nil {
+	if err := setBootNext(context.Background(), "windows", "0002"); err != nil {
 		t.Fatalf("readback match should pass: %v", err)
 	}
 	runBootCmd = seq("BootNext: 0001\nBoot0001* debian\nBoot0002* Windows Boot Manager\n")
-	if err := setBootNext(context.Background(), "windows"); err == nil ||
+	if err := setBootNext(context.Background(), "windows", "0002"); err == nil ||
 		!strings.Contains(err.Error(), "回读校验失败") {
 		t.Fatalf("readback mismatch must fail: %v", err)
 	}
 	runBootCmd = seq("Boot0001* debian\nBoot0002* Windows Boot Manager\n")
-	if err := setBootNext(context.Background(), "windows"); err == nil {
+	if err := setBootNext(context.Background(), "windows", "0002"); err == nil {
 		t.Fatal("missing BootNext on readback must fail")
 	}
 }
@@ -189,7 +189,11 @@ func postSwitch(t *testing.T, body string) map[string]any {
 func TestSwitchHandlerRebootMismatchPermissionAndCooldown(t *testing.T) {
 	target, restore := switchHandlerFixture(t)
 	defer restore()
-	planNo := buildSwitchPlan(target, false)
+	entry := "0002"
+	if target == "debian" {
+		entry = "{11111111-2222-3333-4444-555555555555}"
+	}
+	planNo := buildSwitchPlan(target, false, entry)
 	// 推送并确认 reboot=false 的 plan。
 	planJSON, _ := json.Marshal(planNo)
 	req := httptest.NewRequest(http.MethodPost, "/phone/instruct",
@@ -400,7 +404,7 @@ func TestInstructPostOnlyTTLAndPauseRevokesPending(t *testing.T) {
 		t.Fatalf("GET instruct must 405, got %d", rec.Code)
 	}
 	// 推送 pending danger（未确认），暂停后应作废且不能再确认。
-	planJSON, _ := json.Marshal(buildSwitchPlan("windows", false))
+	planJSON, _ := json.Marshal(buildSwitchPlan("windows", false, "0002"))
 	req = httptest.NewRequest(http.MethodPost, "/phone/instruct",
 		strings.NewReader(fmt.Sprintf(`{"danger":true,"plan":%s}`, planJSON)))
 	req.Header.Set("X-Agent-Token", token)

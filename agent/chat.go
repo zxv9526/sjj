@@ -16,6 +16,11 @@ package main
 // 局域网 :8766 额外暴露发现与管理员下发（tailnet :8765 不暴露）：
 //   GET  /api/discover      无鉴权识别信息（同 UDP 发现回复，无机密），供子网扫描兜底
 //   GET  /api/admin/config  管理员下发状态（需 X-Agent-Token），不回显机密明文
+// 敏感接口（admin/system/switch/phone/instruct）在局域网口另加
+// 来源收紧：只认私有/回环来源（lanSensitiveOnly），公网/组网
+// 来源即使带正确令牌也拒绝——组网应走 tailnet :8765，明文口
+// 不给敏感操作留公网/跨网入口。无令牌一律不暴露（admin 首次
+// 配置除外：私有来源+配置码+2 小时窗口，见 discovery.go）。
 //   POST /api/admin/config  管理员下发组网机密 {auth_key, control_url}；
 //                           带正确令牌任意时可改，无令牌仅限未配置机器
 //                           启动 2 小时内由私有 IP 首次配置一次（见 discovery.go）
@@ -60,6 +65,8 @@ type chatMessage struct {
 	MediaType   string `json:"media_type,omitempty"`
 	MediaSize   int64  `json:"media_size,omitempty"`
 	DurationSec int    `json:"duration_sec,omitempty"`
+	ClientMsgID string `json:"client_msg_id,omitempty"` // 客户端幂等键，重发去重
+	MemberID    string `json:"member_id,omitempty"`     // 发送者稳定 ID，判“我的消息”不用名字
 }
 
 type mediaMeta struct {
@@ -296,7 +303,7 @@ func handleChatMembers(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				addOp("家庭成员重新加入（令牌已轮换）：" + name)
-				writeJSON(w, map[string]any{"ok": true, "name": m.Name, "family_token": token, "existing": true})
+				writeJSON(w, map[string]any{"ok": true, "name": m.Name, "family_token": token, "member_id": m.ID, "existing": true})
 				return
 			}
 		}
@@ -313,7 +320,7 @@ func handleChatMembers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		addOp("家庭成员加入：" + name)
-		writeJSON(w, map[string]any{"ok": true, "name": m.Name, "family_token": token})
+		writeJSON(w, map[string]any{"ok": true, "name": m.Name, "family_token": token, "member_id": m.ID})
 	case http.MethodDelete:
 		// 撤销成员：配对令牌可撤销任何人（暂停时拒绝）；成员只能撤销自己。
 		// 撤销即删除记录，令牌立即失效；之后同名重新加入是新 ID，
@@ -398,8 +405,9 @@ func handleChatMessages(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": true, "messages": out, "last_id": last, "has_more": hasMore})
 	case http.MethodPost:
 		var req struct {
-			From string `json:"from"`
-			Text string `json:"text"`
+			From        string `json:"from"`
+			Text        string `json:"text"`
+			ClientMsgID string `json:"client_msg_id"`
 		}
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&req) != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
@@ -417,11 +425,26 @@ func handleChatMessages(w http.ResponseWriter, r *http.Request) {
 				from = "机主"
 			}
 		}
+		cmid := strings.TrimSpace(req.ClientMsgID)
+		if len(cmid) > 128 {
+			http.Error(w, "bad request: client_msg_id too long", http.StatusBadRequest)
+			return
+		}
 		now := time.Now()
 		chatMu.Lock()
 		st := loadChatLocked()
+		if cmid != "" { // 幂等：同发送者同 client_msg_id 重发直接回原消息
+			for _, m := range st.Messages {
+				if m.ClientMsgID == cmid && m.From == from {
+					chatMu.Unlock()
+					writeJSON(w, map[string]any{"ok": true, "message": m, "duplicate": true})
+					return
+				}
+			}
+		}
 		msg := chatMessage{ID: st.NextID, From: from, Text: text,
-			Time: now.Format(time.RFC3339), UnixMs: now.UnixMilli()}
+			Time: now.Format(time.RFC3339), UnixMs: now.UnixMilli(),
+			ClientMsgID: cmid, MemberID: caller.MemberID}
 		st.NextID++
 		st.Messages = append(st.Messages, msg)
 		if err := saveChatLocked(st); err != nil {
@@ -702,10 +725,26 @@ func handleChatMedia(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	chatMu.Lock()
 	st := loadChatLocked()
+	cmid := strings.TrimSpace(r.URL.Query().Get("client_msg_id"))
+	if len(cmid) > 128 {
+		cmid = ""
+	}
+	if cmid != "" {
+		for _, m := range st.Messages {
+			if m.ClientMsgID == cmid && m.From == from {
+				chatMu.Unlock()
+				_ = os.Remove(finalPath)
+				_ = os.Remove(filepath.Join(mediaDir(), id+".json"))
+				writeJSON(w, map[string]any{"ok": true, "message": m, "duplicate": true,
+					"url": "/api/media/" + m.MediaID})
+				return
+			}
+		}
+	}
 	msg := chatMessage{ID: st.NextID, From: from, Text: label,
 		Time: now.Format(time.RFC3339), UnixMs: now.UnixMilli(), Kind: kind,
 		MediaID: id, MediaName: name, MediaType: ctype, MediaSize: size,
-		DurationSec: duration}
+		DurationSec: duration, ClientMsgID: cmid, MemberID: caller.MemberID}
 	st.NextID++
 	st.Messages = append(st.Messages, msg)
 	if err := saveChatLocked(st); err != nil {
@@ -954,28 +993,43 @@ func handleLANAdminConfig(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// lanSensitiveOnly 局域网敏感接口来源收紧：只接受私有/回环
+// 来源。来源只认 RemoteAddr，不看转发头。鉴权仍由各 handler
+// 自己做（配对令牌/首次配置码），本层只收紧暴露面。
+func lanSensitiveOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if src := remoteAddrIP(r.RemoteAddr); src == nil || !isPrivateSourceIP(src) {
+			http.Error(w, "forbidden: LAN sensitive endpoint requires private source", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		next(w, r)
+	}
+}
+
 var chatLANOnce sync.Once
 
 // startChatLAN 在 :8766 提供聊天接口，覆盖本机（127.0.0.1:8766，APK 本机 agent）
 // 与局域网（小主机局域网IP:8766，家人手机直连）。只暴露聊天、发现/健康检查
-// 与管理员下发配置，不暴露 /exec 等远程控制接口；聊天接口仍需成员/配对令牌
+// 与管理员下发配置，不暴露 /exec 等远程控制接口；切换/推确认等敏感
+// 接口经 lanSensitiveOnly 只认私有/回环来源且仍需配对令牌；聊天接口仍需成员/配对令牌
 // 鉴权，/health 与 /api/discover 只回识别信息（无机密）供扫描认机器。
 func startChatLAN() {
 	chatLANOnce.Do(func() {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/health", handleLANHealth)
 		mux.HandleFunc("/api/discover", handleDiscover)
-		mux.HandleFunc("/api/admin/config", handleLANAdminConfig)
+		mux.HandleFunc("/api/admin/config", lanSensitiveOnly(handleLANAdminConfig))
 		mux.HandleFunc("/api/messages", handleChatMessages)
 		mux.HandleFunc("/api/members", handleChatMembers)
 		mux.HandleFunc("/api/media", handleChatMedia)
 		mux.HandleFunc("/api/media/", handleChatMediaGet)
 		mux.HandleFunc("/api/files", handleFiles)
 		mux.HandleFunc("/api/files/", handleFiles)
-		mux.HandleFunc("/system/status", handleSystemStatus)
-		mux.HandleFunc("/system/switch", handleSystemSwitch)
-		mux.HandleFunc("/phone/instruct", handleInstruct)
-		mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
+		mux.HandleFunc("/system/status", lanSensitiveOnly(handleSystemStatus))
+		mux.HandleFunc("/system/switch", lanSensitiveOnly(handleSystemSwitch))
+		mux.HandleFunc("/phone/instruct", lanSensitiveOnly(handleInstruct))
+		mux.HandleFunc("/phone/instruct/status", lanSensitiveOnly(handleInstructStatus))
 		var ln net.Listener
 		port := chatLANPort
 		for {

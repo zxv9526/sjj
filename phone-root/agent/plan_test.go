@@ -7,9 +7,15 @@ import (
 )
 
 func testPlan() *DangerPlan {
-	return &DangerPlan{Op: "phone_flash", Device: "serial123", Partition: "boot",
-		ImageName: "boot.img", ImageSHA: strings.Repeat("a", 64),
-		EraseScope: "boot 分区", Reversible: true}
+	return &DangerPlan{Op: "phone_flash", Device: "serial123", Serial: "serial123",
+		Partition: "boot_a", ImageName: "boot.img", ImageSHA: strings.Repeat("a", 64),
+		EraseScope: "boot_a 分区", Reversible: true,
+		Codename: "panther", Model: "Pixel 7", Fingerprint: testFingerprint,
+		Slot: "a", UnlockState: "unlocked", BackupDir: "backup/panther_serial123",
+		RequiredPartitions: []string{"boot", "init_boot", "vbmeta"},
+		Steps: []DangerPlanStep{{Partition: "boot_a", ImageName: "boot.img",
+			ImageSHA: strings.Repeat("a", 64), BackupPartition: "boot",
+			BackupSHA: strings.Repeat("c", 64)}}}
 }
 
 func setupPlanAck(t *testing.T) (*DangerPlan, string) {
@@ -19,6 +25,10 @@ func setupPlanAck(t *testing.T) (*DangerPlan, string) {
 	if err := p.validate(); err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := storeFlashPlan(p, flashPlanTTL); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(clearStoredFlashPlan)
 	instructMu.Lock()
 	instructID++
 	instructDanger = true

@@ -92,6 +92,10 @@ abstract class AppBase extends Activity {
     // hostname 只是展示名，仿冒同名机器没有私钥签不出 nonce。
     protected static final String KEY_SERVER_IDENTITY = "chat_server_identity";
     protected static final String KEY_NAME = "chat_name";
+    // 本机成员 id（服务端加入家庭/消息回执里给了才保存）：判断“我的消息”
+    // 只认成员 id，不认名字相等（同名/配对令牌冒名都会误判）。
+    // 换服务器时随令牌一并清除，见 saveServerAddress。
+    protected static final String KEY_MEMBER_ID = "member_id";
     protected static final String KEY_FAMILY_TOKEN = "family_token";
     protected static final String KEY_AGENT_TOKEN = "agent_token";
     protected static final String KEY_ELDER = "elder_mode"; // 大字简洁开关（键名沿用旧版，老用户选择不丢）
@@ -289,6 +293,9 @@ abstract class AppBase extends Activity {
     protected static final class ChatEntry {
         long id;                 // 服务端消息 id，0=未确认
         String localId = "";     // 本机消息唯一 id（UUID）
+        String clientMsgId = ""; // 发送幂等 id：首次发送生成、重发复用同一值，
+                                 // 服务端按此去重后重发不再产生重复消息
+        String memberId = "";    // 发送者成员 id（服务端给了才有，判“我的”用）
         String from = "";
         String text = "";        // 气泡显示文本
         String serverText = "";  // 服务端原文（对账匹配用）
@@ -733,21 +740,36 @@ abstract class AppBase extends Activity {
         boolean changed = !next.equals(prev);
         String vfp = verifiedFingerprint == null ? "" : verifiedFingerprint.trim();
         String knownFp = storedAddr(KEY_SERVER_IDENTITY);
+        // 身份 fail-closed（第二道防线，NetModule 发现路径已先拦）：
+        // 带“已验证 hostname”来保存、却拿不出验签指纹、且名字与已保存
+        // 小主机相同 —— 这正是无签名同名仿冒机器的形状。直接拒绝：
+        // 不保存新地址、不清令牌、不动聊天，现有连接原样保留。
+        // 手动保存不带 vhost（用户显式操作），不受此守卫影响。
+        if (!vhost.isEmpty() && vfp.isEmpty() && !prev.isEmpty()
+                && vhost.equals(knownHost)) {
+            return false;
+        }
         // 身份指纹已保存时，hostname 相同但指纹不同不算同一台
         // （仿冒同名/换机），走换机清令牌路径；无指纹的手动保存
         // 保持旧行为（用户显式操作），但不覆盖已保存指纹。
         boolean identityMismatch = !vfp.isEmpty() && !knownFp.isEmpty()
                 && !vfp.equals(knownFp);
+        // 指纹一致即同一台（改了 hostname 也算），不清令牌；
+        // hostname 一致但无指纹时只有在从未保存过指纹（旧版本升级、
+        // 尚未学习身份）才按同一台处理，已有指纹时无签名不认同一台。
         boolean sameHost = !identityMismatch && !next.isEmpty()
                 && (!changed || prev.isEmpty()
                 || next.equals(lan) || next.equals(tail)
-                || (!vhost.isEmpty() && vhost.equals(knownHost)));
+                || (!vfp.isEmpty() && vfp.equals(knownFp))
+                || (!vhost.isEmpty() && vhost.equals(knownHost)
+                        && knownFp.isEmpty()));
         SharedPreferences.Editor e = p.edit().putString(KEY_SERVER, next);
         boolean clearedTokens = false;
         if (!sameHost) {
             clearedTokens = !pref(KEY_FAMILY_TOKEN).isEmpty()
                     || !pref(KEY_AGENT_TOKEN).isEmpty();
-            e.remove(KEY_FAMILY_TOKEN).remove(KEY_AGENT_TOKEN);
+            e.remove(KEY_FAMILY_TOKEN).remove(KEY_AGENT_TOKEN)
+                    .remove(KEY_MEMBER_ID);
             // 旧主机的备用地址与 hostname 一并作废，防止日后回退到旧机器
             e.remove(KEY_SERVER_LAN).remove(KEY_SERVER_TAILNET)
                     .remove(KEY_SERVER_HOSTNAME).remove(KEY_SERVER_IDENTITY);
@@ -784,24 +806,200 @@ abstract class AppBase extends Activity {
 
     protected String normalizeServerUrl(String raw) {
         String s = raw == null ? "" : raw.trim();
-        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        // 去尾斜杠，但不能把 "http://" 的斜杠去掉变成 "http:" 再被
+        // 误补成 http://http: 这种假地址蒙混过校验
+        while (s.endsWith("/") && !s.endsWith("://")) {
+            s = s.substring(0, s.length() - 1);
+        }
         if (s.isEmpty()) return "";
-        if (!s.startsWith("http://") && !s.startsWith("https://")) {
-            s = "http://" + s;
-            // 仅输入裸 IP / 主机名且未带端口时，默认补 :8766 聊天端口
-            String auth = s.substring("http://".length());
-            if (!auth.contains("/") && !auth.contains(":")) {
-                s = s + (isTailnetHost(auth) ? ":8765" : ":8766");
-            }
+        String lower = s.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            // scheme 统一小写（HTTP://... 也认），主机部分原样保留
+            int i = s.indexOf("://");
+            return s.substring(0, i).toLowerCase(Locale.ROOT) + s.substring(i);
+        }
+        if (s.contains("://")) {
+            // ftp:// 等其它 scheme 原样返回，交给 validateServerAddr 拒绝，
+            // 不要在前面再拼一个 http:// 把它伪装成合法地址
+            return s;
+        }
+        s = "http://" + s;
+        // 仅输入裸 IP / 主机名且未带端口时，默认补 :8766 聊天端口
+        String auth = s.substring("http://".length());
+        if (!auth.contains("/") && !auth.contains(":")) {
+            s = s + (isTailnetHost(auth) ? ":8765" : ":8766");
         }
         return s;
     }
 
+    /**
+     * 手动填写的服务器地址格式校验（normalizeServerUrl 之后调用）。
+     * 合法返回空串，非法返回给用户看的原因。只验格式不探活：
+     * 手动填写是用户显式操作（旧版本小主机无身份签名时靠它兜底），
+     * 身份 fail-closed 只管自动发现路径。
+     * 地址必须是 http(s)://主机[:端口] 的源站形式：带路径/参数/账号
+     * 的地址拼接口路径必错，保存前就拦下，免得保存后清了令牌才发现连不上。
+     */
+    protected static String validateServerAddr(String normalized) {
+        String s = normalized == null ? "" : normalized.trim();
+        if (s.isEmpty()) return "地址为空";
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch <= ' ' || ch == 0x7f) return "地址里不能有空格";
+        }
+        URL u;
+        try {
+            u = new URL(s);
+        } catch (Exception e) {
+            return "地址格式不对，应如 http://192.168.1.10:8766";
+        }
+        if (!"http".equals(u.getProtocol()) && !"https".equals(u.getProtocol())) {
+            return "地址应以 http:// 或 https:// 开头";
+        }
+        if (u.getUserInfo() != null) return "地址里不要带账号密码";
+        String path = u.getPath() == null ? "" : u.getPath();
+        if (!path.isEmpty() && !"/".equals(path)) {
+            return "地址不要带后面的路径，只填到端口为止";
+        }
+        if (u.getQuery() != null || u.getRef() != null) {
+            return "地址不要带 ? 后面的参数";
+        }
+        int port = u.getPort();
+        if (port != -1 && (port < 1 || port > 65535)) {
+            return "端口应在 1-65535 之间";
+        }
+        String host = u.getHost() == null ? "" : u.getHost();
+        if (host.isEmpty()) return "地址里缺少小主机 IP 或主机名";
+        if (host.contains(":")) return ""; // IPv6 字面量（URL 已解析过）
+        // 主机名/IP：点分标签，每段字母数字与连字符/下划线，不以点或连字符开头结尾
+        for (String label : host.split("\\.", -1)) {
+            if (label.isEmpty() || label.startsWith("-")
+                    || label.endsWith("-")) {
+                return "主机名/IP 格式不对：" + host;
+            }
+            for (int i = 0; i < label.length(); i++) {
+                char ch = label.charAt(i);
+                boolean ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                        || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+                if (!ok) return "主机名/IP 里有不支持的字符：" + host;
+            }
+        }
+        return "";
+    }
+
+    /**
+     * 按接口最小权限带令牌，不再每请求双令牌全带：
+     * - 聊天/文件/媒体/成员列表（成员令牌即可）：只带 X-Family-Token；
+     *   还没加入家庭（无成员令牌）时才退到配对令牌，机主未加入也能用。
+     *   成员令牌失效时不再靠配对令牌兜底蒙混，服务端回 401，
+     *   界面按 401 文案引导重新加入（见 connErrorLabel）。
+     * - 整机控制类（/system/*、/phone/*、/api/admin/*、加入家庭的
+     *   POST /api/members）：只带 X-Agent-Token，不带成员令牌。
+     * - /health、/api/discover 与未知路径：不带任何令牌。
+     * 配对令牌是整机控制凭证，少出现在一个请求里就少一处泄露面
+     * （日志、代理、明文局域网抓包都只暴露当次需要的那个）。
+     */
     protected void authHeaders(HttpURLConnection c) {
-        String ft = pref(KEY_FAMILY_TOKEN);
-        if (!ft.isEmpty()) c.setRequestProperty("X-Family-Token", ft);
-        String at = pref(KEY_AGENT_TOKEN);
-        if (!at.isEmpty()) c.setRequestProperty("X-Agent-Token", at);
+        String path = "";
+        try {
+            path = c.getURL().getPath();
+        } catch (Exception ignored) {
+        }
+        if (path == null) path = "";
+        String method = c.getRequestMethod();
+        boolean agentOnly = path.startsWith("/system/")
+                || path.startsWith("/phone/")
+                || path.startsWith("/api/admin/")
+                || ("/api/members".equals(path) && !"GET".equals(method));
+        boolean familyOk = path.equals("/api/messages")
+                || path.equals("/api/members")
+                || path.equals("/api/media") || path.startsWith("/api/media/")
+                || path.equals("/api/files") || path.startsWith("/api/files/");
+        if (agentOnly) {
+            String at = pref(KEY_AGENT_TOKEN);
+            if (!at.isEmpty()) c.setRequestProperty("X-Agent-Token", at);
+        } else if (familyOk) {
+            String ft = pref(KEY_FAMILY_TOKEN);
+            if (!ft.isEmpty()) {
+                c.setRequestProperty("X-Family-Token", ft);
+            } else {
+                String at = pref(KEY_AGENT_TOKEN);
+                if (!at.isEmpty()) c.setRequestProperty("X-Agent-Token", at);
+            }
+        }
+        // 其余路径（探活/发现/未知）不带令牌
+    }
+
+    /** HTTP 状态错误（服务端有答复）：与连接层 IOException 区分，
+        401/403 是“在线但没通过验证”，不是断网，文案必须分开。 */
+    protected static final class HttpStatusException extends Exception {
+        final int code;
+        HttpStatusException(int code) {
+            super("http " + code);
+            this.code = code;
+        }
+    }
+
+    /** 从异常里取 HTTP 状态码；连接层失败/其它异常返回 -1。 */
+    protected static int httpStatusOf(Exception e) {
+        return e instanceof HttpStatusException
+                ? ((HttpStatusException) e).code : -1;
+    }
+
+    /**
+     * 连接失败文案分类：401（令牌不对/未加入）、403（被拒绝/暂停）、
+     * 其它状态码、连接层失败（断网/关机）四种说法分开，
+     * 不再一律“未连接，请确认已开机”误导用户去查电源。
+     */
+    protected String connErrorLabel(Exception e) {
+        return connErrorLabel(httpStatusOf(e));
+    }
+
+    protected String connErrorLabel(int httpCode) {
+        if (httpCode == 401) {
+            boolean joined = !pref(KEY_FAMILY_TOKEN).isEmpty()
+                    || !pref(KEY_AGENT_TOKEN).isEmpty();
+            return joined
+                    ? "身份验证没通过（401）：小主机在线，但令牌不对或已被撤销，"
+                            + "请在设置页重新加入家庭"
+                    : "还没加入家庭（401）：小主机在线，请在设置页填名字和配对令牌加入";
+        }
+        if (httpCode == 403) {
+            return "小主机拒绝了请求（403）：可能远程控制已暂停，或当前令牌没有这个权限";
+        }
+        if (httpCode > 0) {
+            return "小主机返回错误（" + httpCode + "），稍后再试";
+        }
+        return "连不上小主机：请确认小主机已开机、手机与它连同一 WiFi，"
+                + "或组网服务已启动";
+    }
+
+    /** 学到本机成员 id 就保存（来源：加入家庭回执、自己消息的回执/对账）。 */
+    protected void learnMyMemberId(String memberId) {
+        String id = memberId == null ? "" : memberId.trim();
+        if (id.isEmpty() || id.equals(pref(KEY_MEMBER_ID))) return;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_MEMBER_ID, id).apply();
+    }
+
+    /** 从一条服务端消息 JSON 里取发送者成员 id（兼容几种字段名，无则空串）。 */
+    protected static String memberIdOf(JSONObject m) {
+        if (m == null) return "";
+        for (String k : new String[]{"member_id", "sender_id", "from_id"}) {
+            String v = m.optString(k).trim();
+            if (!v.isEmpty()) return v;
+        }
+        return "";
+    }
+
+    /** 保证条目有 client_msg_id：首次生成、之后重发/重启恢复都复用同一值。 */
+    protected static String ensureClientMsgId(ChatEntry e) {
+        if (e.clientMsgId == null || e.clientMsgId.isEmpty()) {
+            e.clientMsgId = e.localId == null || e.localId.isEmpty()
+                    ? java.util.UUID.randomUUID().toString() : e.localId;
+        }
+        if (e.localId == null || e.localId.isEmpty()) e.localId = e.clientMsgId;
+        return e.clientMsgId;
     }
 
     /**
@@ -827,7 +1025,7 @@ abstract class AppBase extends Activity {
                         ? c.getInputStream() : c.getErrorStream();
                 String body = in == null ? ""
                         : new String(readAllBytesCompat(in), StandardCharsets.UTF_8);
-                if (code < 200 || code >= 300) throw new Exception("http " + code);
+                if (code < 200 || code >= 300) throw new HttpStatusException(code);
                 promoteIfAlternate(url, tryUrl);
                 return body;
             } catch (java.io.IOException e) {
@@ -866,8 +1064,12 @@ abstract class AppBase extends Activity {
         }
     }
 
-    /** 探测连接（带双地址回退，任一候选通即算通并切换生效地址）。 */
-    protected boolean httpOk(String url) {
+    /**
+     * 探测连接（带双地址回退）：返回 HTTP 状态码，连接层全失败返回 -1。
+     * 调用方据此区分 401/403（在线但没通过验证）与断网，不再只报通/不通。
+     * 状态码答复不回退备用地址（同机备用地址答复相同），连接层失败才回退。
+     */
+    protected int httpProbe(String url) {
         for (String tryUrl : candidateUrls(url)) {
             try {
                 HttpURLConnection c = openConn(tryUrl);
@@ -875,18 +1077,19 @@ abstract class AppBase extends Activity {
                     c.setConnectTimeout(3500);
                     c.setReadTimeout(6000);
                     authHeaders(c);
-                    if (c.getResponseCode() == 200) {
+                    int code = c.getResponseCode();
+                    if (code >= 200 && code < 300) {
                         promoteIfAlternate(url, tryUrl);
-                        return true;
                     }
+                    return code;
                 } finally {
                     c.disconnect();
                 }
             } catch (Exception ignored) {
-                // 试下一个候选地址
+                // 连接层失败：试下一个候选地址
             }
         }
-        return false;
+        return -1;
     }
 
     // ---------- 后台新消息通知 ----------

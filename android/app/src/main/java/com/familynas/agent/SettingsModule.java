@@ -121,7 +121,8 @@ abstract class SettingsModule extends NetModule {
         tokenInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         root.addView(tokenInput);
         Button joinBtn = button("加入家庭", GREEN, Color.WHITE);
-        joinBtn.setOnClickListener(v -> { saveServer(); joinFamily(); });
+        // 地址先校验/确认保存成功，再加入；校验不过或等确认时不拿旧地址去加入
+        joinBtn.setOnClickListener(v -> saveServer(this::joinFamily));
         root.addView(joinBtn);
         TextView addrTip = text("点“自动查找小主机”可自动填入地址（手机要和小主机连同一 WiFi）；"
                 + "也可手动填小主机局域网地址，如 http://小主机局域网IP:8766，"
@@ -412,14 +413,81 @@ abstract class SettingsModule extends NetModule {
     }
 
     protected void saveServer() {
+        saveServer(null);
+    }
+
+    /**
+     * 手动保存服务器地址：
+     * - 先做格式校验，非法不保存、不清令牌，输入原样保留让用户改；
+     * - 清空已保存地址要二次确认（会清加入令牌与聊天记录），
+     *   取消则恢复输入框为原地址；
+     * - 换到另一台小主机（非已保存双地址）也要确认，防打错地址
+     *   一保存就把令牌/聊天清掉；
+     * - 保存成功后才执行 afterSave（如加入家庭），等确认/校验失败不执行。
+     */
+    protected void saveServer(Runnable afterSave) {
         if (serverInput == null) return;
+        String prev = serverBase();
+        String raw = serverInput.getText().toString();
+        String s = normalizeServerUrl(raw);
+        if (s.isEmpty()) {
+            if (prev.isEmpty()) {
+                Toast.makeText(this, "请先填写服务器地址，或点“自动查找小主机”",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
+            new AlertDialog.Builder(this)
+                    .setTitle("清空服务器地址？")
+                    .setMessage("清空后将断开与小主机（" + prev + "）的连接，"
+                            + "已加入家庭的令牌和本机聊天记录会被清除，"
+                            + "之后要重新填写地址并重新加入家庭。")
+                    .setNegativeButton("取消", (d, w) -> serverInput.setText(prev))
+                    .setPositiveButton("确认清空", (d, w) -> {
+                        serverInput.setText("");
+                        doSaveServer("");
+                    })
+                    .show();
+            return;
+        }
+        String err = validateServerAddr(s);
+        if (!err.isEmpty()) {
+            Toast.makeText(this, "地址没保存：" + err
+                    + "。原地址和加入状态未改变", Toast.LENGTH_LONG).show();
+            return;
+        }
+        serverInput.setText(s);
+        boolean switchMachine = !prev.isEmpty() && !s.equals(prev)
+                && !isKnownServerBase(s);
+        if (switchMachine) {
+            new AlertDialog.Builder(this)
+                    .setTitle("换一台小主机？")
+                    .setMessage("新地址 " + s + " 与当前小主机（" + prev
+                            + "）不同。保存后旧小主机的加入令牌和本机聊天记录"
+                            + "会被清除，需要重新加入家庭。\n"
+                            + "如果只是同一台小主机的另一个地址（局域网/组网），"
+                            + "请先用“自动查找小主机”验证，验证通过会自动保存双地址不清令牌。")
+                    .setNegativeButton("取消", (d, w) -> serverInput.setText(prev))
+                    .setPositiveButton("确认保存", (d, w) -> {
+                        serverInput.setText(s);
+                        doSaveServer(s);
+                        if (afterSave != null) afterSave.run();
+                    })
+                    .show();
+            return;
+        }
+        doSaveServer(s);
+        if (afterSave != null) afterSave.run();
+    }
+
+    private void doSaveServer(String s) {
         autoPickTriedAddr = ""; autoPickTriedAddrs.clear(); // 地址手动变更后允许重新自动识别组网对端
-        String s = normalizeServerUrl(serverInput.getText().toString());
-        if (!s.isEmpty()) serverInput.setText(s);
         boolean clearedTokens = saveServerAddress(s);
-        Toast.makeText(this, clearedTokens
-                ? "已保存，服务器已更换，请重新加入家庭" : "已保存",
-                clearedTokens ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, s.isEmpty()
+                ? "已清空服务器地址"
+                : clearedTokens
+                        ? "已保存，服务器已更换，请重新加入家庭" : "已保存",
+                clearedTokens || s.isEmpty()
+                        ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT).show();
         checkChatConnection();
     }
 

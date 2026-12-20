@@ -158,6 +158,20 @@ jobs:
             echo "::error::仓库 Secret TS_AUTHKEY 为空：构建出的 exe 无法自动组网，已中止。"
             exit 1
           fi
+          # 格式校验（不打印值）：必须是 tskey-auth- 前缀的 auth key，
+          # 贴错成 API key/节点 key/带空白的值在这里拦下，不等客户
+          # 双击后才发现入不了网。令牌写死行为不变，只验格式。
+          case "$TS_AUTHKEY" in
+            tskey-auth-?*) ;;
+            *)
+              echo "::error::仓库 Secret TS_AUTHKEY 格式不对：应为 tskey-auth- 前缀的 auth key，已中止（未打印值）。"
+              exit 1 ;;
+          esac
+          case "$TS_AUTHKEY" in
+            *[[:space:]]*)
+              echo "::error::仓库 Secret TS_AUTHKEY 含空白字符（粘贴时带了空格/换行？），已中止（未打印值）。"
+              exit 1 ;;
+          esac
       - name: Build agent binaries
         working-directory: agent
         env: {TS_AUTHKEY: '${{ secrets.TS_AUTHKEY }}'}
@@ -233,6 +247,20 @@ jobs:
             echo "::error::仓库 Secret TS_AUTHKEY 为空：构建出的 APK 无法自动组网，已中止。"
             exit 1
           fi
+          # 格式校验（不打印值）：必须是 tskey-auth- 前缀的 auth key，
+          # 贴错成 API key/节点 key/带空白的值在这里拦下，不等客户
+          # 双击后才发现入不了网。令牌写死行为不变，只验格式。
+          case "$TS_AUTHKEY" in
+            tskey-auth-?*) ;;
+            *)
+              echo "::error::仓库 Secret TS_AUTHKEY 格式不对：应为 tskey-auth- 前缀的 auth key，已中止（未打印值）。"
+              exit 1 ;;
+          esac
+          case "$TS_AUTHKEY" in
+            *[[:space:]]*)
+              echo "::error::仓库 Secret TS_AUTHKEY 含空白字符（粘贴时带了空格/换行？），已中止（未打印值）。"
+              exit 1 ;;
+          esac
       - name: Build android agent into jniLibs
         working-directory: agent
         env: {TS_AUTHKEY: '${{ secrets.TS_AUTHKEY }}'}
@@ -315,6 +343,11 @@ jobs:
       - name: Checksums and build info
         env:
           SIGNED: ${{ steps.keystore.outputs.signed }}
+          # 期望的 release 证书 SHA-256 指纹（公开信息，优先放仓库
+          # Variable；也接受同名 Secret）。未配置时只记录指纹并打
+          # warning，不假装已核对是正式证书。
+          EXPECTED_CERT_SHA256_VAR: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+          EXPECTED_CERT_SHA256_SECRET: ${{ secrets.ANDROID_RELEASE_CERT_SHA256 }}
         run: |
           cd android
           sha256sum "$APK_PATH" > apk-SHA256SUMS.txt
@@ -329,11 +362,48 @@ jobs:
               case "$cert_fp" in *[!0-9a-f]*) cert_fp=unknown ;; esac ;;
             *) cert_fp=unknown ;;
           esac
+          # 与期望指纹比对：配了期望值就必须对上（且必须是 release
+          # 签名、指纹必须取得到），不符直接失败、不上传产物；
+          # 没配期望值明确 warning + BUILD_INFO 标注未核对。
+          expected_fp="$EXPECTED_CERT_SHA256_VAR"
+          [ -n "$expected_fp" ] || expected_fp="$EXPECTED_CERT_SHA256_SECRET"
+          expected_fp=$(printf '%s' "$expected_fp" | tr -d ':[:space:]' | tr 'A-F' 'a-f')
+          cert_verified="false-no-expected-configured"
+          if [ -n "$expected_fp" ]; then
+            case "$expected_fp" in
+              ????????????????????????????????????????????????????????????????)
+                case "$expected_fp" in
+                  *[!0-9a-f]*)
+                    echo "::error::ANDROID_RELEASE_CERT_SHA256 不是 64 位 hex 指纹，请核对仓库 Variable/Secret 配置。"
+                    exit 1 ;;
+                esac ;;
+              *)
+                echo "::error::ANDROID_RELEASE_CERT_SHA256 不是 64 位 hex 指纹，请核对仓库 Variable/Secret 配置。"
+                exit 1 ;;
+            esac
+            if [ "$SIGNED" != "true" ]; then
+              echo "::error::已配置期望 release 证书指纹，但本次是 debug 签名构建（签名 Secret 未配齐），已中止、不上传。"
+              exit 1
+            fi
+            if [ "$cert_fp" = "unknown" ]; then
+              echo "::error::取不到 APK 证书指纹，无法与期望值比对，已中止、不上传。"
+              exit 1
+            fi
+            if [ "$cert_fp" != "$expected_fp" ]; then
+              echo "::error::APK 证书指纹与期望 ANDROID_RELEASE_CERT_SHA256 不符（实际 $cert_fp），疑似换错 keystore，已中止、不上传。"
+              exit 1
+            fi
+            cert_verified="true"
+            echo "APK 证书指纹与期望值一致：$cert_fp"
+          else
+            echo "::warning::未配置仓库 Variable/Secret ANDROID_RELEASE_CERT_SHA256，本次仅记录证书指纹（$cert_fp）、未与期望值比对，不能证明是正式签名证书。"
+          fi
           {
             echo "commit: $BUILD_SHA"
             echo "ref: $BUILD_REF"
             echo "versionCode: $VERSION_CODE"
             echo "apk_certificate_sha256: $cert_fp"
+            echo "apk_certificate_fingerprint_verified: $cert_verified"
             if [ "$SIGNED" = "true" ]; then
               echo "signing: release-signed (apksigner verify passed in workflow)"
             else

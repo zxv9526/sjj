@@ -28,7 +28,10 @@ func setupBackupGuard(t *testing.T, detectSerial, detectDevice string) {
 	lastDetect = detectSnapshot{Serial: detectSerial, Device: detectDevice,
 		Fingerprint: testFingerprint, Model: "Pixel 7", Version: "1234567",
 		Slot: "a", SlotKnown: true, ABUpdate: true,
-		Battery: 90, BatteryKnown: true, At: time.Now()}
+		Battery: 90, BatteryKnown: true, UnlockState: "unlocked",
+		DevicePartitions: []string{"boot", "dtbo", "init_boot", "super",
+			"userdata", "vbmeta", "vendor", "vendor_boot"},
+		PartitionsKnown: true, At: time.Now()}
 	backupBindMu.Unlock()
 	oldList := listDevicesFn
 	listDevicesFn = func(ctx context.Context) deviceLists {
@@ -44,6 +47,7 @@ func setupBackupGuard(t *testing.T, detectSerial, detectDevice string) {
 		lastDetect = oldDetect
 		backupBindMu.Unlock()
 		clearBackupBinding()
+		clearStoredFlashPlan()
 	})
 }
 

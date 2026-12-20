@@ -302,7 +302,7 @@ func TestFlashPlanDryRunOnly(t *testing.T) {
 	sha := strings.Repeat("b", 64)
 	_, resp := callFlashPlan(t, `{"serial":"SERIAL123","steps":[`+
 		`{"partition":"boot","image_name":"patched-boot.img","image_sha256":"`+sha+`"},`+
-		`{"partition":"init_boot","image_name":"patched-init_boot.img"}]}`)
+		`{"partition":"init_boot","image_name":"patched-init_boot.img","image_sha256":"`+sha+`"}]}`)
 	if resp["ok"] != true || resp["dry_run"] != true || resp["executable"] != false ||
 		resp["danger_wired"] != false || resp["flash_execution_wired"] != false ||
 		resp["danger_confirmation_consumed"] != false {
@@ -326,19 +326,32 @@ func TestFlashPlanDryRunOnly(t *testing.T) {
 	if len(argv) != 6 || argv[2] != "SERIAL123" || argv[4] != "boot_a" {
 		t.Fatalf("would-run argv 应带目标序列号: %v", argv)
 	}
-	if resp["plan_id"] == "" || resp["expires_at"] == "" {
-		t.Fatalf("计划应带 plan_id/expires_at: %v", resp)
+	if resp["plan_id"] == "" || resp["expires_at"] == "" || resp["plan_stored"] != true {
+		t.Fatalf("计划应带 plan_id/expires_at 且已保存: %v", resp)
+	}
+	if target["unlock_state"] != "unlocked" {
+		t.Fatalf("计划应回显解锁状态: %v", target)
+	}
+	stored, _, ok := getStoredFlashPlan(resp["plan_id"].(string))
+	if !ok || stored.Serial != "SERIAL123" || len(stored.Steps) != 2 ||
+		stored.Steps[0].ImageSHA != sha || stored.Steps[0].BackupSHA == "" ||
+		stored.BackupDir == "" {
+		t.Fatalf("服务端应保存绑 serial/镜像哈希/备份的计划: %+v ok=%v", stored, ok)
 	}
 
+	img := `,"image_name":"patched.img","image_sha256":"` + sha + `"`
 	rejects := map[string]string{
-		"序列号不符":  `{"serial":"OTHER999","steps":[{"partition":"boot"}]}`,
-		"另一槽":    `{"steps":[{"partition":"boot_b"}]}`,
-		"无备份覆盖":  `{"steps":[{"partition":"recovery"}]}`,
-		"未知分区":   `{"steps":[{"partition":"system"}]}`,
+		"序列号不符":  `{"serial":"OTHER999","steps":[{"partition":"boot"` + img + `}]}`,
+		"另一槽":    `{"steps":[{"partition":"boot_b"` + img + `}]}`,
+		"无备份覆盖":  `{"steps":[{"partition":"recovery"` + img + `}]}`,
+		"未知分区":   `{"steps":[{"partition":"system"` + img + `}]}`,
 		"空步骤":    `{"steps":[]}`,
-		"重复分区":   `{"steps":[{"partition":"boot"},{"partition":"boot_a"}]}`,
-		"镜像名带路径": `{"steps":[{"partition":"boot","image_name":"../boot.img"}]}`,
-		"镜像哈希非法": `{"steps":[{"partition":"boot","image_sha256":"xyz"}]}`,
+		"重复分区":   `{"steps":[{"partition":"boot"` + img + `},{"partition":"boot_a"` + img + `}]}`,
+		"镜像名带路径": `{"steps":[{"partition":"boot","image_name":"../boot.img","image_sha256":"` + sha + `"}]}`,
+		"镜像哈希非法": `{"steps":[{"partition":"boot","image_name":"patched.img","image_sha256":"xyz"}]}`,
+		"缺镜像哈希":  `{"steps":[{"partition":"boot","image_name":"patched.img"}]}`,
+		"缺镜像名":   `{"steps":[{"partition":"boot","image_sha256":"` + sha + `"}]}`,
+		"简写无镜像":  `{"partitions":["boot"]}`,
 	}
 	for name, body := range rejects {
 		if _, resp := callFlashPlan(t, body); resp["ok"] == true {
@@ -350,12 +363,12 @@ func TestFlashPlanDryRunOnly(t *testing.T) {
 		return deviceLists{ADBFound: true, FastbootFound: true,
 			ADBErr: errors.New("adb devices failed (timeout): device count unknown")}
 	}
-	if _, resp := callFlashPlan(t, `{"steps":[{"partition":"boot"}]}`); resp["ok"] == true {
+	if _, resp := callFlashPlan(t, `{"steps":[{"partition":"boot"`+img+`}]}`); resp["ok"] == true {
 		t.Fatalf("枚举超时应拒绝生成计划: %v", resp)
 	}
 	// 无备份绑定：拒绝。
 	clearBackupBinding()
-	if _, resp := callFlashPlan(t, `{"steps":[{"partition":"boot"}]}`); resp["ok"] == true {
+	if _, resp := callFlashPlan(t, `{"steps":[{"partition":"boot"`+img+`}]}`); resp["ok"] == true {
 		t.Fatalf("无备份绑定应拒绝生成计划: %v", resp)
 	}
 	// GET 不生成计划。

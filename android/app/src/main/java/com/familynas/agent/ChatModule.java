@@ -473,6 +473,8 @@ abstract class ChatModule extends CallModule {
                 JSONObject o = new JSONObject();
                 o.put("id", e.id);
                 o.put("local_id", e.localId);
+                o.put("client_msg_id", e.clientMsgId);
+                o.put("member_id", e.memberId);
                 o.put("from", e.from);
                 o.put("text", e.text);
                 o.put("server_text", e.serverText);
@@ -546,6 +548,10 @@ abstract class ChatModule extends CallModule {
                 ChatEntry e = new ChatEntry();
                 e.id = o.optLong("id");
                 e.localId = o.optString("local_id");
+                // 旧缓存无 client_msg_id：用 local_id 兜底，重启后重发
+                // 仍复用同一个幂等 id，不会换新 id 把去重打穿
+                e.clientMsgId = o.optString("client_msg_id", e.localId);
+                e.memberId = o.optString("member_id");
                 e.from = o.optString("from");
                 e.text = o.optString("text");
                 e.serverText = o.optString("server_text", e.text);
@@ -609,6 +615,7 @@ abstract class ChatModule extends CallModule {
     }
 
     protected void setChatConn(boolean ok, String label) {
+        if (label == null) label = "";
         chatConnected = ok;
         connOk = ok;
         connLabel = label;
@@ -623,7 +630,16 @@ abstract class ChatModule extends CallModule {
             connCard.setBackground(roundBg(bg, RADIUS_CARD));
             if (connDot != null) connDot.setTextColor(accent);
             if (connTitle != null) {
-                connTitle.setText(ok ? "小主机在线" : "小主机未连接");
+                // 401/403 是小主机在线但没通过验证，标题不能写“未连接”
+                // 误导用户去查开机/WiFi；label 前缀由 connErrorLabel 固定
+                String title = ok ? "小主机在线"
+                        : label.startsWith("身份验证没通过")
+                                || label.startsWith("还没加入家庭")
+                                ? "小主机在线，但没通过验证"
+                        : label.startsWith("小主机拒绝了请求")
+                                ? "小主机拒绝了连接"
+                        : "小主机未连接";
+                connTitle.setText(title);
                 connTitle.setTextColor(accent);
             }
         }
@@ -640,7 +656,8 @@ abstract class ChatModule extends CallModule {
     /**
      * 轮询新消息（前台每 3 秒，后台不轮询）。
      * 去重/对账三层：① id 已在 seenMsgIds（POST 响应已对账或已渲染）跳过；
-     * ② 自己未确认的本机消息按原文 FIFO 匹配，命中则就地改已发送不新增气泡
+     * ② 自己未确认的本机消息按 client_msg_id（无回显时限时原文兜底）
+     *    匹配，命中则就地改已发送不新增气泡
      *    （覆盖 POST 响应丢失、重启恢复后服务端其实已收到等情况）；
      * ③ 其余渲染新气泡。游标只按轮询顺序推进，POST 拿到的 id 不直接推进
      *    游标，避免跳过中间家人发的消息。
@@ -695,7 +712,7 @@ abstract class ChatModule extends CallModule {
                     String lastFrom = "";
                     String lastText = "";
                     if (arr != null) {
-                        String me = mySenderName();
+                        String myMemberId = pref(KEY_MEMBER_ID);
                         for (int i = 0; i < arr.length(); i++) {
                             JSONObject m = arr.optJSONObject(i);
                             if (m == null) continue;
@@ -707,10 +724,31 @@ abstract class ChatModule extends CallModule {
                             changed = true;
                             String from = m.optString("from");
                             String txt = m.optString("text");
-                            boolean mine = from.equals(me);
-                            ChatEntry pending = mine ? findPendingEntry(txt) : null;
+                            String msgMemberId = memberIdOf(m);
+                            String msgClientId = m.optString("client_msg_id").trim();
+                            // 判断“我的消息”只认 id，不认名字相等
+                            // （同名家人、配对令牌冒名都会误判）：
+                            // ① client_msg_id 对上本机待确认条目；
+                            // ② 服务端成员 id 与本机保存的 member_id 一致；
+                            // ③ 服务端还不回这两个字段时，限时原文对账
+                            //    本机刚发出的待确认条目（见 findPendingEntry）。
+                            ChatEntry pending = findPendingByClientMsgId(msgClientId);
+                            if (pending == null && msgClientId.isEmpty()) {
+                                pending = findPendingEntry(txt,
+                                        m.optString("kind"), m.optLong("unix_ms"));
+                            }
+                            boolean mine = pending != null
+                                    || (!msgMemberId.isEmpty()
+                                            && msgMemberId.equals(myMemberId));
                             if (pending != null) {
                                 pending.id = id;
+                                pending.memberId = msgMemberId;
+                                if (!msgClientId.isEmpty()) {
+                                    pending.clientMsgId = msgClientId;
+                                }
+                                // 对账确认是自己发的：顺带学到本机成员 id，
+                                // 之后服务端带 member_id 就能直接判我的
+                                learnMyMemberId(msgMemberId);
                                 pending.kind = m.optString("kind", pending.kind);
                                 pending.mediaId = m.optString("media_id",
                                         pending.mediaId);
@@ -725,6 +763,8 @@ abstract class ChatModule extends CallModule {
                             } else {
                                 ChatEntry e = new ChatEntry();
                                 e.id = id;
+                                e.clientMsgId = msgClientId;
+                                e.memberId = msgMemberId;
                                 e.from = from;
                                 e.text = txt;
                                 e.serverText = txt;
@@ -766,21 +806,55 @@ abstract class ChatModule extends CallModule {
                 handler.post(() -> {
                     pollingMessages = false;
                     if (isKnownServerBase(expectedBase)) {
-                        setChatConn(false, "未连接家庭服务器，请确认小主机已开机");
+                        // 401/403 与断网分开说：前者查令牌/加入状态，
+                        // 后者查开机/WiFi，不要混成一句“未连接”
+                        setChatConn(false, connErrorLabel(e));
                     }
                 });
             }
         });
     }
 
-    /** 找一条自己未确认（发送中/失败）且原文相同的本机消息，FIFO。 */
-    protected ChatEntry findPendingEntry(String serverText) {
+    /** 按 client_msg_id 找本机未确认条目（服务端回显该字段时精确对账）。 */
+    protected ChatEntry findPendingByClientMsgId(String clientMsgId) {
+        if (clientMsgId == null || clientMsgId.isEmpty()) return null;
         for (ChatEntry e : chatEntries) {
             if (e.mine && e.id == 0
                     && ("sending".equals(e.state) || "failed".equals(e.state))
-                    && e.serverText.equals(serverText)) {
+                    && clientMsgId.equals(e.clientMsgId)) {
                 return e;
             }
+        }
+        return null;
+    }
+
+    /**
+     * 兼容兜底：服务端还不回 client_msg_id/member_id 时，找一条自己
+     * 未确认（发送中/失败）且原文、类型相同的本机消息，FIFO。
+     * 只认时间接近的（消息时间与本机发送时间差 15 分钟内；服务端没给
+     * 时间时用当前时间），避免很久以前的失败条目把家人后来发的同文
+     * 消息误认成自己的。服务端支持回显 client_msg_id 后此兜底不再触发。
+     */
+    protected ChatEntry findPendingEntry(String serverText, String kind,
+                                         long msgUnixMs) {
+        long refMs = msgUnixMs > 0 ? msgUnixMs : System.currentTimeMillis();
+        for (ChatEntry e : chatEntries) {
+            if (!e.mine || e.id != 0
+                    || !("sending".equals(e.state)
+                            || "failed".equals(e.state))
+                    || !e.serverText.equals(serverText)) {
+                continue;
+            }
+            String ek = e.kind == null ? "" : e.kind;
+            String mk = kind == null ? "" : kind;
+            boolean kindOk = ek.equals(mk)
+                    || (("".equals(ek) || "text".equals(ek))
+                            && ("".equals(mk) || "text".equals(mk)));
+            if (!kindOk) continue;
+            if (e.unixMs > 0 && Math.abs(refMs - e.unixMs) > 15L * 60 * 1000) {
+                continue;
+            }
+            return e;
         }
         return null;
     }
@@ -797,13 +871,14 @@ abstract class ChatModule extends CallModule {
         }
         checkingConnection = true;
         ioExecute(() -> {
-            boolean ok = httpOk(base + "/health") || httpOk(base + "/api/messages");
+            // 直接探带鉴权的消息接口（since 取极大值不拉历史）：
+            // /health 无鉴权，探它会把 401 误报成“已连接”。
+            int code = httpProbe(base + "/api/messages?since=999999999999");
             handler.post(() -> {
                 checkingConnection = false;
                 if (!isKnownServerBase(base)) return;
-                setChatConn(ok, ok
-                        ? "已连接家庭服务器"
-                        : "连不上小主机（" + base + "），确认小主机在线、组网服务已启动");
+                boolean ok = code >= 200 && code < 300;
+                setChatConn(ok, ok ? "已连接家庭服务器" : connErrorLabel(code));
             });
         });
     }
@@ -822,6 +897,7 @@ abstract class ChatModule extends CallModule {
         clearQuote();
         ChatEntry e = new ChatEntry();
         e.localId = java.util.UUID.randomUUID().toString();
+        e.clientMsgId = e.localId; // 幂等 id 与本机条目同生，重发不换
         e.from = mySenderName();
         e.text = full;
         e.serverText = full;
@@ -836,12 +912,12 @@ abstract class ChatModule extends CallModule {
     }
 
     /**
-     * 发送一条本机文本消息。POST 响应带服务端 message.id（现有协议已支持），
-     * 拿到就对账标记已发送；响应丢失/失败则保留条目为失败态可重发，
-     * 并立刻轮询一次——若服务端其实已收到，轮询按原文对账，不会重复发送。
-     * 注：协议无 client_msg_id，无法做到服务端幂等：响应丢失且轮询也失败时
-     * 手动重发仍可能在服务端产生重复消息，需 agent 端支持 client_msg_id
-     * 去重后才能根除（客户端不单方面改协议字段）。
+     * 发送一条本机文本消息。每次发送都带 client_msg_id（条目首次发送
+     * 时生成、重发与重启恢复后复用同一值），服务端按它去重后，
+     * 响应丢失再重发也不会产生重复消息；服务端尚未支持去重时，
+     * 靠轮询对账（client_msg_id 回显优先，原文限时兜底）防重复气泡。
+     * POST 响应带服务端 message.id 就对账标记已发送；失败保留条目
+     * 为失败态可重发，并立刻轮询一次先对账再等用户重发。
      */
     protected void doSend(ChatEntry e) {
         if ("sending".equals(e.state) || "sent".equals(e.state)) return;
@@ -852,6 +928,7 @@ abstract class ChatModule extends CallModule {
             persistChatCache();
             return;
         }
+        ensureClientMsgId(e); // 旧缓存条目补齐；已有则复用，重发不换 id
         e.state = "sending";
         if (e.statusView != null) {
             e.statusView.setText("发送中…");
@@ -860,7 +937,7 @@ abstract class ChatModule extends CallModule {
         }
         persistChatCache();
         ioExecute(() -> {
-            long serverId = postMessage(base, e.serverText);
+            long serverId = postMessage(base, e);
             handler.post(() -> {
                 if (!chatEntries.contains(e) || !isKnownServerBase(base)) {
                     return; // 期间切换了服务器，条目已随旧状态清掉
@@ -881,9 +958,13 @@ abstract class ChatModule extends CallModule {
                     pollMessages();
                 } else {
                     e.state = "failed";
-                    setChatConn(false, "未连接家庭服务器，请确认小主机已开机");
+                    // postMessage 负值编码：-401/-403 等状态码，-1 连接层失败
+                    int failCode = serverId < -1 ? (int) -serverId : -1;
+                    setChatConn(false, connErrorLabel(failCode));
                     if (e.statusView != null) {
-                        e.statusView.setText("发送失败，点这里重发");
+                        e.statusView.setText(failCode == 401 || failCode == 403
+                                ? "发送失败：没通过验证，重新加入家庭后点这里重发"
+                                : "发送失败，点这里重发");
                         e.statusView.setTextColor(cDanger);
                         e.statusView.setOnClickListener(v -> doSend(e));
                     }
@@ -895,10 +976,12 @@ abstract class ChatModule extends CallModule {
     }
 
     /**
-     * POST 文本消息。返回服务端 message.id（>0）；0=成功但响应无 id；
-     * -1=失败。字段与现有协议一致（from/text），不新增协议字段。
+     * POST 文本消息，带 client_msg_id 幂等键（重发复用条目上的同一值；
+     * 服务端需按它去重并在消息里回显，见报告的后端配合项）。
+     * 返回服务端 message.id（>0）；0=成功但响应无 id；
+     * 负值=失败（-状态码，如 -401；-1=连接层失败/断网）。
      */
-    protected long postMessage(String base, String body) {
+    protected long postMessage(String base, ChatEntry entry) {
         HttpURLConnection c = null;
         try {
             c = openConn(base + "/api/messages");
@@ -910,7 +993,8 @@ abstract class ChatModule extends CallModule {
             authHeaders(c);
             JSONObject o = new JSONObject();
             o.put("from", mySenderName());
-            o.put("text", body);
+            o.put("text", entry.serverText);
+            o.put("client_msg_id", ensureClientMsgId(entry));
             try (OutputStream out = c.getOutputStream()) {
                 out.write(o.toString().getBytes(StandardCharsets.UTF_8));
             }
@@ -919,10 +1003,15 @@ abstract class ChatModule extends CallModule {
                     ? c.getInputStream() : c.getErrorStream();
             String resp = in == null ? ""
                     : new String(readAllBytesCompat(in), StandardCharsets.UTF_8);
-            if (code < 200 || code >= 300) return -1;
+            if (code < 200 || code >= 300) return -code;
             try {
                 JSONObject msg = new JSONObject(resp).optJSONObject("message");
-                return msg == null ? 0 : msg.optLong("id");
+                if (msg == null) return 0;
+                // 回执是自己刚发的消息：服务端带成员 id 就学下来，
+                // 之后轮询判“我的”直接认 id
+                entry.memberId = memberIdOf(msg);
+                learnMyMemberId(entry.memberId);
+                return msg.optLong("id");
             } catch (Exception ignored) {
                 return 0;
             }
