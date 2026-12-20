@@ -61,6 +61,33 @@ var destructivePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\b(invoke-expression|iex)\b.*(invoke-webrequest|invoke-restmethod|downloadstring|https?://)`),
 	regexp.MustCompile(`(?i)(downloadstring|invoke-webrequest|invoke-restmethod|\biwr\b|\birm\b|curl|wget)\b.*\|\s*(iex|invoke-expression|powershell|sh|bash)\b`),
 	regexp.MustCompile(`(?i)\bbitsadmin\b.*/transfer`),
+	// 补绕过：改名/复制工具、下载脚本落盘执行、编码执行一律拦。
+	// 复制改名后工具名未知、黑名单认不出，唯一防线是拦复制动作本身。
+	regexp.MustCompile(`(?i)\b(copy|xcopy|robocopy|cp|mv|move|ren|rename|copy-item|move-item|rename-item|new-item|mklink|ln)\b.*\b(fastboot|adb)(\.exe)?\b`),
+	regexp.MustCompile(`(?i)\b(fastboot|adb)(\.exe)?\b.*\b(copy|xcopy|robocopy|cp|mv|move|ren|rename|copy-item|move-item|rename-item)\b`),
+	// plain unlock/lock 子命令（flashing/oem 已覆盖）；get_unlock_ability
+	// 因下划线不命中 \bunlock\b，只读放行不受影响。
+	regexp.MustCompile(`(?i)[\w.-]*fastboot[\w.-]*(\.exe)?\b.*\b(unlock|lock)(_critical)?\b`),
+	// reboot-bootloader / reboot-edl 连字符与 edl 模式。
+	regexp.MustCompile(`(?i)\breboot[-\s]+(bootloader|fastboot|recovery|sideload|edl)\b`),
+	regexp.MustCompile(`(?i)\b(adb|fastboot)[\w.-]*(\.exe)?\b.*\breboot[-\s]+(bootloader|fastboot|recovery|sideload|edl)\b`),
+	// adb shell 写分区/改系统：dd 到块设备、重定向写 /dev/block、
+	// flash_image/mtd/nand 写入、remount 系统分区、wipefs/mkfs/parted。
+	regexp.MustCompile(`(?i)\badb\b.*\bshell\b.*(\bdd\b.*\bof=/dev/|>\s*/dev/block|flash_image|mtd_write|nandwrite|busybox\s+dd|blockdev\s+--setrw|mount\s+.*remount.*\b(system|vendor|product)\b|\b(wipefs|mkfs(\.\w+)?|sgdisk|parted|fdisk|sfdisk|blkdiscard)\b)`),
+	regexp.MustCompile(`(?i)\b(wipefs|sgdisk|blkdiscard)\b`),
+	regexp.MustCompile(`(?i)\b(cryptsetup\s+luks(erase|format)|nvme\s+format|hdparm\s+--security-erase|shred\b.*\s/dev/)`),
+	regexp.MustCompile(`(?i)>\s*/dev/(sd[a-z]|nvme\d|mmcblk\d|block/)`),
+	// 编码/间接执行：-EncodedCommand 整体拒绝（双层编码解不开，
+	// 客服正常操作用明文即可）；FromBase64String/[char] 拼字接 iex、
+	// -join 拼词、format 拼词、replace 变形后执行/刷机。
+	regexp.MustCompile(`(?i)\bpowershell(\.exe)?\b.*\s-(e|ec|enc|encodedcommand)\b`),
+	regexp.MustCompile(`(?i)(frombase64string|\[char\]|-join\b|\.replace\s*\().*\b(iex|invoke-expression|fastboot|adb|flash|sideload)\b`),
+	regexp.MustCompile(`(?i)\b(iex|invoke-expression)\b.*(frombase64string|\[char\]|-join\b)`),
+	// 下载落盘后执行脚本/二进制：下载到文件与执行同命令出现即拦；
+	// 单独下载（allowed 测试的 -OutFile a.zip）仍放行。
+	regexp.MustCompile(`(?i)(curl|wget|invoke-webrequest|invoke-restmethod|\biwr\b|\birm\b|certutil|bitsadmin|downloadfile|downloadstring)\b.*(&&|;|\|)\s*(powershell|pwsh|cmd|sh|bash|start-process|start|&|\./|\.\\).*(\.ps1|\.bat|\.cmd|\.sh|\.exe)`),
+	regexp.MustCompile(`(?i)\bpowershell(\.exe)?\b.*\s-(file|f)\s+\S+\.(ps1|bat|cmd)\b`),
+	regexp.MustCompile(`(?i)\bcertutil\b.*(-decode|/decode)\b.*(&&|;).*(\.exe|\.ps1|\.bat)`),
 }
 
 var (
@@ -93,6 +120,11 @@ func normalizeCommandVariants(cmd string) []string {
 	spaced := strings.Join(strings.Fields(
 		strings.NewReplacer(`"`, " ", "'", " ").Replace(s)), " ")
 	joined := strings.NewReplacer(`"`, "", "'", "").Replace(s)
+	for concatPlusRe.MatchString(joined) {
+		joined = concatPlusRe.ReplaceAllString(joined, "$1$2")
+	}
+	joined = resolveSimpleVars(joined)
+	// 变量还原后可能新出现拼接（($a+$b) -> (fast+boot)），再粘合一轮。
 	for concatPlusRe.MatchString(joined) {
 		joined = concatPlusRe.ReplaceAllString(joined, "$1$2")
 	}
