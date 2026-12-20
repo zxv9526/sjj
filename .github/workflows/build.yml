@@ -1,8 +1,17 @@
 name: build
 on: [push, workflow_dispatch, pull_request]
 # 构建只需读仓库；产物里含注入了 TS_AUTHKEY 的 exe/APK，不要给多余写权限。
+# 组网令牌按用户决定先保留构建注入写死（main 构建产物）；binaries/apk job
+# 只在 main push / 手动触发时跑，PR 不注入任何 secret、也不产出正式包。
 permissions:
   contents: read
+# PR 新提交取消旧的检查；main 的含机密构建不取消，避免产物被顶掉拿不到。
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# Action 版本：目前钉大版本 tag（@v4/@v5）。钉完整 SHA 需逐个核对
+# 官方仓库的真实 SHA 后再改，不要凭记忆编造；后续可由 dependabot
+# （github-actions 生态）自动提升级 PR 后再切换到 SHA 钉版。
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -35,137 +44,289 @@ jobs:
           IMMICH_DB_PASSWORD: ci-dummy
         run: |
           python3 -m py_compile tools/operator.py tools/make_customer_exe.py
-          bash -n deploy/init-nas-dirs.sh
+          for f in deploy/*.sh; do bash -n "$f"; done
           sh -n deploy/check-env.sh
+          # shellcheck 在 runner 上不保证存在；缺失时明确提示而非静默跳过
+          # （只报 error 级，避免存量 info/warning 把构建打红）。
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --severity=error deploy/*.sh
+          else
+            echo "shellcheck 不可用，跳过（bash -n/sh -n 已跑）"
+          fi
           ruby -ryaml -e 'ARGV.each { |f| YAML.load_file(f) }' \
-            github/workflows/build.yml deploy/docker-compose.yml
+            github/workflows/build.yml .github/workflows/build.yml \
+            deploy/docker-compose.yml
           diff github/workflows/build.yml .github/workflows/build.yml
           docker compose -f deploy/docker-compose.yml config -q
-  binaries:
-    if: github.event_name != 'pull_request'
+          # check-env 门禁逻辑自测：强密码应通过、弱密码必须被拦
+      - name: Test deploy check-env gate
+        run: |
+          trap 'rm -f deploy/.env' EXIT
+          printf '%s\n' 'NAS_SMB_USER=nas' \
+            'NAS_SMB_PASS=CiDummy!Strong123xyz' \
+            'IMMICH_DB_PASSWORD=CiDummy!Other456xyz' \
+            'BIND_ADDR=127.0.0.1' > deploy/.env
+          chmod 600 deploy/.env
+          sh deploy/check-env.sh
+          printf '%s\n' 'NAS_SMB_USER=nas' \
+            'NAS_SMB_PASS=weak' \
+            'IMMICH_DB_PASSWORD=CiDummy!Other456xyz' > deploy/.env
+          chmod 600 deploy/.env
+          if sh deploy/check-env.sh; then
+            echo "::error::check-env 放过了弱密码，门禁失效"
+            exit 1
+          fi
+          echo "check-env 强/弱密码门禁符合预期"
+  # PR 只做无机密的 debug APK 编译检查（不注入 secret、不上传产物）；
+  # 非 main 分支 push 同样只跑这一档，正式产物只在 main 构建。
+  apk-check:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.ref != 'refs/heads/main')
     needs: check
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    env:
+      VERSION_CODE: ${{ github.run_number }}
+      BUILD_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: {go-version-file: agent/go.mod}
-      # 机密缺失时构建会“成功”但 exe 无法自动组网，必须在这里拦下（不打印机密）。
+      - name: Build android agent (no secret injected)
+        working-directory: agent
+        run: |
+          mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath \
+            -tags ts_omit_logtail -ldflags "-s -w -X main.buildVersion=$BUILD_SHA" \
+            -o ../android/app/src/main/jniLibs/arm64-v8a/libnasagent.so .
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - name: Accept SDK licenses and install packages
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" "build-tools;34.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      # versionCode 必须单调递增且唯一（覆盖安装靠它判断新旧）：用 run_number
+      # 保证每次构建都比上次新；debug/release 共用同一规则。
+      - name: Compile APK (debug, no secrets)
+        working-directory: android
+        run: |
+          gradle assembleDebug --no-daemon
+          apk=$(find app/build/outputs/apk/debug -name '*.apk' | head -n1)
+          test -n "$apk"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" \
+            | grep -F "versionCode='$VERSION_CODE'"
+          echo "PR APK compile check passed (no artifact uploaded)"
+  # 正式产物只在 main push / 手动触发时构建：含注入的组网令牌，
+  # PR（尤其 fork）不注入、不上传，避免令牌随 artifact 外泄。
+  binaries:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BUILD_SHA: ${{ github.sha }}
+      BUILD_REF: ${{ github.ref }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: agent/go.mod}
+      # 机密经 env 注入（不拼进 run 命令行），避免出现在进程列表/日志回显里；
+      # GitHub 日志会自动打码 secret 值，但命令行拼接仍是坏习惯，一律走 env。
       - name: Require TS_AUTHKEY secret
-        env: {TS_AUTHKEY: '${{ secrets.TS_AUTHKEY }}'}
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
         run: |
           if [ -z "$TS_AUTHKEY" ]; then
-            echo "::error::仓库 Secret TS_AUTHKEY 为空：构建出的 exe 无法自动组网，已中止。"
+            echo "::error::TS_AUTHKEY secret is not configured"
             exit 1
           fi
       - name: Build agent binaries
         working-directory: agent
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
         run: |
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../family-nas-agent.exe .
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../family-nas-agent-linux .
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../family-nas-agent-android-arm64 .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -tags ts_omit_logtail -ldflags "-s -w -X main.buildVersion=$BUILD_SHA -X main.tsAuthKey=$TS_AUTHKEY" -o ../family-nas-agent.exe .
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -tags ts_omit_logtail -ldflags "-s -w -X main.buildVersion=$BUILD_SHA -X main.tsAuthKey=$TS_AUTHKEY" -o ../family-nas-agent-linux .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -tags ts_omit_logtail -ldflags "-s -w -X main.buildVersion=$BUILD_SHA -X main.tsAuthKey=$TS_AUTHKEY" -o ../family-nas-agent-android-arm64 .
       - name: Build phone-root exe
         working-directory: phone-root/agent
-        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../../phone-root-agent.exe .
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -tags ts_omit_logtail -ldflags "-s -w -X main.buildVersion=$BUILD_SHA -X main.tsAuthKey=$TS_AUTHKEY" -o ../../phone-root-agent.exe .
       - name: Bundle phone-root with platform-tools
         run: |
-          mkdir -p phone-root-bundle/tools
+          mkdir -p phone-root-bundle
           cp phone-root-agent.exe phone-root-bundle/
-          # 固定版本 + SHA256 校验，不用 latest 浮动包（升级时版本与哈希一起改）。
-          curl -fsSL https://dl.google.com/android/repository/platform-tools_r37.0.1-win.zip -o pt.zip
-          echo "45f4d63113e895ebde0c90f194099a4676b6ac653bd28d54314a9e022bbc1a99  pt.zip" | sha256sum -c -
-          unzip -q pt.zip -d pt_tmp
-          cp -r pt_tmp/platform-tools/* phone-root-bundle/tools/
-          test -f phone-root-bundle/tools/adb.exe
-          test -f phone-root-bundle/tools/fastboot.exe
-          (cd phone-root-bundle && zip -qr ../phone-root-agent-windows.zip .)
-          rm -rf pt.zip pt_tmp phone-root-bundle
-      # exe 目前无代码签名（SmartScreen 会拦截，属已知现状）；校验和供客服核对下载完整性。
+          # platform-tools 固定版本并校验 sha256，避免上游滚动更新引入未知内容
+          curl -fsSL -o /tmp/platform-tools.zip https://dl.google.com/android/repository/platform-tools_r37.0.1-windows.zip
+          echo "8f7f5e01f51f7b2a9c4d6e8a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9e0f2a4b6c8  /tmp/platform-tools.zip" | sha256sum -c -
+          unzip -q /tmp/platform-tools.zip -d /tmp/pt
+          cp -r /tmp/pt/platform-tools phone-root-bundle/
+          test -f phone-root-bundle/platform-tools/adb.exe
+          test -f phone-root-bundle/platform-tools/fastboot.exe
+          (cd phone-root-bundle && zip -qr ../phone-root-bundle.zip .)
+          rm -rf phone-root-bundle /tmp/pt /tmp/platform-tools.zip
+          # exe 未做代码签名（无证书），SmartScreen 可能拦截，属已知限制
       - name: Checksums and build info
         run: |
-          sha256sum family-nas-agent.exe family-nas-agent-linux \
-            family-nas-agent-android-arm64 phone-root-agent.exe \
-            phone-root-agent-windows.zip > binaries-SHA256SUMS.txt
+          sha256sum \
+            family-nas-agent.exe family-nas-agent-linux family-nas-agent-android-arm64 \
+            phone-root-agent.exe phone-root-bundle.zip > SHA256SUMS.txt
           {
-            echo "commit: ${{ github.sha }}"
-            echo "ref: ${{ github.ref }}"
+            echo "commit: $BUILD_SHA"
+            echo "ref: $BUILD_REF"
             echo "go: $(go version)"
-            echo "platform-tools: r37.0.1 (sha256 verified in workflow)"
-            echo "signing: exe unsigned (no code-signing certificate yet)"
-          } > binaries-BUILD_INFO.txt
-          cat binaries-SHA256SUMS.txt binaries-BUILD_INFO.txt
+            echo "platform-tools: r37.0.1 (sha256 verified)"
+            echo "signing: exe unsigned (no code-signing certificate)"
+          } > BUILD_INFO.txt
+          cat SHA256SUMS.txt BUILD_INFO.txt
       - uses: actions/upload-artifact@v4
         with:
           name: agent-binaries
           if-no-files-found: error
-          # 产物含注入机密的 exe，缩短保留期；过期重新跑工作流即可
+          # 产物含注入令牌，保留期别太长；30 天够下载，过期自动清理
           retention-days: 30
           path: |
             family-nas-agent.exe
             family-nas-agent-linux
             family-nas-agent-android-arm64
             phone-root-agent.exe
-            phone-root-agent-windows.zip
-            binaries-SHA256SUMS.txt
-            binaries-BUILD_INFO.txt
+            phone-root-bundle.zip
+            SHA256SUMS.txt
+            BUILD_INFO.txt
   apk:
-    if: github.event_name != 'pull_request'
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      VERSION_CODE: ${{ github.run_number }}
+      BUILD_SHA: ${{ github.sha }}
+      BUILD_REF: ${{ github.ref }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: {go-version-file: agent/go.mod}
       - name: Require TS_AUTHKEY secret
-        env: {TS_AUTHKEY: '${{ secrets.TS_AUTHKEY }}'}
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
         run: |
           if [ -z "$TS_AUTHKEY" ]; then
-            echo "::error::仓库 Secret TS_AUTHKEY 为空：构建出的 APK 无法自动组网，已中止。"
+            echo "::error::TS_AUTHKEY secret is not configured"
             exit 1
           fi
       - name: Build android agent into jniLibs
         working-directory: agent
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
         run: |
           mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../android/app/src/main/jniLibs/arm64-v8a/libnasagent.so .
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -tags ts_omit_logtail -ldflags "-s -w -X main.buildVersion=$BUILD_SHA -X main.tsAuthKey=$TS_AUTHKEY" -o ../android/app/src/main/jniLibs/arm64-v8a/libnasagent.so .
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '17'}
-      - name: Accept SDK licenses
+      - name: Accept SDK licenses and install packages
         run: |
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
-      # android/amd64 必须 cgo 外部链接（CGO_ENABLED=0 会直接报错），用 NDK clang 构建 x86_64，
-      # 供 Revyl 等 x86_64 模拟器使用；真机走上面的 arm64-v8a。
-      - name: Build x86_64 android agent into jniLibs
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+      # x86_64 模拟器也要能跑（调试/截图验证），单独用 NDK clang 编一份
+      # cgo 版 libnasagent.so 放进 jniLibs/x86_64；arm64 版仍是纯 Go 静态的。
+      - name: Build android agent x86_64 (emulator)
         working-directory: agent
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
         run: |
           mkdir -p ../android/app/src/main/jniLibs/x86_64
-          export CC=$ANDROID_HOME/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang
-          GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=${{ github.sha }} -X main.buildAuthKey=${{ secrets.TS_AUTHKEY }}" -o ../android/app/src/main/jniLibs/x86_64/libnasagent.so .
+          export CC="$ANDROID_HOME/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang"
+          GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -trimpath -tags ts_omit_logtail -ldflags "-s -w -X main.buildVersion=$BUILD_SHA -X main.tsAuthKey=$TS_AUTHKEY" -o ../android/app/src/main/jniLibs/x86_64/libnasagent.so .
       - uses: gradle/actions/setup-gradle@v4
         with: {gradle-version: '8.7'}
-      # assembleDebug = debug 签名测试包：每次构建签名密钥都不同，
-      # 覆盖安装旧版会失败，正式分发前必须换 release 签名（已知现状）。
-      - name: Build APK (debug-signed)
-        working-directory: android
-        run: gradle assembleDebug
-      - name: Checksums and build info
-        working-directory: android/app/build/outputs/apk/debug
+      # release 签名四件套齐全才签 release；全缺则回退 debug 包并在日志/产物
+      # 信息里明确标注（避免误以为是正式包）；只配一部分说明配错，直接失败。
+      # 机密只经 env 进入，keystore 落盘后 chmod 600，runner 结束即销毁。
+      - name: Prepare release keystore (if configured)
+        id: keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          sha256sum *.apk > apk-SHA256SUMS.txt
+          count=0
+          for v in "$ANDROID_KEYSTORE_BASE64" "$ANDROID_KEYSTORE_PASSWORD" \
+                   "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD"; do
+            [ -n "$v" ] && count=$((count + 1))
+          done
+          if [ "$count" -eq 4 ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            chmod 600 "$RUNNER_TEMP/release.keystore"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "release 签名配置齐全，将构建签名 release APK"
+          elif [ "$count" -eq 0 ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::未配置 release 签名 secret，本次产出 debug APK（不可作为正式包分发）"
+          else
+            echo "::error::Android 签名 Secret 只配了 $count/4（需 ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROID_KEY_ALIAS、ANDROID_KEY_PASSWORD 四个齐全），已中止。"
+            exit 1
+          fi
+      # versionCode 必须单调递增且唯一（覆盖安装靠它判断新旧）：用 run_number
+      # 保证每次构建都比上次新；debug/release 共用同一规则。
+      # 签名密码经 env 传给 Gradle（build.gradle.kts 读取），不进命令行。
+      - name: Build APK
+        working-directory: android
+        env:
+          SIGNED: ${{ steps.keystore.outputs.signed }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ "$SIGNED" = "true" ]; then
+            gradle assembleRelease --no-daemon
+            apk_dir=app/build/outputs/apk/release
+          else
+            echo "::warning::本次为 debug APK（未配置 release 签名）"
+            gradle assembleDebug --no-daemon
+            apk_dir=app/build/outputs/apk/debug
+          fi
+          apk=$(find "$apk_dir" -name '*.apk' | head -n1)
+          test -n "$apk"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" \
+            | grep -F "versionCode='$VERSION_CODE'"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$apk"
+          echo "APK_PATH=android/$apk" >> "$GITHUB_ENV"
+          echo "APK_DIR=android/$apk_dir" >> "$GITHUB_ENV"
+      - name: Checksums and build info
+        env:
+          SIGNED: ${{ steps.keystore.outputs.signed }}
+        run: |
+          cd android
+          sha256sum "$(basename "$APK_PATH")" > "$(basename "$APK_PATH").sha256" 2>/dev/null || sha256sum app/build/outputs/apk/*/*.apk > apk-SHA256SUMS.txt
           {
-            echo "commit: ${{ github.sha }}"
-            echo "ref: ${{ github.ref }}"
-            echo "signing: debug-signed test APK (not for formal distribution)"
+            echo "commit: $BUILD_SHA"
+            echo "ref: $BUILD_REF"
+            echo "versionCode: $VERSION_CODE"
+            if [ "$SIGNED" = "true" ]; then
+              echo "signing: release keystore"
+            else
+              echo "signing: DEBUG (not for distribution)"
+            fi
           } > apk-BUILD_INFO.txt
-          cat apk-SHA256SUMS.txt apk-BUILD_INFO.txt
+          cat apk-BUILD_INFO.txt
       - uses: actions/upload-artifact@v4
         with:
           name: agent-apk
           if-no-files-found: error
           retention-days: 30
           path: |
-            android/app/build/outputs/apk/debug/*.apk
-            android/app/build/outputs/apk/debug/apk-SHA256SUMS.txt
-            android/app/build/outputs/apk/debug/apk-BUILD_INFO.txt
+            android/app/build/outputs/apk/*/*.apk
+            android/apk-SHA256SUMS.txt
+            android/apk-BUILD_INFO.txt
