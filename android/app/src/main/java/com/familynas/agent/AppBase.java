@@ -85,6 +85,7 @@ abstract class AppBase extends Activity {
     protected static final String KEY_NAME = "chat_name";
     protected static final String KEY_FAMILY_TOKEN = "family_token";
     protected static final String KEY_AGENT_TOKEN = "agent_token";
+    protected static final String KEY_ELDER = "elder_mode"; // 长辈模式开关
 
     protected static final int GREEN = 0xFF07C160;
     protected static final int DARK = 0xFF111111;
@@ -106,6 +107,9 @@ abstract class AppBase extends Activity {
     /** 按系统 uiMode 初始化主题色。系统切换深色会重建 Activity（manifest 未声明
         uiMode configChanges），重建时重新走这里，五页统一用变量不硬编码白底。 */
     protected void initTheme() {
+        // 长辈模式：建界面前读持久化开关，text()/button() 据此放大字号与触控
+        elderMode = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(KEY_ELDER, false);
         int mode = getResources().getConfiguration().uiMode
                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
         darkMode = mode == android.content.res.Configuration.UI_MODE_NIGHT_YES;
@@ -130,6 +134,18 @@ abstract class AppBase extends Activity {
     protected static final int RADIUS_BTN = 10;
     protected static final int RADIUS_INPUT = 8;
     protected static final int TOUCH_MIN = 48;  // 最小触控高度 dp
+
+    // ---- 长辈模式（设置页开关，默认关）：大字号 + 大按钮 ----
+    protected boolean elderMode;
+    /** 长辈模式字号放大：正文档 +4sp，小字 +3sp，标题不至于撑爆。 */
+    protected int scaledSp(int sp) {
+        if (!elderMode) return sp;
+        return sp + (sp >= 14 ? 4 : 3);
+    }
+    /** 长辈模式触控高度放大（dp）。 */
+    protected int touchDp(int base) {
+        return elderMode ? base + 12 : base;
+    }
 
     // 当前页与聊天未读（底部导航角标；轮询收到家人新消息且不在聊天页时累加）
     protected int currentPage;
@@ -162,7 +178,7 @@ abstract class AppBase extends Activity {
         if (btnText != null && action != null) {
             Button b = button(btnText, GREEN, Color.WHITE);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(TOUCH_MIN));
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(touchDp(TOUCH_MIN)));
             lp.topMargin = dp(16);
             b.setLayoutParams(lp);
             b.setPadding(dp(28), 0, dp(28), 0);
@@ -172,11 +188,27 @@ abstract class AppBase extends Activity {
         return col;
     }
 
-    /** 深色模式下输入框文字/提示色统一（建完界面后遍历一次）。 */
+    /** 深色模式下输入框文字/提示色统一（建完界面后遍历一次）；
+        长辈模式下顺带放大未走 text()/button() 的输入框与内联按钮。 */
     protected void styleInputs(View v) {
         if (v instanceof EditText) {
-            ((EditText) v).setTextColor(cText);
-            ((EditText) v).setHintTextColor(cSub);
+            EditText et = (EditText) v;
+            et.setTextColor(cText);
+            et.setHintTextColor(cSub);
+            if (elderMode && et.getTag() == null) {
+                et.setTag("elder_scaled");
+                et.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
+                        et.getTextSize() + 4 * getResources()
+                                .getDisplayMetrics().scaledDensity);
+                et.setMinHeight(dp(touchDp(TOUCH_MIN)));
+            }
+        } else if (elderMode && v instanceof Button && v.getTag() == null) {
+            Button b = (Button) v;
+            b.setTag("elder_scaled");
+            b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
+                    b.getTextSize() + 4 * getResources()
+                            .getDisplayMetrics().scaledDensity);
+            b.setMinHeight(dp(touchDp(TOUCH_MIN)));
         }
         if (v instanceof android.view.ViewGroup) {
             android.view.ViewGroup g = (android.view.ViewGroup) v;
@@ -205,6 +237,10 @@ abstract class AppBase extends Activity {
 
     // 聊天页
     protected TextView chatConnView;
+    // 聊天页顶部连接状态大卡片（在线绿/离线橙，点进设置）
+    protected LinearLayout connCard;
+    protected TextView connDot;
+    protected TextView connTitle;
     protected LinearLayout msgList;
     protected ScrollView msgScroll;
     protected EditText msgInput;
@@ -318,7 +354,8 @@ abstract class AppBase extends Activity {
     protected TextView text(String s, int sp, int color, boolean bold) {
         TextView t = new TextView(this);
         t.setText(s);
-        t.setTextSize(sp);
+        t.setTextSize(scaledSp(sp));
+        t.setTag("elder_scaled"); // 已按长辈模式缩放，styleInputs 不重复放大
         t.setTextColor(color);
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setLineSpacing(0, 1.3f);
@@ -335,12 +372,13 @@ abstract class AppBase extends Activity {
     protected Button button(String s, int bg, int fg) {
         Button btn = new Button(this);
         btn.setText(s);
-        btn.setTextSize(SP_HEAD);
+        btn.setTextSize(scaledSp(SP_HEAD));
+        btn.setTag("elder_scaled");
         btn.setTextColor(fg);
         btn.setBackground(roundBg(bg, RADIUS_BTN));
-        btn.setMinHeight(dp(TOUCH_MIN));
+        btn.setMinHeight(dp(touchDp(TOUCH_MIN)));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(56));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(touchDp(56)));
         lp.topMargin = dp(12);
         btn.setLayoutParams(lp);
         return btn;
