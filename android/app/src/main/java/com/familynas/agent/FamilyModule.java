@@ -69,6 +69,10 @@ import java.util.concurrent.Executors;
 /** 模块：FamilyModule。由 MainActivity 拆分，继承链见 README 维护说明。 */
 abstract class FamilyModule extends ChatModule {
     private boolean loadingMembers;
+    private TextView systemStatusText;
+    private Button systemSwitchBtn;
+    private String currentSystem = "";
+    private boolean switchingSystem;
 
     protected void loadMembers() {
         String base = serverBase();
@@ -208,7 +212,9 @@ abstract class FamilyModule extends ChatModule {
         ((LinearLayout.LayoutParams) multiVideoBtn.getLayoutParams()).topMargin = dp(4);
         multiVideoBtn.setOnClickListener(v -> showMultiVideoInvite());
         top.addView(multiVideoBtn);
+        top.addView(buildSystemCard());
         page.addView(top);
+        loadSystemStatus();
 
         // 联系人可能较多，列表区可滚动
         ScrollView scroll = new ScrollView(this);
@@ -221,6 +227,146 @@ abstract class FamilyModule extends ChatModule {
         page.addView(scroll);
         renderContacts();
         return page;
+    }
+
+    /** 双系统卡片：当前系统 + 长按切换（防误触）。切换走 danger plan
+     *  本机确认 + BootNext 一次性，失败即停、切错下次重启回默认。 */
+    protected LinearLayout buildSystemCard() {
+        LinearLayout card = card();
+        ((LinearLayout.LayoutParams) card.getLayoutParams()).topMargin = dp(12);
+        card.addView(text("小主机系统", 18, cText, true));
+        systemStatusText = text("正在读取当前系统…", 15, cSub, false);
+        systemStatusText.setPadding(0, dp(6), 0, dp(10));
+        card.addView(systemStatusText);
+        systemSwitchBtn = button("长按切换系统", GREEN, Color.WHITE);
+        systemSwitchBtn.setOnClickListener(v -> Toast.makeText(this,
+                "请长按按钮切换，避免误触", Toast.LENGTH_SHORT).show());
+        systemSwitchBtn.setOnLongClickListener(v -> {
+            confirmSwitchSystem();
+            return true;
+        });
+        card.addView(systemSwitchBtn);
+        return card;
+    }
+
+    protected String systemName(String s) {
+        if ("debian".equals(s)) return "Debian（家庭 NAS）";
+        if ("windows".equals(s)) return "Windows（原系统）";
+        return s == null || s.isEmpty() ? "未知" : s;
+    }
+
+    protected void loadSystemStatus() {
+        String base = serverBase();
+        if (base.isEmpty() || systemStatusText == null) return;
+        ioExecute(() -> {
+            try {
+                JSONObject o = new JSONObject(httpGet(base + "/system/status?detect=0"));
+                String cur = o.optString("current_system");
+                handler.post(() -> {
+                    if (!isKnownServerBase(base) || systemStatusText == null) return;
+                    currentSystem = cur;
+                    String other = "debian".equals(cur) ? "windows" : "debian";
+                    systemStatusText.setText("当前：" + systemName(cur)
+                            + "\n长按下方按钮可切换到 " + systemName(other)
+                            + "，小主机会重启，约 1-2 分钟后恢复");
+                    if (systemSwitchBtn != null)
+                        systemSwitchBtn.setText("长按切换到 " + systemName(other));
+                });
+            } catch (Exception e) {
+                handler.post(() -> {
+                    if (systemStatusText != null)
+                        systemStatusText.setText("读不到当前系统（小主机离线或未装双系统）");
+                });
+            }
+        });
+    }
+
+    protected void confirmSwitchSystem() {
+        if (switchingSystem) return;
+        String target = "debian".equals(currentSystem) ? "windows" : "debian";
+        new AlertDialog.Builder(this)
+                .setTitle("切换到 " + systemName(target) + "？")
+                .setMessage("小主机会重启进入 " + systemName(target)
+                        + "。切换只生效一次，目标系统起不来时下次重启自动回默认系统，不会进不去。"
+                        + "\n确认后还需在小主机屏幕上点一次确认。")
+                .setPositiveButton("确认切换", (d, w) -> switchSystem(target))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 切换流程：dry-run 拿 plan → 推 danger 弹窗 → 等本机确认 → 执行+重启。 */
+    protected void switchSystem(String target) {
+        String base = serverBase();
+        if (base.isEmpty()) return;
+        switchingSystem = true;
+        if (systemStatusText != null) systemStatusText.setText("正在准备切换…");
+        ioExecute(() -> {
+            try {
+                JSONObject dry = new JSONObject(httpPostJson(base + "/system/switch",
+                        new JSONObject().put("target", target).put("dry_run", true)));
+                if (!dry.optBoolean("ok"))
+                    throw new Exception(dry.optString("error", "双系统未就绪"));
+                JSONObject plan = dry.getJSONObject("required_plan");
+                String planId = dry.getString("plan_id");
+                JSONObject ins = new JSONObject(httpPostJson(base + "/phone/instruct",
+                        new JSONObject().put("danger", true).put("plan", plan)
+                                .put("note", "APK 发起切换系统")));
+                int instructId = ins.getInt("id");
+                handler.post(() -> {
+                    if (systemStatusText != null)
+                        systemStatusText.setText("请在小主机屏幕上点确认，确认后自动切换重启…");
+                });
+                String nonce = "";
+                for (int i = 0; i < 60 && nonce.isEmpty(); i++) {
+                    Thread.sleep(3000);
+                    JSONObject st = new JSONObject(
+                            httpGet(base + "/phone/instruct/status"));
+                    if (st.optBoolean("rejected")) throw new Exception("小主机上已拒绝切换");
+                    if (st.optBoolean("acked")) nonce = st.optString("ack_nonce");
+                }
+                if (nonce.isEmpty()) throw new Exception("等待小主机确认超时，未切换");
+                JSONObject req = new JSONObject().put("target", target)
+                        .put("reboot", true).put("instruct_id", instructId)
+                        .put("plan_id", planId).put("ack_nonce", nonce);
+                JSONObject res = new JSONObject(httpPostJson(base + "/system/switch", req));
+                if (!res.optBoolean("ok"))
+                    throw new Exception(res.optString("error", "切换失败"));
+                handler.post(() -> {
+                    switchingSystem = false;
+                    if (systemStatusText != null)
+                        systemStatusText.setText("已开始重启切换到 " + systemName(target)
+                                + "，约 1-2 分钟后重新进入本页查看当前系统");
+                });
+            } catch (Exception e) {
+                handler.post(() -> {
+                    switchingSystem = false;
+                    if (systemStatusText != null)
+                        systemStatusText.setText("切换未执行：" + e.getMessage());
+                    loadSystemStatus();
+                });
+            }
+        });
+    }
+
+    protected String httpPostJson(String url, JSONObject body) throws Exception {
+        HttpURLConnection c = openConn(url);
+        try {
+            c.setRequestMethod("POST"); c.setDoOutput(true);
+            c.setConnectTimeout(5000); c.setReadTimeout(15000);
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            authHeaders(c);
+            try (OutputStream out = c.getOutputStream()) {
+                out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            int code = c.getResponseCode();
+            InputStream in = code < 300 ? c.getInputStream() : c.getErrorStream();
+            String resp = in == null ? "" : new String(
+                    readAllBytesCompat(in), StandardCharsets.UTF_8);
+            if (code < 200 || code >= 300) throw new Exception("http " + code + " " + resp);
+            return resp;
+        } finally {
+            c.disconnect();
+        }
     }
 
     /** 多人视频聊天：勾选联系人（不含自己），确认后邀请所选联系人进入通话界面。 */
