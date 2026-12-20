@@ -333,12 +333,12 @@ jobs:
             echo "commit: $BUILD_SHA"
             echo "ref: $BUILD_REF"
             echo "versionCode: $VERSION_CODE"
+            echo "apk_certificate_sha256: $cert_fp"
             if [ "$SIGNED" = "true" ]; then
               echo "signing: release-signed (apksigner verify passed in workflow)"
             else
               echo "signing: DEBUG-signed test APK (no release signing secrets; not for formal distribution)"
             fi
-            echo "apk_certificate_sha256: $cert_fp"
           } > apk-BUILD_INFO.txt
           cat apk-SHA256SUMS.txt apk-BUILD_INFO.txt
       - uses: actions/upload-artifact@v4
