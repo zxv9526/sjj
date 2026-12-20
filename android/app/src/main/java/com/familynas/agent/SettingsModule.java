@@ -132,43 +132,9 @@ abstract class SettingsModule extends NetModule {
         root.addView(addrTip);
 
 
-        // 显示与易用：大字简洁开关（大字号+大按钮，持久化，默认开）
-        root.addView(sectionTitle("显示与易用"));
-        LinearLayout elderRow = new LinearLayout(this);
-        elderRow.setOrientation(LinearLayout.HORIZONTAL);
-        elderRow.setGravity(Gravity.CENTER_VERTICAL);
-        elderRow.setBackground(roundBg(cCard, RADIUS_CARD));
-        elderRow.setPadding(dp(18), dp(14), dp(18), dp(14));
-        elderRow.setLayoutParams(matchWrap(12));
-        LinearLayout elderCol = new LinearLayout(this);
-        elderCol.setOrientation(LinearLayout.VERTICAL);
-        elderCol.setLayoutParams(new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        elderCol.addView(text("大字简洁", SP_HEAD, cText, true));
-        elderCol.addView(text("字更大、按钮更大，看得清点得准", SP_SUB, cSub, false));
-        elderRow.addView(elderCol);
-        android.widget.Switch elderSwitch = new android.widget.Switch(this);
-        elderSwitch.setChecked(elderMode);
-        elderSwitch.setMinHeight(dp(touchDp(TOUCH_MIN)));
-        elderSwitch.setOnCheckedChangeListener((btn, checked) -> {
-            if (checked == elderMode) return;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putBoolean(KEY_ELDER, checked).apply();
-            // 手动切换也算已选过，首启二选一不再弹
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putBoolean(KEY_DISPLAY_CHOSEN, true).apply();
-            Toast.makeText(this, checked ? "已开启大字简洁" : "已关闭大字简洁",
-                    Toast.LENGTH_SHORT).show();
-            recreate(); // 重建界面让字号/按钮尺寸全局生效（恢复原页面）
-        });
-        elderRow.addView(elderSwitch);
-        // 整行可点切换，不必精确点开关本身
-        elderRow.setOnClickListener(v -> elderSwitch.setChecked(!elderMode));
-        root.addView(elderRow);
-
         // 高级：组网自配等敏感项默认折叠，点标题展开
         TextView advancedTitle = sectionTitle("高级（组网自配）›");
-        advancedTitle.setMinHeight(dp(touchDp(TOUCH_MIN)));
+        advancedTitle.setMinHeight(dp(TOUCH_MIN));
         advancedTitle.setGravity(Gravity.CENTER_VERTICAL);
         root.addView(advancedTitle);
         LinearLayout advancedBox = new LinearLayout(this);
