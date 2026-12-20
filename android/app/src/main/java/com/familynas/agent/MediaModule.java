@@ -219,7 +219,8 @@ abstract class MediaModule extends AppBase {
         try {
             startActivityForResult(i, image ? REQ_PICK_IMAGE : REQ_PICK_FILE);
         } catch (Exception e) {
-            Toast.makeText(this, "打不开文件选择器", Toast.LENGTH_SHORT).show();
+            showFailureHelp("选择文件", "打不开文件选择器。",
+                    () -> pickMedia(image));
         }
     }
 

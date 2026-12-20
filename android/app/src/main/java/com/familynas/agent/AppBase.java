@@ -75,6 +75,8 @@ abstract class AppBase extends Activity {
     protected abstract void setChatConn(boolean ok,String msg);
     protected abstract void addSystemMsg(String msg);
     protected abstract void showPage(int idx);
+    protected abstract void openPhotos();
+    protected abstract void openBackup();
     protected abstract void renderContacts();
     protected abstract void clearChatState();
     protected abstract void renderEntry(ChatEntry e, Runnable onBubbleClick);
@@ -98,8 +100,6 @@ abstract class AppBase extends Activity {
     protected static final String KEY_MEMBER_ID = "member_id";
     protected static final String KEY_FAMILY_TOKEN = "family_token";
     protected static final String KEY_AGENT_TOKEN = "agent_token";
-    protected static final String KEY_ELDER = "elder_mode"; // 大字简洁开关（键名沿用旧版，老用户选择不丢）
-    protected static final String KEY_DISPLAY_CHOSEN = "display_mode_chosen"; // 首启二选一已选过
 
     protected static final int GREEN = 0xFF07C160;
     protected static final int DARK = 0xFF111111;
@@ -121,10 +121,6 @@ abstract class AppBase extends Activity {
     /** 按系统 uiMode 初始化主题色。系统切换深色会重建 Activity（manifest 未声明
         uiMode configChanges），重建时重新走这里，五页统一用变量不硬编码白底。 */
     protected void initTheme() {
-        // 大字简洁：建界面前读持久化开关，text()/button() 据此放大字号与触控。
-        // 默认开；老用户已存过 false/true 的 getBoolean 返回其选择，不被默认值覆盖。
-        elderMode = getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getBoolean(KEY_ELDER, true);
         int mode = getResources().getConfiguration().uiMode
                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
         darkMode = mode == android.content.res.Configuration.UI_MODE_NIGHT_YES;
@@ -150,17 +146,9 @@ abstract class AppBase extends Activity {
     protected static final int RADIUS_INPUT = 8;
     protected static final int TOUCH_MIN = 48;  // 最小触控高度 dp
 
-    // ---- 大字简洁（设置页开关，默认开）：大字号 + 大按钮 ----
-    protected boolean elderMode;
-    /** 大字简洁字号放大：正文档 +4sp，小字 +3sp，标题不至于撑爆。 */
-    protected int scaledSp(int sp) {
-        if (!elderMode) return sp;
-        return sp + (sp >= 14 ? 4 : 3);
-    }
-    /** 大字简洁触控高度放大（dp）。 */
-    protected int touchDp(int base) {
-        return elderMode ? base + 12 : base;
-    }
+    // 字体：字号维持现状，整体改粗一点看得清——正文 medium、标题/按钮 bold。
+    protected static final Typeface FONT_MEDIUM =
+            Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
     // 当前页与聊天未读（底部导航角标；轮询收到家人新消息且不在聊天页时累加）
     protected int currentPage;
@@ -207,7 +195,7 @@ abstract class AppBase extends Activity {
         if (btnText != null && action != null) {
             Button b = button(btnText, GREEN, Color.WHITE);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(touchDp(TOUCH_MIN)));
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(TOUCH_MIN));
             lp.topMargin = dp(16);
             b.setLayoutParams(lp);
             b.setPadding(dp(28), 0, dp(28), 0);
@@ -218,31 +206,56 @@ abstract class AppBase extends Activity {
     }
 
     /** 深色模式下输入框文字/提示色统一（建完界面后遍历一次）；
-        大字简洁下顺带放大未走 text()/button() 的输入框与内联按钮。 */
+        顺带把未走 text()/button() 的内联文字/按钮/输入框字体加粗
+        （已是 bold 的保留，其余 medium），字号不动。 */
     protected void styleInputs(View v) {
         if (v instanceof EditText) {
             EditText et = (EditText) v;
             et.setTextColor(cText);
             et.setHintTextColor(cSub);
-            if (elderMode && et.getTag() == null) {
-                et.setTag("elder_scaled");
-                et.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
-                        et.getTextSize() + 4 * getResources()
-                                .getDisplayMetrics().scaledDensity);
-                et.setMinHeight(dp(touchDp(TOUCH_MIN)));
-            }
-        } else if (elderMode && v instanceof Button && v.getTag() == null) {
-            Button b = (Button) v;
-            b.setTag("elder_scaled");
-            b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
-                    b.getTextSize() + 4 * getResources()
-                            .getDisplayMetrics().scaledDensity);
-            b.setMinHeight(dp(touchDp(TOUCH_MIN)));
+        }
+        if (v instanceof TextView) {
+            TextView tv = (TextView) v;
+            Typeface tf = tv.getTypeface();
+            if (tf == null || !tf.isBold()) tv.setTypeface(FONT_MEDIUM);
         }
         if (v instanceof android.view.ViewGroup) {
             android.view.ViewGroup g = (android.view.ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) styleInputs(g.getChildAt(i));
         }
+    }
+
+    /**
+     * 失败统一出口：一句话原因 +「再试一次」+「找客服帮忙」。
+     * 找客服把脱敏失败信息（哪一步、什么错误、时间，不含令牌/机密）
+     * 复制到剪贴板，客户粘贴发给客服/家人即可，不用自己描述技术细节。
+     * retry 为空时不显示重试按钮（如还没连接小主机时先去设置）。
+     */
+    protected void showFailureHelp(String what, String detail, Runnable retry) {
+        String msg = (detail == null || detail.isEmpty())
+                ? "没成功，请再试一次；还不行就点「找客服帮忙」。"
+                : detail;
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle(what + "没成功")
+                .setMessage(msg)
+                .setNegativeButton("关闭", null)
+                .setNeutralButton("找客服帮忙", (d, w) -> {
+                    String info = "求助：" + what + "失败\n原因：" + msg
+                            + "\n时间：" + new SimpleDateFormat(
+                                    "yyyy-MM-dd HH:mm", Locale.CHINA)
+                                    .format(new Date());
+                    ClipboardManager cm = getSystemService(ClipboardManager.class);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("求助信息", info));
+                    }
+                    Toast.makeText(this,
+                            "求助信息已复制，粘贴发给客服或家人即可",
+                            Toast.LENGTH_LONG).show();
+                });
+        if (retry != null) {
+            b.setPositiveButton("再试一次", (d, w) -> retry.run());
+        }
+        b.show();
     }
 
     // 设置页
@@ -278,6 +291,7 @@ abstract class AppBase extends Activity {
     protected LinearLayout connCard;
     protected TextView connDot;
     protected TextView connTitle;
+    protected LinearLayout connActionRow; // 未连接时的重试/找客服出口
     protected LinearLayout msgList;
     protected ScrollView msgScroll;
     protected EditText msgInput;
@@ -390,10 +404,9 @@ abstract class AppBase extends Activity {
     protected TextView text(String s, int sp, int color, boolean bold) {
         TextView t = new TextView(this);
         t.setText(s);
-        t.setTextSize(scaledSp(sp));
-        t.setTag("elder_scaled"); // 已按大字简洁缩放，styleInputs 不重复放大
+        t.setTextSize(sp);
         t.setTextColor(color);
-        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTypeface(bold ? Typeface.DEFAULT_BOLD : FONT_MEDIUM);
         t.setLineSpacing(0, 1.3f);
         return t;
     }
@@ -408,13 +421,13 @@ abstract class AppBase extends Activity {
     protected Button button(String s, int bg, int fg) {
         Button btn = new Button(this);
         btn.setText(s);
-        btn.setTextSize(scaledSp(SP_HEAD));
-        btn.setTag("elder_scaled");
+        btn.setTextSize(SP_HEAD);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
         btn.setTextColor(fg);
         btn.setBackground(roundBg(bg, RADIUS_BTN));
-        btn.setMinHeight(dp(touchDp(TOUCH_MIN)));
+        btn.setMinHeight(dp(TOUCH_MIN));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(touchDp(56)));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(56));
         lp.topMargin = dp(12);
         btn.setLayoutParams(lp);
         return btn;

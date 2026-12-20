@@ -822,7 +822,7 @@ abstract class FamilyModule extends ChatModule {
         TextView b = text(label, SP_SUB + 1, GREEN, true);
         b.setGravity(Gravity.CENTER);
         b.setBackground(roundBg(cNavSel, 20));
-        b.setMinHeight(dp(touchDp(TOUCH_MIN)));
+        b.setMinHeight(dp(TOUCH_MIN));
         b.setPadding(dp(14), dp(10), dp(14), dp(10));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
