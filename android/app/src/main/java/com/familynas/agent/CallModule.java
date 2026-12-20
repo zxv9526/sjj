@@ -114,6 +114,7 @@ abstract class CallModule extends MediaModule {
         Button b = new Button(this);
         b.setText(label);
         b.setTextSize(13);
+        b.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         b.setTextColor(Color.parseColor("#9CA3AF"));
         b.setBackground(roundBg(Color.parseColor("#374151"), 24));
         b.setEnabled(false);
