@@ -785,6 +785,10 @@ func handleDiscover(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !httpDiscoveryRateOK(r) {
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		return
+	}
 	writeJSON(w, buildDiscoveryInfo(r.URL.Query().Get("nonce")))
 }
 
@@ -796,6 +800,10 @@ func handleDiscover(w http.ResponseWriter, r *http.Request) {
 func handleLANHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !httpDiscoveryRateOK(r) {
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return
 	}
 	info := buildDiscoveryInfo("")
@@ -857,6 +865,15 @@ func handleLANAdminConfig(w http.ResponseWriter, r *http.Request) {
 
 		srcIP := remoteAddrIP(r.RemoteAddr)
 		viaToken := tokenOK(r)
+		if viaToken && !remoteIsEnabled() {
+			// 带配对令牌改组网配置是远程控制：客户暂停后拒绝，
+			// 与 /exec 等暂停语义一致，不能绕过暂停改配置。
+			// 无令牌首次配置（本地界面配置码）不受此拦，客户
+			// 本人装机配置不因暂停远程控制被锁死。
+			logPausedChatAttempt()
+			http.Error(w, "remote control paused by customer", http.StatusForbidden)
+			return
+		}
 		if !viaToken {
 			if r.Header.Get("X-Agent-Token") != "" {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -900,6 +917,12 @@ func handleLANAdminConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if !validateControlURL(req.ControlURL) {
 			writeJSON(w, map[string]any{"ok": false, "error": "控制面地址不正确，应为 https:// 开头或留空"})
+			return
+		}
+		if viaToken && !remoteIsEnabled() {
+			// 落盘前复查：暂停发生在校验期间同样拒绝，不改配置。
+			logPausedChatAttempt()
+			http.Error(w, "remote control paused by customer", http.StatusForbidden)
 			return
 		}
 		needRestart := false // saveAdminConfig 会自动重连重读

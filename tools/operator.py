@@ -28,6 +28,7 @@
 - 客户暂停远程控制时，detect/debian-check/exec/popup/phone-* 返回
   HTTP 200 + {"error": "remote control paused by customer"}；
   health、debian-status、popup-status 是只读状态，暂停时仍可查。
+  注意 phone-root 版不同：暂停时 health/状态/journal 全部拒绝、danger 确认作废。
   本工具把顶层 error / ok=false 一律按失败退出（退出码 1），别只看退出码以外的东西。
 - exec 超时 agent 上限 1800 秒，本工具 --timeout 限定 1~1800。
 

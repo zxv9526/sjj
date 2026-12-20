@@ -73,6 +73,7 @@ abstract class FamilyModule extends ChatModule {
     private Button systemSwitchBtn;
     private String currentSystem = "";
     private boolean switchingSystem;
+    private int systemStatusSeq; // 刷新序号：旧请求结果不覆盖新一轮
 
     protected void loadMembers() {
         String base = serverBase();
@@ -238,7 +239,8 @@ abstract class FamilyModule extends ChatModule {
         systemStatusText = text("正在读取当前系统…", 15, cSub, false);
         systemStatusText.setPadding(0, dp(6), 0, dp(10));
         card.addView(systemStatusText);
-        systemSwitchBtn = button("长按切换系统", GREEN, Color.WHITE);
+        systemSwitchBtn = button("长按切换系统（先连接小主机）", GREEN, Color.WHITE);
+        systemSwitchBtn.setEnabled(false); // 当前系统未知/离线时禁用，不弹假确认
         systemSwitchBtn.setOnClickListener(v -> Toast.makeText(this,
                 "请长按按钮切换，避免误触", Toast.LENGTH_SHORT).show());
         systemSwitchBtn.setOnLongClickListener(v -> {
@@ -255,34 +257,71 @@ abstract class FamilyModule extends ChatModule {
         return s == null || s.isEmpty() ? "未知" : s;
     }
 
+    /** 每次进家庭页刷新当前系统；未知/离线时禁用长按切换并提示先连接。 */
     protected void loadSystemStatus() {
+        if (systemStatusText == null || switchingSystem) return;
         String base = serverBase();
-        if (base.isEmpty() || systemStatusText == null) return;
+        final int seq = ++systemStatusSeq;
+        if (base.isEmpty()) {
+            currentSystem = "";
+            systemStatusText.setText("还没连接小主机，先在设置页连接后再切换系统");
+            setSystemSwitchEnabled(false, "长按切换系统（先连接小主机）");
+            return;
+        }
         ioExecute(() -> {
             try {
                 JSONObject o = new JSONObject(httpGet(base + "/system/status?detect=0"));
-                String cur = o.optString("current_system");
+                String cur = o.optString("current_system").trim();
                 handler.post(() -> {
-                    if (!isKnownServerBase(base) || systemStatusText == null) return;
+                    if (seq != systemStatusSeq || switchingSystem
+                            || !isKnownServerBase(base)
+                            || systemStatusText == null) return;
+                    if (!"debian".equals(cur) && !"windows".equals(cur)) {
+                        // 读不到可信的当前系统：不猜、不给切换入口
+                        currentSystem = "";
+                        systemStatusText.setText("读不到当前系统（小主机离线或未装双系统），"
+                                + "先确认连接后再切换");
+                        setSystemSwitchEnabled(false, "长按切换系统（先连接小主机）");
+                        return;
+                    }
                     currentSystem = cur;
                     String other = "debian".equals(cur) ? "windows" : "debian";
                     systemStatusText.setText("当前：" + systemName(cur)
                             + "\n长按下方按钮可切换到 " + systemName(other)
                             + "，小主机会重启，约 1-2 分钟后恢复");
-                    if (systemSwitchBtn != null)
-                        systemSwitchBtn.setText("长按切换到 " + systemName(other));
+                    setSystemSwitchEnabled(true,
+                            "长按切换到 " + systemName(other));
                 });
             } catch (Exception e) {
                 handler.post(() -> {
-                    if (systemStatusText != null)
-                        systemStatusText.setText("读不到当前系统（小主机离线或未装双系统）");
+                    if (seq != systemStatusSeq || switchingSystem
+                            || systemStatusText == null) return;
+                    currentSystem = "";
+                    systemStatusText.setText("读不到当前系统（小主机离线或未装双系统），"
+                            + "先确认连接后再切换");
+                    setSystemSwitchEnabled(false, "长按切换系统（先连接小主机）");
                 });
             }
         });
     }
 
+    protected void setSystemSwitchEnabled(boolean enabled, String label) {
+        if (systemSwitchBtn == null) return;
+        systemSwitchBtn.setEnabled(enabled);
+        systemSwitchBtn.setAlpha(enabled ? 1f : 0.45f);
+        if (label != null) systemSwitchBtn.setText(label);
+    }
+
     protected void confirmSwitchSystem() {
         if (switchingSystem) return;
+        if (!"debian".equals(currentSystem)
+                && !"windows".equals(currentSystem)) {
+            // 当前系统未知/离线：不弹假确认，先连接并刷新状态
+            Toast.makeText(this, "还不知道当前系统，请先连接小主机再切换",
+                    Toast.LENGTH_LONG).show();
+            loadSystemStatus();
+            return;
+        }
         String target = "debian".equals(currentSystem) ? "windows" : "debian";
         new AlertDialog.Builder(this)
                 .setTitle("切换到 " + systemName(target) + "？")
@@ -299,11 +338,15 @@ abstract class FamilyModule extends ChatModule {
         String base = serverBase();
         if (base.isEmpty()) return;
         switchingSystem = true;
+        setSystemSwitchEnabled(false, "正在切换…");
         if (systemStatusText != null) systemStatusText.setText("正在准备切换…");
         ioExecute(() -> {
             try {
+                if (!isKnownServerBase(base))
+                    throw new Exception("服务器地址已变化，已停止切换");
                 JSONObject dry = new JSONObject(httpPostJson(base + "/system/switch",
-                        new JSONObject().put("target", target).put("dry_run", true)));
+                        new JSONObject().put("target", target).put("dry_run", true)
+                                .put("reboot", true)));
                 if (!dry.optBoolean("ok"))
                     throw new Exception(dry.optString("error", "双系统未就绪"));
                 JSONObject plan = dry.getJSONObject("required_plan");
@@ -319,6 +362,10 @@ abstract class FamilyModule extends ChatModule {
                 String nonce = "";
                 for (int i = 0; i < 60 && nonce.isEmpty(); i++) {
                     Thread.sleep(3000);
+                    // 轮询期间服务器地址变了（换了小主机）：立即停，
+                    // 不把旧机器的确认 nonce 用到新地址上
+                    if (!isKnownServerBase(base))
+                        throw new Exception("服务器地址已变化，已停止切换");
                     JSONObject st = new JSONObject(
                             httpGet(base + "/phone/instruct/status"));
                     if (st.optBoolean("rejected")) throw new Exception("小主机上已拒绝切换");
@@ -328,11 +375,15 @@ abstract class FamilyModule extends ChatModule {
                 JSONObject req = new JSONObject().put("target", target)
                         .put("reboot", true).put("instruct_id", instructId)
                         .put("plan_id", planId).put("ack_nonce", nonce);
+                if (!isKnownServerBase(base))
+                    throw new Exception("服务器地址已变化，已停止切换");
                 JSONObject res = new JSONObject(httpPostJson(base + "/system/switch", req));
                 if (!res.optBoolean("ok"))
                     throw new Exception(res.optString("error", "切换失败"));
                 handler.post(() -> {
                     switchingSystem = false;
+                    currentSystem = ""; // 重启中状态未知，刷新前不给切换入口
+                    setSystemSwitchEnabled(false, "长按切换系统（先连接小主机）");
                     if (systemStatusText != null)
                         systemStatusText.setText("已开始重启切换到 " + systemName(target)
                                 + "，约 1-2 分钟后重新进入本页查看当前系统");
@@ -341,8 +392,16 @@ abstract class FamilyModule extends ChatModule {
                 handler.post(() -> {
                     switchingSystem = false;
                     if (systemStatusText != null)
-                        systemStatusText.setText("切换未执行：" + e.getMessage());
-                    loadSystemStatus();
+                        systemStatusText.setText("切换未执行：" + e.getMessage()
+                                + "（重新进入本页会刷新当前系统）");
+                    // 保留错误文案不被刷新覆盖；按钮按已知当前系统恢复可用
+                    boolean known = "debian".equals(currentSystem)
+                            || "windows".equals(currentSystem);
+                    setSystemSwitchEnabled(known, known
+                            ? "长按切换到 " + systemName(
+                                    "debian".equals(currentSystem)
+                                            ? "windows" : "debian")
+                            : "长按切换系统（先连接小主机）");
                 });
             }
         });
@@ -454,15 +513,15 @@ abstract class FamilyModule extends ChatModule {
         col.addView(text(name + (me ? "（我）" : ""), 17, cText, true));
         col.addView(text(desc, 14, cSub, false));
         row.addView(col);
-        // 语音/视频入口（自己不显示）：WebRTC 未接入，明确标注即将推出
+        // 语音/视频入口（自己不显示）：WebRTC 未接入，按钮直接标注开发中
         if (!me) {
-            row.addView(callEntryBtn("📞 语音", name, false));
-            row.addView(callEntryBtn("📹 视频", name, true));
+            row.addView(callEntryBtn("📞 语音（开发中）", name, false));
+            row.addView(callEntryBtn("📹 视频（开发中）", name, true));
         }
         return row;
     }
 
-    /** 家人卡片通话入口按钮；点击只提示即将推出，不假装能拨通。 */
+    /** 家人卡片通话入口按钮（标注开发中）；点击只提示开发中，不假装能拨通。 */
     protected TextView callEntryBtn(String label, String name, boolean video) {
         TextView b = text(label, SP_SUB + 1, GREEN, true);
         b.setGravity(Gravity.CENTER);
@@ -475,7 +534,7 @@ abstract class FamilyModule extends ChatModule {
         lp.leftMargin = dp(8);
         b.setLayoutParams(lp);
         b.setOnClickListener(v -> new AlertDialog.Builder(this)
-                .setTitle((video ? "视频" : "语音") + "通话即将推出")
+                .setTitle((video ? "视频" : "语音") + "通话开发中")
                 .setMessage("和" + name + "的" + (video ? "视频" : "语音")
                         + "通话功能正在开发（WebRTC 接入后开通），"
                         + "现在还不能拨打。先在聊天页发消息或语音条吧。")

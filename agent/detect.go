@@ -155,7 +155,12 @@ func handleDetect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer beginRemoteOp()()
-	report, err := runDetect(r.Context())
+	// 检测挂 remoteContext：客户暂停即取消正在跑的检测进程，
+	// 不让暂停后检测照常跑完回硬件指纹（入口 guardRemote 已拦
+	// 暂停状态下新发起的 /detect）。
+	rctx, rcancel := remoteContext(r.Context())
+	defer rcancel()
+	report, err := runDetect(rctx)
 	resp := map[string]any{
 		"os":     runtime.GOOS,
 		"report": report,

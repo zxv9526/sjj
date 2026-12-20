@@ -4,7 +4,12 @@
 - tsnet 组网 + 远程执行、弹窗指令、暂停远程（配置持久化）、操作记录
 - 两个独立 exe（NAS / 手机刷机）；组网令牌按用户决定先保留构建注入写死：构建时从仓库 Secret `TS_AUTHKEY` 注入 exe/APK（tag:customer + ACL 隔离，客户零输入）
 - 内置家庭聊天与媒体收发（`:8765` / `:8766`）、UDP `:8767` + 子网扫描局域网发现、局域网管理员首次下发组网配置
-- 硬件检测、刷机检测、备份校验、下载校验、版本号注入
+- 硬件检测、刷机检测、备份校验、下载校验、版本号注入；双系统检测分级
+  （内存/空间/UEFI/BitLocker）+ APK 长按 BootNext 一次性切换代码（安装路径
+  仍只到 staged、未真机验证）；phone-root 真刷未开放：dry-run 刷机计划、
+  journal 状态机（done 终态+哈希复核）、救援命令带 -s/路径引号且只能客户
+  电脑本地手工执行、确认/计划 TTL 统一 5 分钟、plan/journal/stage 复核
+  detect 新鲜度 30 分钟+电量
 - Debian 安装骨架：前置硬校验、danger 确认、preseed（预置用户/固件/目标盘）、
   kernel/initrd 下载校验；设计文档 docs/DEBIAN_INSTALL_DESIGN.md
 - Debian 侧 agent 回连（代码）：`agent_url`/`agent_sha256`/`carry_over_config`
@@ -18,11 +23,15 @@
   run 脚本不做表达式插值；含机密产物仅 main push/workflow_dispatch，PR/非 main push
   只跑检查与无机密 APK 编译（不上传）；APK versionCode 取 CI 运行号递增并 aapt 核对；
   release 签名条件化（四 Secret 齐全才 assembleRelease+验签，缺失明确标注 debug，
-  配一半直接失败）；客服备用工具 tools/operator.py + docs/OPERATOR_MANUAL.md
+  配一半直接失败）；含机密 job 限 main（workflow_dispatch 也须在 main 上），
+  checkout 不留凭据，apk-check 补 x86_64，apk-BUILD_INFO 记录证书指纹；
+  客服备用工具 tools/operator.py + docs/OPERATOR_MANUAL.md
 - deploy 收紧：端口默认只绑 127.0.0.1（`.env` 设 BIND_ADDR 放行局域网）、compose 内
   env-check 门禁拦弱密码（up.sh 为推荐入口）、镜像具体版本钉版 + digest 覆盖校验
   （digest 须实拉抄录，未编造）、backup.sh/restore.sh + docs/BACKUP_RESTORE.md
-  （本地临时目录往返测试，真机演练未做）
+  （逐文件 SHA256 校验、symlink/hardlink 条目拒绝、恢复前停服务、
+  pg_dump --clean --if-exists + psql ON_ERROR_STOP=1、备份并发锁/防同秒
+  覆盖/系统目录与源内递归防护；本地临时目录往返测试，真机演练未做）
 - 客户使用说明 README、部署清单 deploy/（Samba/Immich 占位）、Codespaces 云端 Windows 测试环境（`codespaces-windows/`）
 
 ## 待完善
@@ -34,9 +43,14 @@
    CI 管道已条件化（见已完成），但签名 Secret 尚未配置、真机覆盖升级未验，
    配齐前仍是 debug 测试包，不能正式分发。Action 仍钉大版本 tag，钉完整 SHA
    需逐个核对官方仓库真实 SHA（未编造）；镜像 digest 钉版需联网实拉抄录。
-5. **真机验收**：Windows 小主机刷机全流程、真手机刷 root 全流程、APK 真实组网与聊天联调。
-   无测试机前不对外卖刷机功能。
+5. **手机真刷开放**：结构化刷机接口接入 danger 确认（plan_id+nonce 一次性
+   消费）后才开放 Magisk 修补/解锁/刷入与自动回滚；在此之前真刷未开放，
+   exec 刷入命令拦截、救援只能客户电脑本地手工执行，不要对外承诺刷 root。
+6. **真机验收**：Windows 小主机刷机全流程（含双系统安装与 BootNext 切换）、
+   真手机刷 root 全流程、APK 真实组网与聊天联调。无测试机前不对外卖刷机功能。
 
 ## 客户流程
 双击 exe / 启动 APK（自动组网）→ 配对码发客服 → 远程检测 → 红色弹窗确认清盘 →
-Debian 安装（当前只到 staged，引导写入未实现）→ agent 回连 → 部署 NAS → 手机 App 家庭聊天。
+Debian 安装（当前只到 staged，引导写入未实现；双系统只到检测分级与
+BootNext 切换代码，未真机验证）→ agent 回连 → 部署 NAS → 手机 App 家庭聊天。
+手机刷 root 流程当前只到检测/备份校验/dry-run 计划，真刷未开放。

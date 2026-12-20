@@ -2,7 +2,7 @@
 
 把闲置小主机刷成 Debian，作家庭 NAS 和家庭聊天服务器。客户不需要敲命令行，客服远程完成检测、安装和部署。
 
-> **当前状态（2026-12-20，开发/测试中，未真机验收）**：组网、远程检测、弹窗确认、家庭聊天/文件、APK 界面已在云端与同机 Termux 后端测试；**Debian 引导写入（ESP/BCD）与重启尚未实现**，安装流程目前只到 staged（准备好 preseed/镜像校验），**还不能真正刷入 Debian**；Debian 首次开机自动回连的代码已写好但**未经真机验证**；语音/视频通话为**界面占位（开发中，WebRTC 未接入，还不能通话）**；APK 默认 debug 签名测试包（配齐 release 签名 Secret 后 CI 自动改出 release 签名包并验签，未配时产物明确标注 debug）；组网令牌按用户决定先保留构建注入写死。真机验收（Windows 小主机刷 Debian、真手机刷 root）完成前，不要当成可售卖的刷机服务。进度以 `PLAN.md` 为准。
+> **当前状态（2026-12-20，开发/测试中，未真机验收）**：组网、远程检测、弹窗确认、家庭聊天/文件、APK 界面已在云端与同机 Termux 后端测试；**Debian 引导写入（ESP/BCD）与重启尚未实现**，安装流程目前只到 staged（准备好 preseed/镜像校验），**还不能真正刷入 Debian**；Debian 首次开机自动回连的代码已写好但**未经真机验证**；**手机刷 root 真刷未开放**（只有检测、原厂备份校验、dry-run 刷机计划与 journal 登记，Magisk 修补/解锁/刷入未自动化，`exec` 刷入命令会被拦截，救援只能在客户电脑本地终端手工执行）；双系统（保留 Windows + Debian）目前只有检测分级与 APK 长按 BootNext 一次性切换的代码，Debian 安装本身仍只到 staged、未经真机验证，不能承诺可装双系统；语音/视频通话为**界面占位（开发中，WebRTC 未接入，还不能通话）**；APK 默认 debug 签名测试包（配齐 release 签名 Secret 后 CI 自动改出 release 签名包并验签，未配时产物明确标注 debug）；组网令牌按用户决定先保留构建注入写死。真机验收（Windows 小主机刷 Debian、真手机刷 root）完成前，不要当成可售卖的刷机服务。进度以 `PLAN.md` 为准。
 
 ## 客户使用说明
 
@@ -26,6 +26,7 @@
 10. （规划中，未真机验证）刷好 Debian 重启后自动回连：设计为首次开机小主机自己下载 agent、校验后开机自启，并沿用刷机前的组网机密、主机名和配对码。**目前引导写入未完成，这一步还走不通**，不要按已刷好处理；真机验证通过后本说明再更新
 
 ### 刷机版（`phone-root-agent-windows.zip`）
+> **手机真刷未开放**：当前刷机版只能远程检测手机、校验原厂分区备份、生成 dry-run 刷机计划和登记 journal，**还不能真正刷入 Root**（Magisk 修补/解锁/刷入未自动化，远程 `exec` 里的刷入命令会被拦截）。真机验收并开放结构化真刷前，不要当成可售卖的刷 root 服务；刷坏救援只能在客户电脑本地终端按 rescue_plan 手工执行。
 1. 下载 zip 后**先解压**，不要在压缩包里直接运行
 2. 双击解压出来的 `phone-root-agent.exe`（`tools/` 文件夹不要删，里面是 adb/fastboot）
 3. 界面显示配对码，复制发给客服
@@ -34,8 +35,13 @@
 
 > **解锁清数据警告**：手机解锁 Bootloader 会清空手机全部数据，提前备份照片和微信。
 
+### 双系统说明（保留 Windows + Debian，未真机验证）
+- 检测分级：内存 ≥8GB、空闲空间 ≥80GB、UEFI 引导且 BitLocker 已确认关闭时才建议双系统；任一不满足（或 BitLocker 状态未知）只建议整盘 Debian，不强行缩分区。
+- 切换方式：APK 家庭页双系统卡片**长按**切换（防误触），本机确认后只设一次性 BootNext（下次开机进目标系统，不改默认启动项）；目标系统起不来时下次重启自动回默认系统。
+- 现状边界：Debian 引导写入/安装仍只到 staged（见顶部状态），双系统安装路径与 BootNext 切换都**未经真机验证**；整盘安装会清空硬盘（见上方警告），双系统缩分区同样有数据风险，先备份。真机验证前不要对客户承诺可装/可切双系统。
+
 ### 暂停远程控制
-界面上有“暂停远程控制”按钮：点后客服不能再执行新命令、检测或推送弹窗，正在下载的安装文件也会取消，操作记录里能看到客服做过什么；正在运行的命令会被取消。暂停状态会保存，程序重启后仍保持暂停。需要继续时点“恢复远程控制”。
+界面上有“暂停远程控制”按钮：点后客服不能再执行新命令、检测或推送弹窗，正在下载的安装文件也会取消，操作记录里能看到客服做过什么；正在运行的命令会被取消。暂停状态会保存，程序重启后仍保持暂停。需要继续时点“恢复远程控制”。刷机版暂停更严：连状态查询（health/手机状态/弹窗状态/journal）都会被拒绝，已确认的高危弹窗作废，恢复后须重新确认。
 
 ### 路由器 AP 隔离排查（手机找不到小主机时）
 手机和小主机在同一 WiFi 下仍自动查找不到，多半是路由器把设备互相隔离了，逐项检查：
@@ -68,4 +74,4 @@
 - `REQUIREMENTS.txt` 项目既定决定
 - `MUSE_REVIEW.txt` 审查建议
 
-构建：推送 GitHub 后由 Actions 工作流构建（先过 check job）。含注入令牌的 exe/APK 产物仅限 main 分支 push 与手动 workflow_dispatch；PR 与非 main push 只跑检查（含不注入机密、不上传产物的 APK 编译检查），拿不到机密。APK 的 versionCode 取 CI 运行号递增；配齐四个 Android 签名 Secret 时出 release 签名包并验签，未配时明确标注 debug 测试包。刷机版产物为含固定版本 platform-tools（r37.0.1，SHA256 校验）的 zip；产物附 `SHA256SUMS.txt`/`BUILD_INFO.txt`，exe 未签名（见顶部状态说明）。
+构建：推送 GitHub 后由 Actions 工作流构建（先过 check job）。含注入令牌的 exe/APK 产物仅限 main（main push 或在 main 上手动 workflow_dispatch，非 main 手动 dispatch 也不出含机密产物）；PR 与非 main 只跑检查（含不注入机密、不上传产物的 APK 编译检查，arm64-v8a 与 x86_64 都编），拿不到机密。APK 的 versionCode 取 CI 运行号递增；配齐四个 Android 签名 Secret 时出 release 签名包并验签，未配时明确标注 debug 测试包。刷机版产物为含固定版本 platform-tools（r37.0.1，SHA256 校验）的 zip；产物名：`agent-binaries` 含 `family-nas-agent.exe`/`family-nas-agent-linux`/`family-nas-agent-android-arm64`/`phone-root-agent.exe`/`phone-root-agent-windows.zip` 及 `binaries-SHA256SUMS.txt`/`binaries-BUILD_INFO.txt`，`agent-apk` 含 APK 及 `apk-SHA256SUMS.txt`/`apk-BUILD_INFO.txt`（记录 APK 签名证书 SHA-256 指纹，取不到写 unknown），exe 未签名（见顶部状态说明）。

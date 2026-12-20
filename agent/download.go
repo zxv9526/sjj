@@ -247,10 +247,29 @@ func validateDownloadDest(dest, exeDir, exePath string) error {
 	if exePath != "" && filepath.Clean(dest) == filepath.Clean(exePath) {
 		return errors.New("path must not overwrite exe")
 	}
+	// 状态文件黑名单（任意目录层级同名都拦，防预置）：下载落盘
+	// 不能覆盖、也不能预置 agent 状态/机密/审计文件——预置
+	// identity.key/chat.json 等会在 agent 读状态时被当真状态
+	// 采用（身份劫持/成员令牌哈希替换），预置审计日志能伪造
+	// 审计记录，预置 preseed/Debian 状态能骗 staged 校验。
 	base := strings.ToLower(filepath.Base(dest))
-	if base == "token" || base == "tailscale.json" || base == "ui-token" ||
-		base == "agent.lock" || base == "setup-code.txt" || base == "hostname" {
+	switch base {
+	case "token", "tailscale.json", "ui-token", "agent.lock",
+		"setup-code.txt", "hostname", "identity.key", "chat.json",
+		"exec-audit.log", "exec-audit.log.1", "danger-audit.log",
+		"agent.log", "debian-install-state.json", "preseed.cfg",
+		"preseed.cfg.part", "cleanup-preseed.ps1", "activation.txt":
 		return errors.New("path must not overwrite agent state")
+	}
+	if strings.HasPrefix(base, ".preseed-") {
+		return errors.New("path must not overwrite agent state")
+	}
+	// 状态子目录整棵不许落盘：tsnet 身份状态、Debian 安装
+	// 工作目录（含 preseed 机密）都不能被下载文件预置/覆盖。
+	for _, comp := range strings.Split(filepath.ToSlash(rel), "/") {
+		if comp == "tsnet" || comp == "debian-install" {
+			return errors.New("path must not overwrite agent state")
+		}
 	}
 	// 符号链接落盘面：dest 本身是链接、或任一已存在父目录是链接
 	// 指向 exe 目录外时，词法路径在目录内、真实落盘却在目录外

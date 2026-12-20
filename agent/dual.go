@@ -3,11 +3,16 @@ package main
 // 双系统：检测分级 + APK 控制切换（BootNext 一次性）。
 // 默认方案（上游未回复先行实现）：内存>=8G、空闲>=80G、UEFI、
 // BitLocker 关 → 建议双系统；否则只 Debian。切换不用 GRUB 菜单，
-// 只设一次性 BootNext：目标系统起不来，下次重启回默认系统（Debian），
-// 不会进不去系统。任何一步失败即停，不改默认启动项。
+// 只设一次性 BootNext：目标系统起不来，下次重启回固件默认启动项。
+// 固件默认项到底是哪个系统取决于安装时 BootOrder/默认项的实际
+// 设置，本 agent 不无条件宣称默认是 Debian：能回读确认才报系统名，
+// 确认不了明说未确认（见 defaultSystem）。任何一步失败即停，
+// 不改默认启动项。
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,6 +22,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -135,20 +141,35 @@ var (
 	}
 )
 
-func buildSwitchPlan(target string) *DangerPlan {
+// buildSwitchPlan reboot 必须进 plan：客户确认的是“设 BootNext”
+// 还是“设 BootNext 并立即重启”是两个不同操作，reboot 进文案且进
+// BindingSHA256，plan_id 随之不同。执行时 reboot 与已确认 plan
+// 不一致即拒绝并回 required_plan，绝不拿只确认了“下次启动”的
+// 确认去立即重启（反之亦然）。
+func buildSwitchPlan(target string, reboot bool) *DangerPlan {
 	name := map[string]string{"debian": "Debian", "windows": "Windows"}[target]
-	return &DangerPlan{
-		Op:         "system_switch",
-		Device:     "system:" + target,
-		Partition:  target,
-		EraseScope: "无擦除：仅设置下次启动进入 " + name + "（一次性），不改默认系统",
-		Reversible: true,
-		StageNote:  "切换后小主机会重启；目标系统起不来时下次重启自动回默认系统（Debian），不会进不去系统",
+	sum := sha256.Sum256([]byte(fmt.Sprintf("system_switch|target=%s|reboot=%v", target, reboot)))
+	plan := &DangerPlan{
+		Op:            "system_switch",
+		Device:        "system:" + target,
+		Partition:     target,
+		Reversible:    true,
+		BindingSHA256: hex.EncodeToString(sum[:]),
 	}
+	if reboot {
+		plan.EraseScope = "无擦除：设置下次启动进入 " + name + "（一次性）并立即重启，不改默认系统"
+		plan.StageNote = "确认后小主机会立即重启进入 " + name + "；目标系统起不来时下次重启回固件默认启动项（默认是哪个系统未确认，以固件 BootOrder/默认项实际设置为准）"
+	} else {
+		plan.EraseScope = "无擦除：仅设置下次启动进入 " + name + "（一次性），不立即重启，不改默认系统"
+		plan.StageNote = "本次不重启：下次手动重启时进入 " + name + "；目标系统起不来时再下次重启回固件默认启动项（默认是哪个系统未确认，以固件 BootOrder/默认项实际设置为准）"
+	}
+	return plan
 }
 
-// switchBusy 备份/下载/安装进行中禁止切换（重启会中断并可能损坏）。
-func switchBusy() string {
+// switchBusy 下载/安装/exec/其他远程操作进行中禁止切换（重启会
+// 中断并可能损坏）。selfCounted=true 时调用方已 beginRemoteOp
+// （activeRemoteOps 含自己一个），只看除自己外是否还有操作。
+func switchBusy(selfCounted bool) string {
 	if downloadStatus().State == "running" {
 		return "正在下载，禁止切换系统"
 	}
@@ -156,7 +177,31 @@ func switchBusy() string {
 	case "checking", "downloading", "staging", "installing":
 		return "Debian 安装准备进行中，禁止切换系统"
 	}
+	if len(execSem) > 0 {
+		return "远程命令执行中，禁止切换系统"
+	}
+	others := atomic.LoadInt32(&activeRemoteOps)
+	if selfCounted {
+		others--
+	}
+	if others > 0 {
+		return "其他远程操作进行中，禁止切换系统"
+	}
 	return ""
+}
+
+// switchPrivilegePrecheck 切换入口权限预检，在消费 danger 确认
+// 之前执行：权限不够时不烧客户确认，提权后可带同一确认重试。
+// Windows 需管理员（bcdedit/shutdown）；Linux 需 root，或
+// efibootmgr 存在且 efivars 目录对当前用户可写（见
+// platform_unix.go / platform_windows.go 的 switchPrivilegeOK）。
+// 变量便于测试注入。
+var switchPrivilegePrecheck = func(ctx context.Context) error {
+	ok, why := switchPrivilegeOK(ctx)
+	if !ok {
+		return fmt.Errorf("权限不足，无法设置下次启动项：%s", why)
+	}
+	return nil
 }
 
 var (
@@ -200,7 +245,44 @@ func findWindowsBootNum(ctx context.Context) (string, error) {
 	return "", fmt.Errorf("未找到 Windows 引导项，已停止，未改启动项")
 }
 
-// setBootNext 设一次性下次启动；只动 BootNext/bootsequence，不动默认项。
+// parseBootSequenceGUIDs 从 bcdedit /enum {bootmgr} 输出解析
+// bootsequence 列表（首行 bootsequence {guid}，后续纯 GUID 行续列）。
+func parseBootSequenceGUIDs(out string) []string {
+	var guids []string
+	inSeq := false
+	for _, line := range strings.Split(out, "\n") {
+		low := strings.ToLower(strings.TrimSpace(line))
+		if strings.HasPrefix(low, "bootsequence") {
+			inSeq = true
+			guids = append(guids, bcdGUIDRe.FindAllString(line, -1)...)
+			continue
+		}
+		if inSeq {
+			if m := bcdGUIDRe.FindString(line); m != "" &&
+				strings.TrimSpace(line) == m {
+				guids = append(guids, m)
+				continue
+			}
+			inSeq = false
+		}
+	}
+	return guids
+}
+
+// parseEFIBootNext 从 efibootmgr 输出解析 BootNext 编号；无则 ""。
+func parseEFIBootNext(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "BootNext:")
+		if ok {
+			return strings.ToUpper(strings.TrimSpace(rest))
+		}
+	}
+	return ""
+}
+
+// setBootNext 设一次性下次启动并回读校验；只动 BootNext/
+// bootsequence，不动默认项。回读不到目标即报错（调用方审计），
+// 绝不把“命令没报错”当“已生效”报给 APK。
 func setBootNext(ctx context.Context, target string) error {
 	switch {
 	case runtime.GOOS == "windows" && target == "debian":
@@ -212,7 +294,16 @@ func setBootNext(ctx context.Context, target string) error {
 		if err != nil {
 			return fmt.Errorf("bcdedit /bootsequence 失败: %v %s", err, strings.TrimSpace(out))
 		}
-		return nil
+		out, err = runBootCmd(ctx, "bcdedit", "/enum", "{bootmgr}")
+		if err != nil {
+			return fmt.Errorf("BootNext 已设置但回读校验失败（bcdedit /enum {bootmgr}: %v %s），请勿假定已生效", err, strings.TrimSpace(out))
+		}
+		for _, g := range parseBootSequenceGUIDs(out) {
+			if strings.EqualFold(g, guid) {
+				return nil
+			}
+		}
+		return fmt.Errorf("BootNext 回读校验失败：bootsequence 中未找到目标 %s，未确认已生效，已停止（未重启）", guid)
 	case runtime.GOOS == "linux" && target == "windows":
 		num, err := findWindowsBootNum(ctx)
 		if err != nil {
@@ -222,9 +313,128 @@ func setBootNext(ctx context.Context, target string) error {
 		if err != nil {
 			return fmt.Errorf("efibootmgr -n 失败: %v %s", err, strings.TrimSpace(out))
 		}
+		out, err = runBootCmd(ctx, "efibootmgr")
+		if err != nil {
+			return fmt.Errorf("BootNext 已设置但回读校验失败（efibootmgr: %v %s），请勿假定已生效", err, strings.TrimSpace(out))
+		}
+		if got := parseEFIBootNext(out); !strings.EqualFold(got, num) {
+			return fmt.Errorf("BootNext 回读校验失败：BootNext=%q，期望 %s，未确认已生效，已停止（未重启）", got, num)
+		}
 		return nil
 	}
 	return fmt.Errorf("当前系统 %s 不能切换到 %s", currentSystem(), target)
+}
+
+// ---- 固件默认系统（回读确认，确认不了明说未确认）----
+
+var (
+	defaultSysMu       sync.Mutex
+	defaultSysName     string
+	defaultSysOK       bool
+	defaultSysCachedAt time.Time
+)
+
+// parseDefaultSystemLinux efibootmgr 输出：BootOrder 首项的描述
+// 含 windows/debian/ubuntu 才认，其余未确认。
+func parseDefaultSystemLinux(out string) (string, bool) {
+	var orderFirst string
+	descs := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		t := strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(t, "BootOrder:"); ok {
+			parts := strings.Split(strings.TrimSpace(rest), ",")
+			if len(parts) > 0 {
+				orderFirst = strings.ToUpper(strings.TrimSpace(parts[0]))
+			}
+		}
+	}
+	for _, m := range efiBootRe.FindAllStringSubmatch(out, -1) {
+		descs[strings.ToUpper(m[1])] = strings.ToLower(m[2])
+	}
+	desc, ok := descs[orderFirst]
+	if !ok || orderFirst == "" {
+		return "", false
+	}
+	switch {
+	case strings.Contains(desc, "windows"):
+		return "windows", true
+	case strings.Contains(desc, "debian"), strings.Contains(desc, "ubuntu"):
+		return "debian", true
+	}
+	return "", false
+}
+
+// parseDefaultSystemWindows bcdedit /enum {bootmgr} 的 default 行
+// 与 /enum firmware 的 GUID→description 对照；default={current}
+// 即当前 Windows。映射不到（如 default 指向未知 GUID）未确认。
+func parseDefaultSystemWindows(bootmgrOut, firmwareOut string) (string, bool) {
+	var def string
+	for _, line := range strings.Split(bootmgrOut, "\n") {
+		low := strings.ToLower(strings.TrimSpace(line))
+		if strings.HasPrefix(low, "default") {
+			if strings.Contains(low, "{current}") {
+				return "windows", true
+			}
+			def = bcdGUIDRe.FindString(line)
+		}
+	}
+	if def == "" {
+		return "", false
+	}
+	var curGUID string
+	for _, line := range strings.Split(firmwareOut, "\n") {
+		if m := bcdGUIDRe.FindString(line); m != "" &&
+			strings.Contains(strings.ToLower(line), "identifier") {
+			curGUID = m
+		}
+		low := strings.ToLower(line)
+		if curGUID != "" && strings.EqualFold(curGUID, def) &&
+			strings.Contains(low, "description") {
+			switch {
+			case strings.Contains(low, "windows"):
+				return "windows", true
+			case strings.Contains(low, "debian"), strings.Contains(low, "ubuntu"):
+				return "debian", true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// defaultSystem 回读固件默认启动系统（缓存 60 秒，APK 轮询不反复
+// 跑 bcdedit/efibootmgr）。权限不足/命令失败/映射不到一律
+// ("unknown", false)，状态与文案如实报未确认，不猜 Debian。
+func defaultSystem(ctx context.Context) (string, bool) {
+	defaultSysMu.Lock()
+	if time.Since(defaultSysCachedAt) < time.Minute && defaultSysName != "" {
+		name, ok := defaultSysName, defaultSysOK
+		defaultSysMu.Unlock()
+		return name, ok
+	}
+	defaultSysMu.Unlock()
+	name, ok := "unknown", false
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	switch runtime.GOOS {
+	case "windows":
+		if bm, err := runBootCmd(cctx, "bcdedit", "/enum", "{bootmgr}"); err == nil {
+			fw, _ := runBootCmd(cctx, "bcdedit", "/enum", "firmware")
+			if n, good := parseDefaultSystemWindows(bm, fw); good {
+				name, ok = n, true
+			}
+		}
+	case "linux":
+		if out, err := runBootCmd(cctx, "efibootmgr"); err == nil {
+			if n, good := parseDefaultSystemLinux(out); good {
+				name, ok = n, true
+			}
+		}
+	}
+	defaultSysMu.Lock()
+	defaultSysName, defaultSysOK, defaultSysCachedAt = name, ok, time.Now()
+	defaultSysMu.Unlock()
+	return name, ok
 }
 
 func rebootNow(ctx context.Context) error {
@@ -244,6 +454,10 @@ func rebootNow(ctx context.Context) error {
 
 // handleSystemStatus GET /system/status：当前系统 + 分级建议。
 // ?detect=0 只回当前系统（APK 轮询切换结果用，不跑检测）。
+// 暂停远程控制时 detect 检测一律不跑（detect=1 或未带参数都只回
+// 最小信息），不让暂停状态下还能经此口摸硬件指纹；detect=0 的
+// 最小轮询照常。default_system 回读确认才报系统名，确认不了
+// 报 unknown 并明说未确认，绝不无条件宣称 Debian。
 func handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -251,11 +465,32 @@ func handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := map[string]any{
 		"current_system": currentSystem(),
-		"default_system": "debian",
 		"os":             runtime.GOOS,
 	}
+	paused := !remoteIsEnabled()
+	resp["paused"] = paused
+	if paused {
+		resp["default_system"] = "unknown"
+		resp["default_system_confirmed"] = false
+		resp["default_system_note"] = "远程控制已暂停，未回读确认固件默认启动系统"
+		if r.URL.Query().Get("detect") != "0" {
+			resp["detect_skipped"] = "paused"
+			resp["error"] = "remote control paused by customer"
+		}
+		writeJSON(w, resp)
+		return
+	}
+	defName, defOK := defaultSystem(r.Context())
+	resp["default_system"] = defName
+	resp["default_system_confirmed"] = defOK
+	if !defOK {
+		resp["default_system_note"] = "未确认固件默认启动系统（权限不足或引导项无法映射）；BootNext 为一次性，失效后回固件默认项"
+	}
 	if r.URL.Query().Get("detect") != "0" {
-		report, err := runDetect(r.Context())
+		defer beginRemoteOp()()
+		rctx, rcancel := remoteContext(r.Context())
+		defer rcancel()
+		report, err := runDetect(rctx)
 		if err != nil {
 			resp["detect_error"] = err.Error()
 		}
@@ -265,9 +500,13 @@ func handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleSystemSwitch POST /system/switch
-// {target, dry_run} → 回 required_plan；带 instruct_id/plan_id/
-// ack_nonce 正式执行（danger plan 本机确认后）。reboot=true 时
-// 设好 BootNext 后重启。冷却 5 分钟、忙碌禁止、失败即停。
+// {target, reboot, dry_run} → 回 required_plan（plan 绑定 target
+// 与 reboot，文案明说是否立即重启）；带 instruct_id/plan_id/
+// ack_nonce 正式执行（danger plan 本机确认后）。执行 reboot 必须
+// 与已确认 plan 一致，不一致拒绝并回 required_plan。权限预检、
+// 忙碌检查都在消费确认之前；执行挂 remoteContext/beginRemoteOp，
+// 客户确认后暂停能中止（暂停发生在 BootNext 已设、重启前时不
+// 重启）。冷却 5 分钟（失败尝试也记冷却）、失败即停并审计。
 func handleSystemSwitch(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -302,28 +541,42 @@ func handleSystemSwitch(w http.ResponseWriter, r *http.Request) {
 			"current_system": currentSystem()})
 		return
 	}
-	if busy := switchBusy(); busy != "" {
-		writeJSON(w, map[string]any{"ok": false, "error": busy})
+	plan := buildSwitchPlan(req.Target, req.Reboot)
+	if busy := switchBusy(false); busy != "" {
+		writeJSON(w, map[string]any{"ok": false, "error": busy,
+			"required_plan": plan, "plan_id": plan.planID()})
 		return
 	}
-	plan := buildSwitchPlan(req.Target)
+	// 权限预检在消费确认之前：权限不够不烧客户确认。
+	permErr := switchPrivilegePrecheck(r.Context())
 	if req.DryRun {
-		// dry-run 只验引导项存在，不消费确认、不改启动项。
+		// dry-run 只验引导项存在与权限，不消费确认、不改启动项。
+		rctx, rcancel := remoteContext(r.Context())
+		defer rcancel()
 		var err error
 		if runtime.GOOS == "windows" {
-			_, err = findDebianBootGUID(r.Context())
+			_, err = findDebianBootGUID(rctx)
 		} else if runtime.GOOS == "linux" {
-			_, err = findWindowsBootNum(r.Context())
+			_, err = findWindowsBootNum(rctx)
 		} else {
 			err = fmt.Errorf("当前系统 %s 不支持切换", currentSystem())
 		}
-		resp := map[string]any{"ok": err == nil, "dry_run": true,
+		resp := map[string]any{"ok": err == nil && permErr == nil, "dry_run": true,
 			"required_plan": plan, "plan_id": plan.planID(),
-			"current_system": currentSystem(), "target": req.Target}
-		if err != nil {
+			"current_system": currentSystem(), "target": req.Target,
+			"reboot": req.Reboot, "permission_ok": permErr == nil}
+		if permErr != nil {
+			resp["error"] = permErr.Error()
+		} else if err != nil {
 			resp["error"] = err.Error()
 		}
 		writeJSON(w, resp)
+		return
+	}
+	if permErr != nil {
+		auditDanger("system_switch", plan.planID(), "permission_denied")
+		writeJSON(w, map[string]any{"ok": false, "error": permErr.Error(),
+			"required_plan": plan, "plan_id": plan.planID()})
 		return
 	}
 	switchMu.Lock()
@@ -335,6 +588,7 @@ func handleSystemSwitch(w http.ResponseWriter, r *http.Request) {
 	if !lastSwitchAt.IsZero() && time.Since(lastSwitchAt) < switchCooldown {
 		left := int((switchCooldown - time.Since(lastSwitchAt)).Seconds())
 		switchMu.Unlock()
+		auditDanger("system_switch", plan.planID(), "cooldown_rejected")
 		writeJSON(w, map[string]any{"ok": false,
 			"error": fmt.Sprintf("切换冷却中，还需 %d 秒", left)})
 		return
@@ -346,14 +600,53 @@ func handleSystemSwitch(w http.ResponseWriter, r *http.Request) {
 		switchInFlight = false
 		switchMu.Unlock()
 	}()
-	if req.PlanID != plan.planID() ||
-		!consumePlanConfirmationForInstruct(req.InstructID, req.PlanID, req.AckNonce, plan.Device) {
+	// 执行挂远程操作计数与可取消上下文：确认后客户暂停能中止
+	// 正在跑的 bcdedit/efibootmgr，暂停后也不会再发起重启。
+	defer beginRemoteOp()()
+	rctx, rcancel := remoteContext(r.Context())
+	defer rcancel()
+	// 取 inFlight 后复查忙碌与暂停：预检与取锁之间可能刚起
+	// exec/下载，或客户刚暂停。复查不过不消费确认。
+	if busy := switchBusy(true); busy != "" {
+		auditDanger("system_switch", plan.planID(), "busy_rejected")
+		writeJSON(w, map[string]any{"ok": false, "error": busy,
+			"required_plan": plan, "plan_id": plan.planID()})
+		return
+	}
+	if rctx.Err() != nil || !remoteIsEnabled() {
+		auditDanger("system_switch", plan.planID(), "paused_rejected")
+		writeJSON(w, map[string]any{"ok": false,
+			"error": "remote control paused by customer"})
+		return
+	}
+	if req.PlanID != plan.planID() {
+		// 含 reboot 与已确认 plan 不一致：拒绝并回与本次
+		// target+reboot 对应的 required_plan 重新走确认。
+		auditDanger("system_switch", req.PlanID, "plan_mismatch")
+		writeJSON(w, map[string]any{"ok": false,
+			"error":         "plan_id 与本次 target/reboot 不匹配（reboot 必须与客户已确认的 plan 一致）：请把 required_plan 原样以 {danger:true, plan:required_plan} 推送 /phone/instruct，客户确认后带 instruct_id/plan_id/ack_nonce 重试",
+			"required_plan": plan, "plan_id": plan.planID()})
+		return
+	}
+	if !consumePlanConfirmationForInstruct(req.InstructID, req.PlanID, req.AckNonce, plan.Device) {
 		writeJSON(w, map[string]any{"ok": false,
 			"error":         "danger 结构化 plan 确认未匹配或已过期/已使用：请把 required_plan 原样以 {danger:true, plan:required_plan} 推送 /phone/instruct，客户确认后带 instruct_id/plan_id/ack_nonce 重试",
 			"required_plan": plan, "plan_id": plan.planID()})
 		return
 	}
-	if err := setBootNext(r.Context(), req.Target); err != nil {
+	// 消费后、动引导项前再查暂停：暂停已撤销未消费确认，能走到
+	// 这里说明暂停发生在消费竞态窗口内，仍须中止且不重启。
+	if rctx.Err() != nil || !remoteIsEnabled() {
+		auditDanger("system_switch", req.PlanID, "paused_after_consume")
+		writeJSON(w, map[string]any{"ok": false,
+			"error": "remote control paused by customer（确认已消费、未改启动项，请恢复后重新推送确认）"})
+		return
+	}
+	if err := setBootNext(rctx, req.Target); err != nil {
+		// 失败尝试也记冷却，防反复试错刷引导项；并审计。
+		switchMu.Lock()
+		lastSwitchAt = time.Now()
+		switchMu.Unlock()
 		auditDanger("system_switch", req.PlanID, "bootnext_failed")
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -364,13 +657,25 @@ func handleSystemSwitch(w http.ResponseWriter, r *http.Request) {
 	auditDanger("system_switch", req.PlanID, "bootnext_set:"+req.Target)
 	resp := map[string]any{"ok": true, "target": req.Target,
 		"current_system": currentSystem(), "boot_next": req.Target,
-		"message": "已设置下次启动进入 " + req.Target + "（一次性）"}
+		"reboot":  req.Reboot,
+		"message": "已设置下次启动进入 " + req.Target + "（一次性，已回读校验）"}
 	if req.Reboot {
-		if err := rebootNow(r.Context()); err != nil {
+		if rctx.Err() != nil || !remoteIsEnabled() {
+			// BootNext 已设并回读通过，但客户已暂停：不重启，
+			// 如实告知手动重启仍会进目标系统。
+			auditDanger("system_switch", req.PlanID, "reboot_cancelled_by_pause")
+			resp["ok"] = false
+			resp["error"] = "BootNext 已设（已回读校验）但远程控制已被暂停，未重启；手动重启仍会进目标系统"
+			writeJSON(w, resp)
+			return
+		}
+		if err := rebootNow(rctx); err != nil {
+			auditDanger("system_switch", req.PlanID, "reboot_failed")
 			resp["ok"] = false
 			resp["error"] = "BootNext 已设但重启失败（手动重启仍会进目标系统）: " + err.Error()
 		} else {
-			resp["message"] = "已设置下次启动并开始重启，约 1-2 分钟后在 APK 看当前系统"
+			auditDanger("system_switch", req.PlanID, "reboot_started:"+req.Target)
+			resp["message"] = "已设置下次启动（已回读校验）并开始重启，约 1-2 分钟后在 APK 看当前系统"
 		}
 	}
 	writeJSON(w, resp)

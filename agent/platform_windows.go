@@ -13,6 +13,7 @@ package main
 // 的常驻进程（如客服拉起的服务）保持原有存活语义，只在明确取消时杀树。
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -155,4 +156,15 @@ func tryLockFile(f *os.File) (bool, error) {
 func unlockFile(f *os.File) {
 	var ov windows.Overlapped
 	_ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &ov)
+}
+
+// switchPrivilegeOK 双系统切换权限预检（Windows）：bcdedit 改
+// bootsequence 与 shutdown 重启都需管理员令牌。IsElevated 查当前
+// 进程令牌是否已提权（UAC 提权后为 true），不靠跑 powershell 猜。
+func switchPrivilegeOK(ctx context.Context) (bool, string) {
+	_ = ctx
+	if windows.GetCurrentProcessToken().IsElevated() {
+		return true, ""
+	}
+	return false, "当前不是管理员权限，请先在客户界面一键以管理员身份重启 agent 后再切换"
 }

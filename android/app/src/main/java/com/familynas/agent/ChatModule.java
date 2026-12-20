@@ -83,14 +83,16 @@ abstract class ChatModule extends CallModule {
         title.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         titleRow.addView(title);
-        TextView voiceCallBtn = text("📞", 20, GREEN, true);
+        TextView voiceCallBtn = text("📞\n开发中", 20, GREEN, true);
+        voiceCallBtn.setTextSize(scaledSp(12)); // 图标下加小字标注开发中
         voiceCallBtn.setMinHeight(dp(TOUCH_MIN));
         voiceCallBtn.setGravity(Gravity.CENTER);
         voiceCallBtn.setPadding(dp(10), dp(12), dp(2), dp(12));
         voiceCallBtn.setContentDescription("语音通话（开发中）");
         voiceCallBtn.setOnClickListener(v -> showCallPlaceholder(false));
         titleRow.addView(voiceCallBtn);
-        TextView videoCallBtn = text("📹", 20, GREEN, true);
+        TextView videoCallBtn = text("📹\n开发中", 20, GREEN, true);
+        videoCallBtn.setTextSize(scaledSp(12));
         videoCallBtn.setMinHeight(dp(TOUCH_MIN));
         videoCallBtn.setGravity(Gravity.CENTER);
         videoCallBtn.setPadding(dp(8), dp(12), dp(2), dp(12));
@@ -163,6 +165,9 @@ abstract class ChatModule extends CallModule {
         clearBtn.setPadding(dp(12), dp(10), dp(4), dp(10));
         clearBtn.setOnClickListener(v -> searchInput.setText(""));
         searchBar.addView(clearBtn);
+        searchHitsView = text("", SP_SUB, cSub, false);
+        searchHitsView.setGravity(Gravity.CENTER);
+        searchBar.addView(searchHitsView);
         header.addView(searchBar);
         page.addView(header);
 
@@ -605,6 +610,8 @@ abstract class ChatModule extends CallModule {
 
     protected void setChatConn(boolean ok, String label) {
         chatConnected = ok;
+        connOk = ok;
+        connLabel = label;
         if (chatConnView != null) {
             chatConnView.setText(label);
             chatConnView.setTextColor(cSub);
@@ -620,15 +627,8 @@ abstract class ChatModule extends CallModule {
                 connTitle.setTextColor(accent);
             }
         }
-        // 顶部断线横幅：未连接醒目提示（点击去设置），恢复自动消失
-        if (connBanner != null) {
-            if (ok) {
-                connBanner.setVisibility(View.GONE);
-            } else {
-                connBanner.setText("⚠ " + label + "（点这里去设置）");
-                connBanner.setVisibility(View.VISIBLE);
-            }
-        }
+        // 顶部断线横幅只在非聊天页显示：聊天页已有状态卡，不重复提示
+        updateConnBanner();
     }
 
 
@@ -950,9 +950,9 @@ abstract class ChatModule extends CallModule {
             recordRows.get(i).setVisibility(hit ? View.VISIBLE : View.GONE);
             if (hit && !keyword.isEmpty()) hits++;
         }
-        if (chatConnView != null) chatConnView.setText(keyword.isEmpty()
-                ? (chatConnected ? "已连接家庭服务器" : "未连接家庭服务器")
-                : "搜索“" + keyword + "”：找到 " + hits + " 条");
+        // 命中数显示在搜索栏里，不覆盖状态卡副标题（连接状态照常显示）
+        if (searchHitsView != null) searchHitsView.setText(keyword.isEmpty()
+                ? "" : "找到 " + hits + " 条");
     }
 
     // ---------- 文件页（占位，待小主机文件接口） ----------

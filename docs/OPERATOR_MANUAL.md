@@ -31,10 +31,17 @@ python operator.py --host 客户组网地址100.x debian-check
 ```
 
 - `health` 只探活、不验令牌；令牌对不对看 `detect` 等命令，401 = 令牌不对。
-- 客户暂停远程控制时，`detect`/`debian-check`/`exec`/`popup`/`phone-*`
-  返回 `remote control paused by customer`（工具退出码 1），请客户在
-  界面点“恢复远程控制”，不要绕过；`health`/`debian-status`/
-  `popup-status` 暂停时仍可查。暂停不会导致连不上。
+- 客户暂停远程控制时请客户在界面点“恢复远程控制”，不要绕过，
+  暂停不会导致连不上，但口径分 exe 类型：
+  - **NAS 版**：`detect`/`debian-check`/`exec`/`popup` 返回
+    `remote control paused by customer`（工具退出码 1）；
+    `health`/`debian-status` 只读状态暂停时仍可查。
+  - **phone-root 刷机版**：暂停即撤销全部远程授权，**含只读状态
+    一律拒绝**——`health`/`phone-status`/`phone-detect`/
+    `phone-backup-verify`/`phone-flash-journal`/`popup-status`/
+    `exec` 全部返回 `remote control paused by customer`，
+    已确认未消费的 danger 弹窗同时作废，恢复后须重新推送确认。
+    暂停期间查不到状态是预期行为，不要当离线/连错 exe 处理。
 - 连不上先查三件事：Tailscale 连上客户组网没有、客户 exe 还开着没有、
   地址是不是组网的 100.x（不是局域网 IP）。404 多半是连错 exe 类型
   （NAS 版没有 `phone-*`，刷机版没有 `detect`/`debian-*`）。
@@ -161,14 +168,30 @@ python operator.py --host 新100.x exec "uname -a; systemctl is-enabled family-n
    校验逐项复核，fingerprint/哈希不一致拒绝且不能覆盖盖章，
    版本不一致停手，不要强刷。校验通过自动生成同级 `.copy`
    第二副本与 flash-journal.json，任一步失败不放行。
-5. Magisk 安装/patch/刷入自动化**尚未实现**，现阶段靠 `exec`
-   手动跑 adb/fastboot 命令，命令逐条确认型号和槽位，错镜像
-   会变砖；每刷完一个分区登记 journal 步骤状态。刷坏时
-   `phone-flash-journal` 查 rescue_plan，按顺序手工刷回原厂
-   镜像（dtbo→vendor_boot→init_boot→boot→recovery→vbmeta
-   最后，双槽对应刷，主副本坏用 `.copy`），全部成功后才重启。
-   **自动回滚未实现**；半刷绝不重启、绝不拔线，保持 fastboot
-   重试同一分区，不要 erase/format、不要改 vbmeta 验证标志。
+5. **手机真刷未开放**：Magisk 安装/patch/解锁/刷入自动化均未
+   实现，结构化刷机只有 dry-run 计划回显（`POST /phone/flash/plan`，
+   `executable=false`/`danger_wired=false`，不执行命令、不消费
+   danger 确认，计划 5 分钟过期；生成前复核 detect 新鲜度
+   30 分钟+电量+单设备+备份哈希）。**不能靠 `exec` 手工刷**：
+   `exec` 里的 fastboot/adb 刷入、解锁、擦除、sideload、进
+   bootloader/recovery 等子命令一律被黑名单拦截（只读
+   devices/getvar 放行），不要尝试绕过。danger 弹窗确认 TTL
+   统一 5 分钟（推送后 5 分钟内确认、确认后 5 分钟内消费），
+   且确认尚未接入任何真刷接口，不能拿确认当刷机授权。
+6. journal 只登记手工步骤状态（不执行）：登记 running/done 前
+   复核 detect 新鲜度（30 分钟）+电量+单设备，登记 done 另复核
+   该分区镜像哈希；done 是终态不能改回 planned/failed；登记
+   failed/planned 不受电量/连接门禁阻挡。`phone-flash-journal`
+   读取只限备份根（绑定目录或 exe `backup/` 之下）。
+7. 刷坏救援**只能在客户电脑本地终端手工执行**（cmd/PowerShell
+   进 tools 目录逐条敲 rescue_plan 命令，经 `exec` 执行会被
+   拦截）：`phone-flash-journal` 查 rescue_plan，命令带
+   `-s <序列号>` 锁定本机、镜像路径带引号，按顺序刷回原厂镜像
+   （dtbo→vendor_boot→init_boot→boot→recovery→vbmeta 最后，
+   双槽对应刷，主副本坏用 `.copy`），全部成功后才
+   `fastboot -s <序列号> reboot`。**自动回滚未实现**；半刷绝不
+   重启、绝不拔线，保持 fastboot 重试同一分区，不要
+   erase/format、不要改 vbmeta 验证标志。
 
 ## 给其他 AI 的交接话术
 
@@ -176,4 +199,6 @@ python operator.py --host 新100.x exec "uname -a; systemctl is-enabled family-n
 「客户 exe 在 Tailscale 组网里提供 HTTP 接口 8765，
 令牌头 X-Agent-Token。先装 Tailscale 加入客户组网，
 再用 operator.py 按手册流程操作；危险操作走 danger 弹窗确认；
-Debian 引导写入和 Magisk 自动化未实现，不要假装已完成。」
+Debian 引导写入未实现（只到 staged），手机真刷未开放
+（只有 dry-run 计划，exec 刷入命令会被拦截，救援只能客户
+电脑本地手工执行），不要假装已完成。」

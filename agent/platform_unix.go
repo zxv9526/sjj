@@ -6,9 +6,11 @@ package main
 // 纯标准库 syscall，CGO_ENABLED=0 可交叉编译。
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 )
@@ -79,4 +81,26 @@ func tryLockFile(f *os.File) (bool, error) {
 
 func unlockFile(f *os.File) {
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+}
+
+// switchPrivilegeOK 双系统切换权限预检（Linux）：root 直接放行；
+// 非 root 时 efibootmgr 必须存在且 efivars 目录对当前用户可写
+// （部分发行版把 efivars 挂成组可写），否则设 BootNext 必失败，
+// 应在消费客户确认之前就拦下。Android 不支持切换。
+func switchPrivilegeOK(ctx context.Context) (bool, string) {
+	_ = ctx
+	if runtime.GOOS == "android" {
+		return false, "当前系统（Android）不支持双系统切换"
+	}
+	if os.Geteuid() == 0 {
+		return true, ""
+	}
+	if _, err := exec.LookPath("efibootmgr"); err != nil {
+		return false, "未找到 efibootmgr，且当前不是 root，无法设置 BootNext"
+	}
+	// 0x2 = W_OK（标准库 syscall 未导出该常量）。
+	if err := syscall.Access("/sys/firmware/efi/efivars", 0x2); err != nil {
+		return false, "当前不是 root 且 EFI 变量目录不可写，请以 root 运行 agent 后再切换"
+	}
+	return true, ""
 }

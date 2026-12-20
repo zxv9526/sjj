@@ -7,6 +7,7 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.HorizontalScrollView;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -74,7 +75,7 @@ abstract class AiModule extends SettingsModule {
         page.addView(header);
         refreshAiStatus();
 
-        // 快捷提问
+        // 快捷提问（横向滚动，大字简洁下也塞得下、不挤压变形）
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
         chips.setPadding(dp(12), dp(10), dp(12), dp(2));
@@ -93,7 +94,10 @@ abstract class AiModule extends SettingsModule {
             chip.setOnClickListener(v -> askAi(q));
             chips.addView(chip);
         }
-        page.addView(chips);
+        HorizontalScrollView chipsScroll = new HorizontalScrollView(this);
+        chipsScroll.setHorizontalScrollBarEnabled(false);
+        chipsScroll.addView(chips);
+        page.addView(chipsScroll);
 
         aiScroll = new ScrollView(this);
         aiScroll.setLayoutParams(new LinearLayout.LayoutParams(
@@ -259,6 +263,7 @@ abstract class AiModule extends SettingsModule {
     /** OpenAI 兼容接口：POST {url}/chat/completions。 */
     protected String onlineAnswer(String baseUrl, String question) throws Exception {
         String url = baseUrl.trim();
+        if (!url.contains("://")) url = "https://" + url; // 旧存量无 scheme 按 https
         // 发送前最后一道闸：http 明文 + 非局域网地址绝不带 Key 发出
         if (isInsecurePublicHttp(url) && !pref(KEY_AI_KEY).isEmpty()) {
             throw new IllegalArgumentException(
@@ -323,32 +328,23 @@ abstract class AiModule extends SettingsModule {
                     String url = urlIn.getText().toString().trim();
                     String key = keyIn.getText().toString().trim();
                     String model = modelIn.getText().toString().trim();
-                    if (!url.isEmpty() && isInsecurePublicHttp(url)
-                            && !key.isEmpty()) {
-                        // 拒绝保存这种组合，避免 Key 被明文发到公网
+                    if (!url.isEmpty() && !url.contains("://")) {
+                        // 没写 scheme：提示补 https://，不默默按 http 明文保存
                         new AlertDialog.Builder(this)
-                                .setTitle("不能这样保存")
-                                .setMessage("接口地址是 http 明文的公网地址，"
-                                        + "填了 API Key 会明文泄露。\n\n"
-                                        + "请改成 https 地址再保存；"
-                                        + "或清空 Key（问题内容仍会明文发送）。"
-                                        + "\n\n本次没有保存。")
-                                .setPositiveButton("知道了", null)
+                                .setTitle("接口地址没写 https://")
+                                .setMessage("你填的地址没有 https:// 开头。"
+                                        + "补上后按 https://"
+                                        + url + " 保存吗？\n\n"
+                                        + "如果是局域网自建接口要用 http，"
+                                        + "请返回把 http:// 写全再保存。")
+                                .setNegativeButton("返回修改", null)
+                                .setPositiveButton("补上 https:// 保存",
+                                        (d2, w2) -> confirmSaveAiConfig(
+                                                "https://" + url, key, model))
                                 .show();
                         return;
                     }
-                    if (!url.isEmpty() && isInsecurePublicHttp(url)) {
-                        new AlertDialog.Builder(this)
-                                .setTitle("http 明文接口")
-                                .setMessage("这个地址是 http 明文，提问内容会"
-                                        + "明文发送（未填 Key）。确定保存吗？")
-                                .setNegativeButton("取消", null)
-                                .setPositiveButton("仍要保存",
-                                        (d2, w2) -> saveAiConfig(url, key, model))
-                                .show();
-                        return;
-                    }
-                    saveAiConfig(url, key, model);
+                    confirmSaveAiConfig(url, key, model);
                 })
                 .setNeutralButton("清除（离线）", (d, w) -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -359,6 +355,36 @@ abstract class AiModule extends SettingsModule {
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    /** 保存 AI 配置前的明文检查（scheme 已在保存入口处理）。 */
+    protected void confirmSaveAiConfig(String url, String key, String model) {
+        if (!url.isEmpty() && isInsecurePublicHttp(url)
+                && !key.isEmpty()) {
+            // 拒绝保存这种组合，避免 Key 被明文发到公网
+            new AlertDialog.Builder(this)
+                    .setTitle("不能这样保存")
+                    .setMessage("接口地址是 http 明文的公网地址，"
+                            + "填了 API Key 会明文泄露。\n\n"
+                            + "请改成 https 地址再保存；"
+                            + "或清空 Key（问题内容仍会明文发送）。"
+                            + "\n\n本次没有保存。")
+                    .setPositiveButton("知道了", null)
+                    .show();
+            return;
+        }
+        if (!url.isEmpty() && isInsecurePublicHttp(url)) {
+            new AlertDialog.Builder(this)
+                    .setTitle("http 明文接口")
+                    .setMessage("这个地址是 http 明文，提问内容会"
+                            + "明文发送（未填 Key）。确定保存吗？")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("仍要保存",
+                            (d2, w2) -> saveAiConfig(url, key, model))
+                    .show();
+            return;
+        }
+        saveAiConfig(url, key, model);
     }
 
     protected void saveAiConfig(String url, String key, String model) {
@@ -452,7 +478,7 @@ abstract class AiModule extends SettingsModule {
         if (containsAny(s, "tailscale", "机密", "组网", "外网", "远程访问", "hc2", "授权码")) {
             return "组网要自己注册：去 tailscale.com 注册，后台 Settings → Keys "
                     + "生成机密（建议勾 Reusable），或生成 HC2: 授权码，"
-                    + "粘贴到「设置 → 管理员选项」同一个输入框，下方会显示识别结果；"
+                    + "粘贴到「设置 → 高级（组网自配）」同一个输入框，下方会显示识别结果；"
                     + "手机组网点“保存到本机”，小主机组网点“下发到小主机”。"
                     + "HC2 多为一次性码，只能用在一台设备。机密不要发给任何人，包括客服。";
         }
@@ -472,7 +498,7 @@ abstract class AiModule extends SettingsModule {
         }
         if (containsAny(s, "密码", "忘了")) {
             return "家庭聊天不用密码，靠加入家庭的令牌。Tailscale 机密忘了就去"
-                    + "官网后台重新生成一个，再到管理员选项更新。";
+                    + "官网后台重新生成一个，再到「设置 → 高级（组网自配）」更新。";
         }
         if (containsAny(s, "谢谢")) return "不客气，有事随时问我。";
         if (containsAny(s, "再见", "拜拜")) return "再见，记得小主机别断电哦。";

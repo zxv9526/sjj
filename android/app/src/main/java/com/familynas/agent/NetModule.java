@@ -445,30 +445,102 @@ abstract class NetModule extends FilesModule {
     }
 
     /**
-     * 管理员下发组网配置到小主机：POST 当前家庭服务器地址的 /api/admin/config，
-     * 机主令牌填了才带 X-Agent-Token（首次配置可留空）。
+     * 下发前先验目标身份：GET 目标 /api/discover?nonce=（裸连不带任何机密/令牌），
+     * 验签名（payload nonce|hostname|chat_port|configured|current_system）通过后
+     * 弹确认框显示 hostname + 指纹短码，用户核对确认才下发；验不过不下发机密。
+     * 确认后 POST 目标 /api/admin/config，机主令牌填了才带 X-Agent-Token。
      */
     protected void pushAdminConfigToHost() {
         if (serverInput == null || authKeyInput == null || controlInput == null) return;
         String base0 = normalizeServerUrl(serverInput.getText().toString());
-        // 先在本机解析 tskey/HC2，解析不过不弹确认、不发请求，避免白烧一次性码
+        if (base0.isEmpty()) {
+            Toast.makeText(this, "请先填家庭服务器地址，或点“自动查找小主机”",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        // 先在本机解析 tskey/HC2，解析不过不验身份、不发请求，避免白烧一次性码
         Hc2.Result r = Hc2.parse(authKeyInput.getText().toString(),
                 controlInput.getText().toString());
         if (!r.ok()) {
             Toast.makeText(this, r.error, Toast.LENGTH_LONG).show();
             return;
         }
-        String extra = r.parsed.isHc2
-                ? "\n" + r.parsed.summary() + "\n确认后授权码将用于这台小主机，不能再保存到本机。"
-                : "";
-        new AlertDialog.Builder(this).setTitle("确认下发到这台小主机？")
-            .setMessage("目标：" + (base0.isEmpty() ? "未填地址" : base0)
-                    + "\n请核对这是你自己的小主机，确认后再下发组网机密。" + extra)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("确认下发", (d,w) -> doPushAdminConfigToHost(r.parsed)).show();
+        if (pushAdminBtn != null) {
+            pushAdminBtn.setEnabled(false);
+            pushAdminBtn.setText("正在验证小主机身份…");
+        }
+        ioExecute(() -> {
+            JSONObject o = fetchDiscoverUrl(base0);
+            String fp = o == null ? "" : verifyIdentity(o, o.optString("_nonce"));
+            String host = o == null ? "" : o.optString("hostname").trim();
+            handler.post(() -> {
+                if (pushAdminBtn != null) {
+                    pushAdminBtn.setEnabled(true);
+                    pushAdminBtn.setText("下发组网配置到小主机");
+                }
+                if (fp.isEmpty() || host.isEmpty()) {
+                    Toast.makeText(this, "身份验证没通过，未下发机密："
+                            + "连不上目标，或对方签名验不过（可能不是你的小主机，"
+                            + "或小主机版本太旧）。请核对地址后重试",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                String extra = r.parsed.isHc2
+                        ? "\n" + r.parsed.summary()
+                                + "\n确认后授权码将用于这台小主机，不能再保存到本机。"
+                        : "";
+                new AlertDialog.Builder(this).setTitle("确认下发到这台小主机？")
+                    .setMessage("目标：" + base0
+                            + "\n小主机：" + host
+                            + "\n身份指纹：" + fingerprintShort(fp)
+                            + "\n当前系统：" + (o.optString("current_system").trim().isEmpty()
+                                    ? "未知" : o.optString("current_system").trim())
+                            + " · " + (o.optBoolean("configured") ? "已配置组网" : "未配置组网")
+                            + "\n已验签名，请核对名称/指纹是你的小主机，确认后再下发组网机密。"
+                            + extra)
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("确认下发",
+                            (d, w) -> doPushAdminConfigToHost(r.parsed, base0, host, fp))
+                    .show();
+            });
+        });
     }
-    protected void doPushAdminConfigToHost(Hc2.Parsed parsed) {
-        String base = normalizeServerUrl(serverInput.getText().toString());
+
+    /** 指纹短码：前 8 + 后 4 位，够人工核对又不占满确认框。 */
+    protected static String fingerprintShort(String fp) {
+        if (fp == null || fp.length() <= 12) return fp == null ? "" : fp;
+        return fp.substring(0, 8) + "…" + fp.substring(fp.length() - 4);
+    }
+
+    /**
+     * 裸连 GET <base>/api/discover?nonce=<随机>（不带令牌/机密头），
+     * 返回 JSON 并把本次 nonce 塞进 _nonce 供 verifyIdentity 用；失败返回 null。
+     */
+    protected JSONObject fetchDiscoverUrl(String base) {
+        String nonce = identityNonce();
+        HttpURLConnection c = null;
+        try {
+            c = openConn(base + "/api/discover?nonce=" + nonce);
+            c.setConnectTimeout(5000);
+            c.setReadTimeout(5000);
+            if (c.getResponseCode() != 200) return null;
+            JSONObject o = new JSONObject(new String(
+                    readAllBytesCompat(c.getInputStream()),
+                    StandardCharsets.UTF_8));
+            if (!"family-nas".equals(o.optString("service"))) return null;
+            o.put("_nonce", nonce);
+            return o;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    protected void doPushAdminConfigToHost(Hc2.Parsed parsed, String verifiedBase,
+                                           String verifiedHost, String verifiedFp) {
+        // 只下发到刚验过身份的那个地址，不重读输入框（防确认期间地址被改）
+        String base = verifiedBase == null ? "" : verifiedBase;
         if (base.isEmpty()) {
             Toast.makeText(this, "请先填家庭服务器地址，或点“自动查找小主机”",
                     Toast.LENGTH_LONG).show();
@@ -489,6 +561,13 @@ abstract class NetModule extends FilesModule {
             boolean ok = false;
             HttpURLConnection c = null;
             try {
+                // 下发前再验一次身份且指纹须与确认框一致，验不过绝不发机密
+                JSONObject probe = fetchDiscoverUrl(target);
+                String fp2 = probe == null ? ""
+                        : verifyIdentity(probe, probe.optString("_nonce"));
+                if (fp2.isEmpty() || !fp2.equals(verifiedFp)) {
+                    throw new Exception("identity");
+                }
                 c = openConn(target + "/api/admin/config");
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
@@ -526,8 +605,10 @@ abstract class NetModule extends FilesModule {
                     }
                 }
             } catch (Exception e) {
-                msg = "下发失败：连不上小主机，请确认地址正确、"
-                        + "与小主机连同一 WiFi 且小主机已开机";
+                msg = "identity".equals(e.getMessage())
+                        ? "下发失败：身份验证没通过，机密未发送。请核对小主机后重试"
+                        : "下发失败：连不上小主机，请确认地址正确、"
+                                + "与小主机连同一 WiFi 且小主机已开机";
             } finally {
                 if (c != null) c.disconnect();
             }
@@ -542,7 +623,7 @@ abstract class NetModule extends FilesModule {
                 if (success) {
                     // 下发用的地址与控制面一并保存，机密与机主令牌不留明文
                     serverInput.setText(target);
-                    clearedTokens = saveServerAddress(target);
+                    clearedTokens = saveServerAddress(target, verifiedHost, verifiedFp);
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                             .putString("ts_control_url", control).apply();
                     authKeyInput.setText("");

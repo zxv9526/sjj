@@ -43,7 +43,8 @@ type flashPlanReq struct {
 	Partitions []string           `json:"partitions"`
 }
 
-const flashPlanTTL = 10 * time.Minute
+// flashPlanTTL 与 danger 确认 TTL 统一 5 分钟：计划过期须重新生成。
+const flashPlanTTL = 5 * time.Minute
 
 func handleFlashPlan(w http.ResponseWriter, r *http.Request) {
 	if !tokenOK(r) {
@@ -91,6 +92,10 @@ func handleFlashPlan(w http.ResponseWriter, r *http.Request) {
 	snap := getDetectSnapshot()
 	if err := detectBindingError(snap); err != nil {
 		fail("detect incomplete: " + err.Error())
+		return
+	}
+	if err := detectFreshError(snap); err != nil {
+		fail(err.Error())
 		return
 	}
 	if err := batteryGateError(snap); err != nil {
@@ -247,7 +252,7 @@ func handleFlashPlan(w http.ResponseWriter, r *http.Request) {
 			"detect fields complete (serial/device/model/fingerprint/slot)",
 			"backup binding matches detected phone and hashes rechecked (main+second copy)",
 			"exactly one device connected (enumeration timeout/parse failure would refuse)",
-			"battery gate passed",
+			"detect snapshot fresh (within 30 minutes) and battery gate passed",
 		},
 		"note": "仅 dry-run 计划回显：真刷未开放，本接口未执行任何 fastboot 命令、未消费 danger 确认；" +
 			"would_run_argv_not_executed 只是计划预览，经 /exec 执行会被黑名单拦截",

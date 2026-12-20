@@ -1773,6 +1773,62 @@ func cleanupExpiredPreseed(workDir string, now time.Time) bool {
 	return false
 }
 
+// debianInstallWorkDir 安装工作目录（exe 同目录 debian-install，
+// 与 handleDebianInstall 的落盘位置一致）。
+func debianInstallWorkDir() string {
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), "debian-install")
+	}
+	return "debian-install"
+}
+
+// sweepExpiredPreseed 后台扫一遍过期 preseed：默认工作目录与
+// 状态记录的工作目录都查。安装进行中（checking/downloading/
+// staging/installing）不扫，避免误删正在用的 preseed（其 mtime
+// 本应新鲜，这里再加一道状态门）。staged 已过期时同步把状态
+// 改判 staged_expired，不等有人查 status 才清理/改判。
+func sweepExpiredPreseed(now time.Time) {
+	st := getDebianState()
+	switch st.State {
+	case "checking", "downloading", "staging", "installing":
+		return
+	}
+	dirs := map[string]bool{debianInstallWorkDir(): true}
+	if st.WorkDir != "" {
+		dirs[st.WorkDir] = true
+	}
+	for dir := range dirs {
+		cleanupExpiredPreseed(dir, now)
+	}
+	if st.State == "staged" && st.WorkDir != "" {
+		if expired, _ := preseedExpired(preseedPathIn(st.WorkDir), now); expired {
+			_ = cleanupStagedPreseed(st.WorkDir, "expired-sweep")
+			st.State = "staged_expired"
+			st.Message = "staged preseed 已过期并已清理（含机密文件已删除，未写 ESP/BCD）；请重新 dry-run 与 danger 确认"
+			st.PreseedPath = ""
+			setDebianState(st)
+		}
+	}
+}
+
+var preseedSweepOnce sync.Once
+
+// startPreseedCleanupLoop 后台定时清理过期 preseed：启动先扫
+// 一次（重启后残留的过期机密文件不等查询即清），之后每 10
+// 分钟扫一次。preseed TTL 2 小时，过期机密最多多留 10 分钟。
+func startPreseedCleanupLoop() {
+	preseedSweepOnce.Do(func() {
+		go func() {
+			sweepExpiredPreseed(time.Now())
+			ticker := time.NewTicker(10 * time.Minute)
+			defer ticker.Stop()
+			for now := range ticker.C {
+				sweepExpiredPreseed(now)
+			}
+		}()
+	})
+}
+
 // writePreseedFile 原子写 preseed：0700 目录、临时文件 0600、
 // rename 后再 Chmod 0600 兜底；目标是符号链接时先移除不跟随，
 // 防止机密被写到链接指向的其他位置。
@@ -2025,10 +2081,7 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	workDir := "debian-install"
-	if exe, err := os.Executable(); err == nil {
-		workDir = filepath.Join(filepath.Dir(exe), "debian-install")
-	}
+	workDir := debianInstallWorkDir()
 	// 新一次准备前先清理过期 staged preseed 机密文件。
 	_ = cleanupExpiredPreseed(workDir, time.Now())
 	setDebianState(debianInstallState{State: "checking", MirrorHost: req.MirrorHost, WorkDir: workDir, DryRun: req.DryRun, Message: "正在执行安装前置安全校验"})
@@ -2195,8 +2248,12 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 			// 只回显是否带了组网机密，不回显 auth key/token 明文。
 			"carry_over_has_auth_key": carryOver && cfg.AuthKey != "",
 			"username":                username,
-			"password":                password,
-			"target_disk":             targetDisk,
+			// dry-run 不回明文密码（本次生成的密码不会落盘、
+			// 正式 staged 会重新生成）：只回掩码，正式 staged
+			// 成功响应才回明文密码供客户保存。
+			"password":      "********",
+			"password_note": "dry-run 不回明文密码；正式 staged 成功后才回密码，请妥善保存",
+			"target_disk":   targetDisk,
 		})
 		return
 	}

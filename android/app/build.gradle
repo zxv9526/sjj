@@ -3,8 +3,10 @@ plugins { id 'com.android.application' }
 // ---- 版本号：CI 注入递增，本地有合理默认 ----
 // 优先级：环境变量 > Gradle property（-PVERSION_CODE=... / gradle.properties）> 默认。
 //   VERSION_CODE / VERSION_NAME（也认 ANDROID_VERSION_CODE / ANDROID_VERSION_NAME）
-// 未注入时：GitHub Actions 用 1000+GITHUB_RUN_NUMBER（随构建单调递增，
-// 高于历史写死的 1，可覆盖安装）；本地默认 1 / '1.0'。
+// 口径与 CI 一致：CI 包 versionCode = github.run_number（workflow 以
+// env VERSION_CODE 注入）。未注入时 GitHub Actions 兜底也直接用
+// GITHUB_RUN_NUMBER 本身（不再 1000+，否则兜底包比 CI 包大、
+// 下一个 CI 包反而降级装不上）；本地默认 1 / '1.0' 仅供调试，勿分发。
 // CI 若显式注入 VERSION_CODE，必须保证单调递增且 > 已发布值，否则无法覆盖安装。
 def injected = { List<String> names ->
     for (String n : names) {
@@ -30,7 +32,8 @@ int appVersionCode
 if (injectedCode != null) {
     appVersionCode = parseVersionCode(injectedCode, 'VERSION_CODE')
 } else if (System.getenv('GITHUB_RUN_NUMBER') != null) {
-    appVersionCode = 1000 + parseVersionCode(
+    // 与 CI 注入值同一口径：versionCode = run_number
+    appVersionCode = parseVersionCode(
             System.getenv('GITHUB_RUN_NUMBER'), 'GITHUB_RUN_NUMBER')
 } else {
     appVersionCode = 1

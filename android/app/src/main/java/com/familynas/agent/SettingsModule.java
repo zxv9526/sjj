@@ -131,7 +131,7 @@ abstract class SettingsModule extends NetModule {
         root.addView(addrTip);
 
 
-        // 显示与易用：长辈模式开关（大字号+大按钮，持久化，默认关）
+        // 显示与易用：大字简洁开关（大字号+大按钮，持久化，默认开）
         root.addView(sectionTitle("显示与易用"));
         LinearLayout elderRow = new LinearLayout(this);
         elderRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -143,7 +143,7 @@ abstract class SettingsModule extends NetModule {
         elderCol.setOrientation(LinearLayout.VERTICAL);
         elderCol.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        elderCol.addView(text("长辈模式", SP_HEAD, cText, true));
+        elderCol.addView(text("大字简洁", SP_HEAD, cText, true));
         elderCol.addView(text("字更大、按钮更大，看得清点得准", SP_SUB, cSub, false));
         elderRow.addView(elderCol);
         android.widget.Switch elderSwitch = new android.widget.Switch(this);
@@ -153,11 +153,16 @@ abstract class SettingsModule extends NetModule {
             if (checked == elderMode) return;
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                     .putBoolean(KEY_ELDER, checked).apply();
-            Toast.makeText(this, checked ? "已开启长辈模式" : "已关闭长辈模式",
+            // 手动切换也算已选过，首启二选一不再弹
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_DISPLAY_CHOSEN, true).apply();
+            Toast.makeText(this, checked ? "已开启大字简洁" : "已关闭大字简洁",
                     Toast.LENGTH_SHORT).show();
-            recreate(); // 重建界面让字号/按钮尺寸全局生效
+            recreate(); // 重建界面让字号/按钮尺寸全局生效（恢复原页面）
         });
         elderRow.addView(elderSwitch);
+        // 整行可点切换，不必精确点开关本身
+        elderRow.setOnClickListener(v -> elderSwitch.setChecked(!elderMode));
         root.addView(elderRow);
 
         // 高级：组网自配等敏感项默认折叠，点标题展开
@@ -408,7 +413,7 @@ abstract class SettingsModule extends NetModule {
 
     protected void saveServer() {
         if (serverInput == null) return;
-        autoPickTriedAddr = ""; // 地址手动变更后允许重新自动识别组网对端
+        autoPickTriedAddr = ""; autoPickTriedAddrs.clear(); // 地址手动变更后允许重新自动识别组网对端
         String s = normalizeServerUrl(serverInput.getText().toString());
         if (!s.isEmpty()) serverInput.setText(s);
         boolean clearedTokens = saveServerAddress(s);
@@ -562,6 +567,9 @@ abstract class SettingsModule extends NetModule {
         }
     }
 
+    // 组网对端逐个验证进行中标记，防状态轮询（2 秒一轮）重叠启动多轮验证
+    protected boolean autoPickRunning;
+
     /**
      * 组网成功后处理在线对端（小主机的组网地址）：
      * - 还没有家庭服务器地址：先经组网代理验证对端 /api/discover 的
@@ -572,78 +580,105 @@ abstract class SettingsModule extends NetModule {
      *   hostname 对不上/未知则不记，避免把令牌发给别的对端。
      */
     protected void maybeAutoPickPeer(JSONObject status) {
-        if (serverInput == null) return;
+        if (serverInput == null || autoPickRunning) return;
         try {
             org.json.JSONArray list = status.optJSONObject("peers") == null ? null
                     : status.optJSONObject("peers").optJSONArray("list");
             if (list == null) return;
+            // 收集全部在线对端候选，逐个验证：第一个验不过继续下一个，
+            // 不卡在第一个对端上（名单里可能有别的设备/离线假在线）。
+            java.util.List<String[]> candidates = new java.util.ArrayList<>();
             for (int i = 0; i < list.length(); i++) {
                 JSONObject peer = list.optJSONObject(i);
                 if (peer == null || !peer.optBoolean("online")) continue;
                 org.json.JSONArray ips = peer.optJSONArray("ips");
                 if (ips == null || ips.length() == 0) continue;
-                String ip = ips.optString(0).trim();
+                String ip = "";
+                for (int j = 0; j < ips.length(); j++) {
+                    String v = ips.optString(j).trim();
+                    if (v.contains(".")) { ip = v; break; } // 优先 IPv4 组网地址
+                }
                 if (ip.isEmpty()) continue;
                 String addr = "http://" + ip + ":8765";
-                String peerHost = peer.optString("hostname").trim();
-                if (addr.equals(serverBase())
-                        || addr.equals(autoPickTriedAddr)) return;
-                // 已是保存的备用地址就不用再验证
-                if (isKnownServerBase(addr)) return;
-                autoPickTriedAddr = addr;
-                ioExecute(() -> {
-                    String verifiedHost = "";
-                    String verifiedFp = "";
-                    String nonce = identityNonce();
-                    HttpURLConnection c = null;
-                    try {
-                        // 裸连验证（openConn 对组网地址走本机代理），不带令牌；
-                        // 带 nonce 验身份签名，不只看 hostname（防仿冒）。
-                        c = openConn(addr + "/api/discover?nonce=" + nonce);
-                        c.setConnectTimeout(4000);
-                        c.setReadTimeout(4000);
-                        if (c.getResponseCode() == 200) {
-                            JSONObject o = new JSONObject(new String(
-                                    readAllBytesCompat(c.getInputStream()),
-                                    StandardCharsets.UTF_8));
-                            if ("family-nas".equals(o.optString("service"))) {
-                                verifiedHost = o.optString("hostname").trim();
-                                verifiedFp = verifyIdentity(o, nonce);
-                            }
-                        }
-                    } catch (Exception ignored) {
-                        // 验证失败：下面不保存任何东西
-                    } finally {
-                        if (c != null) c.disconnect();
-                    }
-                    String vh = verifiedHost;
-                    String vfp = verifiedFp;
-                    handler.post(() -> {
-                        if (vh.isEmpty() || vfp.isEmpty()
-                                || (!peerHost.isEmpty() && !peerHost.equals(vh))) {
-                            // 验证失败不保存、不清令牌；允许下轮状态轮询重试
-                            autoPickTriedAddr = "";
-                            return;
-                        }
-                        if (serverBase().isEmpty()) {
-                            serverInput.setText(addr);
-                            boolean clearedTokens = saveServerAddress(addr, vh, vfp);
-                            Toast.makeText(this, "已自动连接小主机 "
-                                    + vh + "（" + addr + "）"
-                                    + (clearedTokens ? "，请重新加入家庭" : ""),
-                                    Toast.LENGTH_LONG).show();
-                            checkChatConnection();
-                        } else if (rememberAlternateAddress(addr, vh, vfp)) {
-                            Toast.makeText(this,
-                                    "已保存组网备用地址，离家后会自动切换连接",
-                                    Toast.LENGTH_SHORT).show();
-                        }
-                        // hostname 与当前小主机对不上：不记备用地址，静默跳过
-                    });
-                });
-                return;
+                if (addr.equals(serverBase()) || isKnownServerBase(addr)
+                        || autoPickTriedAddrs.contains(addr)) continue;
+                candidates.add(new String[]{addr,
+                        peer.optString("hostname").trim()});
             }
+            if (candidates.isEmpty()) return;
+            autoPickRunning = true;
+            verifyPeerCandidate(candidates, 0);
         } catch (Exception ignored) { }
+    }
+
+    /** 逐个验证候选对端：验签+hostname 对上才保存/记备用；失败继续下一个。 */
+    protected void verifyPeerCandidate(java.util.List<String[]> candidates,
+                                       int idx) {
+        if (idx >= candidates.size()) {
+            autoPickRunning = false;
+            return;
+        }
+        String addr = candidates.get(idx)[0];
+        String peerHost = candidates.get(idx)[1];
+        autoPickTriedAddr = addr;
+        ioExecute(() -> {
+            String verifiedHost = "";
+            String verifiedFp = "";
+            String nonce = identityNonce();
+            HttpURLConnection c = null;
+            try {
+                // 裸连验证（openConn 对组网地址走本机代理），不带令牌；
+                // 带 nonce 验身份签名，不只看 hostname（防仿冒）。
+                c = openConn(addr + "/api/discover?nonce=" + nonce);
+                c.setConnectTimeout(4000);
+                c.setReadTimeout(4000);
+                if (c.getResponseCode() == 200) {
+                    JSONObject o = new JSONObject(new String(
+                            readAllBytesCompat(c.getInputStream()),
+                            StandardCharsets.UTF_8));
+                    if ("family-nas".equals(o.optString("service"))) {
+                        verifiedHost = o.optString("hostname").trim();
+                        verifiedFp = verifyIdentity(o, nonce);
+                    }
+                }
+            } catch (Exception ignored) {
+                // 验证失败：下面继续下一个对端，不保存任何东西
+            } finally {
+                if (c != null) c.disconnect();
+            }
+            String vh = verifiedHost;
+            String vfp = verifiedFp;
+            handler.post(() -> {
+                if (vh.isEmpty() || vfp.isEmpty()
+                        || (!peerHost.isEmpty() && !peerHost.equals(vh))) {
+                    // 这个对端验不过：不保存、不清令牌，继续验证下一个；
+                    // 不记入已试集合，下一轮状态轮询还会重试它
+                    autoPickTriedAddr = "";
+                    verifyPeerCandidate(candidates, idx + 1);
+                    return;
+                }
+                if (serverBase().isEmpty()) {
+                    serverInput.setText(addr);
+                    boolean clearedTokens = saveServerAddress(addr, vh, vfp);
+                    Toast.makeText(this, "已自动连接小主机 "
+                            + vh + "（" + addr + "）"
+                            + (clearedTokens ? "，请重新加入家庭" : ""),
+                            Toast.LENGTH_LONG).show();
+                    checkChatConnection();
+                    autoPickRunning = false;
+                } else if (rememberAlternateAddress(addr, vh, vfp)) {
+                    Toast.makeText(this,
+                            "已保存组网备用地址，离家后会自动切换连接",
+                            Toast.LENGTH_SHORT).show();
+                    autoPickRunning = false;
+                } else {
+                    // 验签通过但与当前小主机对不上（别的家庭的机器）：
+                    // 记入已试集合免得每轮重验，继续看下一个对端
+                    autoPickTriedAddrs.add(addr);
+                    verifyPeerCandidate(candidates, idx + 1);
+                }
+            });
+        });
     }
 
     /** 启动后 15 秒仍无 /uistatus，或进程已退出，显示明确错误。 */

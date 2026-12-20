@@ -18,6 +18,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with: {persist-credentials: false}
       - uses: actions/setup-go@v5
         with: {go-version-file: agent/go.mod}
       - name: Check gofmt
@@ -77,12 +78,11 @@ jobs:
             exit 1
           fi
           echo "check-env 强/弱密码门禁符合预期"
-  # PR / 非 main push 只做无机密 APK 编译检查：本 job 不引用任何 secret，
-  # jniLibs 是不注入 TS_AUTHKEY 的 agent，产物不上传、不能当客户包用。
+  # 非 main（PR / 非 main push / 非 main 手动 dispatch）只做无机密
+  # APK 编译检查：本 job 不引用任何 secret，jniLibs 是不注入
+  # TS_AUTHKEY 的 agent，产物不上传、不能当客户包用。
   apk-check:
-    if: >-
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' && github.ref != 'refs/heads/main')
+    if: github.ref != 'refs/heads/main'
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -91,6 +91,7 @@ jobs:
       BUILD_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
+        with: {persist-credentials: false}
       - uses: actions/setup-go@v5
         with: {go-version-file: agent/go.mod}
       - name: Build android agent into jniLibs (no secret injected)
@@ -106,7 +107,17 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            "platforms;android-34" "build-tools;34.0.0"
+            "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+      # 与 apk job 一致补 x86_64 jniLibs（同样不注入机密）：只编
+      # arm64 会漏掉 x86_64 构建错误，等 main 含机密构建才爆。
+      - name: Build x86_64 android agent into jniLibs (no secret injected)
+        working-directory: agent
+        run: |
+          mkdir -p ../android/app/src/main/jniLibs/x86_64
+          export CC="$ANDROID_HOME/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang"
+          GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail \
+            -ldflags "-X main.buildVersion=$BUILD_SHA" \
+            -o ../android/app/src/main/jniLibs/x86_64/libnasagent.so .
       - uses: gradle/actions/setup-gradle@v4
         with: {gradle-version: '8.7'}
       # versionCode 经 env VERSION_CODE 传给 gradle（android 工程读取该 env）；
@@ -120,12 +131,13 @@ jobs:
           "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" \
             | grep -F "versionCode='$VERSION_CODE'"
           echo "PR APK 编译检查通过（无机密、debug 签名、未上传产物）"
-  # 含机密产物（注入 TS_AUTHKEY）仅限 main 分支 push 与手动 workflow_dispatch；
-  # PR 与非 main push 不构建、不上传这类产物。
+  # 含机密产物（注入 TS_AUTHKEY）仅限 main：main push 或在 main 上
+  # 手动 workflow_dispatch；非 main dispatch/PR/非 main push 都不
+  # 构建、不上传这类产物（dispatch 选分支时务必选 main）。
   binaries:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -134,6 +146,7 @@ jobs:
       BUILD_REF: ${{ github.ref }}
     steps:
       - uses: actions/checkout@v4
+        with: {persist-credentials: false}
       - uses: actions/setup-go@v5
         with: {go-version-file: agent/go.mod}
       # 机密缺失时构建会“成功”但 exe 无法自动组网，必须在这里拦下（不打印机密）。
@@ -199,8 +212,8 @@ jobs:
             binaries-BUILD_INFO.txt
   apk:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -210,6 +223,7 @@ jobs:
       BUILD_REF: ${{ github.ref }}
     steps:
       - uses: actions/checkout@v4
+        with: {persist-credentials: false}
       - uses: actions/setup-go@v5
         with: {go-version-file: agent/go.mod}
       - name: Require TS_AUTHKEY secret
@@ -304,10 +318,22 @@ jobs:
         run: |
           cd android
           sha256sum "$APK_PATH" > apk-SHA256SUMS.txt
+          # APK 签名证书 SHA-256 指纹记进 BUILD_INFO（客服核对覆盖
+          # 升级是否同签名用）；取不到明确写 unknown，不编造。
+          cert_fp=$("$ANDROID_HOME/build-tools/34.0.0/apksigner" verify \
+            --print-certs "$APK_PATH" 2>/dev/null \
+            | sed -n 's/.*certificate SHA-256 digest:[[:space:]]*//p' \
+            | head -n 1 | tr -d '[:space:]' | tr 'A-F' 'a-f')
+          case "$cert_fp" in
+            ????????????????????????????????????????????????????????????????)
+              case "$cert_fp" in *[!0-9a-f]*) cert_fp=unknown ;; esac ;;
+            *) cert_fp=unknown ;;
+          esac
           {
             echo "commit: $BUILD_SHA"
             echo "ref: $BUILD_REF"
             echo "versionCode: $VERSION_CODE"
+            echo "apk_certificate_sha256: $cert_fp"
             if [ "$SIGNED" = "true" ]; then
               echo "signing: release-signed (apksigner verify passed in workflow)"
             else

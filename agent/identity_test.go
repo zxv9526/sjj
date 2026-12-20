@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
 	"testing"
 )
 
@@ -23,15 +24,16 @@ func TestIdentitySignVerify(t *testing.T) {
 	}
 	pub := &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}
 	sig, _ := base64.StdEncoding.DecodeString(info.IdentitySig)
-	digest := sha256.Sum256([]byte("family-nas-identity-v1\nnonce-123\n" + info.Hostname))
+	payload := fmt.Sprintf("nonce-123|%s|%d|%t|%s", info.Hostname, info.ChatPort, info.Configured, info.CurrentSystem)
+	digest := sha256.Sum256([]byte(payload))
 	if !ecdsa.VerifyASN1(pub, digest[:], sig) {
 		t.Error("identity signature must verify")
 	}
-	other := sha256.Sum256([]byte("family-nas-identity-v1\nother\n" + info.Hostname))
+	other := sha256.Sum256([]byte(fmt.Sprintf("other|%s|%d|%t|%s", info.Hostname, info.ChatPort, info.Configured, info.CurrentSystem)))
 	if ecdsa.VerifyASN1(pub, other[:], sig) {
 		t.Error("signature must not verify for another nonce")
 	}
-	if signIdentityNonce("", info.Hostname) != "" {
+	if signIdentity("", info.Hostname, info.ChatPort, info.Configured, info.CurrentSystem) != "" {
 		t.Error("empty nonce must not be signed")
 	}
 }

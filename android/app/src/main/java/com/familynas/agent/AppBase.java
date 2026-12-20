@@ -94,7 +94,8 @@ abstract class AppBase extends Activity {
     protected static final String KEY_NAME = "chat_name";
     protected static final String KEY_FAMILY_TOKEN = "family_token";
     protected static final String KEY_AGENT_TOKEN = "agent_token";
-    protected static final String KEY_ELDER = "elder_mode"; // 长辈模式开关
+    protected static final String KEY_ELDER = "elder_mode"; // 大字简洁开关（键名沿用旧版，老用户选择不丢）
+    protected static final String KEY_DISPLAY_CHOSEN = "display_mode_chosen"; // 首启二选一已选过
 
     protected static final int GREEN = 0xFF07C160;
     protected static final int DARK = 0xFF111111;
@@ -116,9 +117,10 @@ abstract class AppBase extends Activity {
     /** 按系统 uiMode 初始化主题色。系统切换深色会重建 Activity（manifest 未声明
         uiMode configChanges），重建时重新走这里，五页统一用变量不硬编码白底。 */
     protected void initTheme() {
-        // 长辈模式：建界面前读持久化开关，text()/button() 据此放大字号与触控
+        // 大字简洁：建界面前读持久化开关，text()/button() 据此放大字号与触控。
+        // 默认开；老用户已存过 false/true 的 getBoolean 返回其选择，不被默认值覆盖。
         elderMode = getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getBoolean(KEY_ELDER, false);
+                .getBoolean(KEY_ELDER, true);
         int mode = getResources().getConfiguration().uiMode
                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
         darkMode = mode == android.content.res.Configuration.UI_MODE_NIGHT_YES;
@@ -144,14 +146,14 @@ abstract class AppBase extends Activity {
     protected static final int RADIUS_INPUT = 8;
     protected static final int TOUCH_MIN = 48;  // 最小触控高度 dp
 
-    // ---- 长辈模式（设置页开关，默认关）：大字号 + 大按钮 ----
+    // ---- 大字简洁（设置页开关，默认开）：大字号 + 大按钮 ----
     protected boolean elderMode;
-    /** 长辈模式字号放大：正文档 +4sp，小字 +3sp，标题不至于撑爆。 */
+    /** 大字简洁字号放大：正文档 +4sp，小字 +3sp，标题不至于撑爆。 */
     protected int scaledSp(int sp) {
         if (!elderMode) return sp;
         return sp + (sp >= 14 ? 4 : 3);
     }
-    /** 长辈模式触控高度放大（dp）。 */
+    /** 大字简洁触控高度放大（dp）。 */
     protected int touchDp(int base) {
         return elderMode ? base + 12 : base;
     }
@@ -161,6 +163,20 @@ abstract class AppBase extends Activity {
     protected int unreadCount;
     protected TextView navBadge;
     protected TextView connBanner;
+    // 连接状态（状态卡与断线横幅共用一份，横幅只在非聊天页显示，避免与状态卡重复）
+    protected boolean connOk;
+    protected String connLabel = "";
+
+    /** 断线横幅可见性：未连接且不在聊天页才显示（聊天页已有连接状态卡）。 */
+    protected void updateConnBanner() {
+        if (connBanner == null) return;
+        if (connOk || currentPage == 0) {
+            connBanner.setVisibility(View.GONE);
+        } else {
+            connBanner.setText("⚠ " + connLabel + "（点这里去设置）");
+            connBanner.setVisibility(View.VISIBLE);
+        }
+    }
 
     /** 更新聊天未读角标：0 隐藏，>99 显示 99+。 */
     protected void setUnread(int n) {
@@ -198,7 +214,7 @@ abstract class AppBase extends Activity {
     }
 
     /** 深色模式下输入框文字/提示色统一（建完界面后遍历一次）；
-        长辈模式下顺带放大未走 text()/button() 的输入框与内联按钮。 */
+        大字简洁下顺带放大未走 text()/button() 的输入框与内联按钮。 */
     protected void styleInputs(View v) {
         if (v instanceof EditText) {
             EditText et = (EditText) v;
@@ -243,6 +259,10 @@ abstract class AppBase extends Activity {
     // 组网对端自动识别防重叠：同一地址验证中/已处理过就不再重复处理；
     // hostname 新验证成功时清掉，允许重新识别备用地址
     protected String autoPickTriedAddr = "";
+    // 已验证但不适用（与当前小主机对不上）的对端地址集合，避免每轮重复验证同一批；
+    // 验证失败（连不上/验签不过）不进集合，下一轮状态轮询还会重试。
+    protected final java.util.Set<String> autoPickTriedAddrs =
+            new java.util.HashSet<>();
     protected boolean autoDiscoverTried;
     protected LinearLayout membersList;
     protected long lastMsgId;
@@ -317,6 +337,7 @@ abstract class AppBase extends Activity {
     protected String quotedBody = "";
     protected LinearLayout searchBar;
     protected EditText searchInput;
+    protected TextView searchHitsView; // 搜索命中数（不覆盖状态卡副标题）
     protected final java.util.List<View> recordRows = new java.util.ArrayList<>();
     protected final java.util.List<String> recordTexts = new java.util.ArrayList<>();
     // 文件页
@@ -363,7 +384,7 @@ abstract class AppBase extends Activity {
         TextView t = new TextView(this);
         t.setText(s);
         t.setTextSize(scaledSp(sp));
-        t.setTag("elder_scaled"); // 已按长辈模式缩放，styleInputs 不重复放大
+        t.setTag("elder_scaled"); // 已按大字简洁缩放，styleInputs 不重复放大
         t.setTextColor(color);
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setLineSpacing(0, 1.3f);
@@ -558,9 +579,12 @@ abstract class AppBase extends Activity {
 
     /**
      * 验 /api/discover?nonce= 回复的身份签名（ECDSA P-256）：
-     * 公钥指纹与回复自报一致、且签名对
-     * "family-nas-identity-v1\n<nonce>\n<hostname>" 验证通过，
+     * 公钥指纹与回复自报一致、且签名对 payload
+     * "nonce|hostname|chat_port|configured|current_system"
+     * （configured 为 true/false，current_system 可为空串）验证通过，
      * 才返回指纹；任一不符返回空串（fail-closed，不认同一台）。
+     * 签名把端口/配置状态/当前系统一并绑定，中间人改这些字段验签即失败。
+     * 服务端须同步按同一 payload 签名，旧服务端签名验不过（不降级认旧格式）。
      */
     protected static String verifyIdentity(JSONObject o, String nonce) {
         try {
@@ -590,8 +614,13 @@ abstract class AppBase extends Activity {
                             new java.security.spec.ECPoint(x, y), ecSpec));
             java.security.Signature sig = java.security.Signature.getInstance("SHA256withECDSA");
             sig.initVerify(key);
-            sig.update(("family-nas-identity-v1\n" + nonce + "\n" + host)
-                    .getBytes(StandardCharsets.UTF_8));
+            String echoedNonce = o.optString("nonce").trim();
+            if (!echoedNonce.isEmpty() && !echoedNonce.equals(nonce)) return "";
+            String payload = nonce + "|" + host + "|"
+                    + o.optInt("chat_port", 0) + "|"
+                    + o.optBoolean("configured") + "|"
+                    + o.optString("current_system").trim();
+            sig.update(payload.getBytes(StandardCharsets.UTF_8));
             return sig.verify(android.util.Base64.decode(sigB64,
                     android.util.Base64.DEFAULT)) ? fp : "";
         } catch (Exception e) {
@@ -738,7 +767,7 @@ abstract class AppBase extends Activity {
         }
         if (!vfp.isEmpty()) e.putString(KEY_SERVER_IDENTITY, vfp);
         e.apply();
-        if (!vhost.isEmpty()) autoPickTriedAddr = "";
+        if (!vhost.isEmpty()) { autoPickTriedAddr = ""; autoPickTriedAddrs.clear(); }
         if (changed && !sameHost) {
             // 旧服务器的游标/气泡/缓存一并清掉，否则新服务器消息会与旧气泡混排、
             // 游标还会跳过新服务器 id 较小的消息

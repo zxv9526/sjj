@@ -88,6 +88,34 @@ var destructivePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(curl|wget|invoke-webrequest|invoke-restmethod|\biwr\b|\birm\b|certutil|bitsadmin|downloadfile|downloadstring)\b.*(&&|;|\|)\s*(powershell|pwsh|cmd|sh|bash|start-process|start|&|\./|\.\\).*(\.ps1|\.bat|\.cmd|\.sh|\.exe)`),
 	regexp.MustCompile(`(?i)\bpowershell(\.exe)?\b.*\s-(file|f)\s+\S+\.(ps1|bat|cmd)\b`),
 	regexp.MustCompile(`(?i)\bcertutil\b.*(-decode|/decode)\b.*(&&|;).*(\.exe|\.ps1|\.bat)`),
+	// Linux 侧绕过 danger 的结构化操作一律拦（Debian/双系统真
+	// 写入未开放，切换只走 /system/switch 的 plan 确认+回读校验）：
+	// efibootmgr 全拦（含只读查看：看当前/默认系统走
+	// /system/status，不靠 exec 摸引导项，更不许 exec 改 BootNext/
+	// BootOrder 绕过确认与冷却）；grub-reboot/bootctl 写引导同理。
+	regexp.MustCompile(`(?i)\befibootmgr\b`),
+	regexp.MustCompile(`(?i)\b(grub-reboot|grub-set-default|grub2-reboot|grub2-set-default|efivar)\b`),
+	regexp.MustCompile(`(?i)\bbootctl\b.*\b(set-default|set-oneshot|set-timeout|install|remove|update)\b`),
+	regexp.MustCompile(`>\s*/sys/firmware/efi`),
+	// 重启/关机：systemctl/loginctl 子命令与命令位置的
+	// reboot/poweroff/halt 全拦（切换重启只走 /system/switch
+	// plan 绑定的 reboot）。adb/fastboot reboot 是手机普通重启，
+	// 不在命令位置、不命中，仍放行（见 allowed 测试）。
+	regexp.MustCompile(`(?i)\b(systemctl|loginctl)\s+(--\S+\s+)*(reboot|poweroff|halt|kexec|rescue|emergency|suspend|hibernate)\b`),
+	regexp.MustCompile(`(?i)(^|[;|&]\s*)(reboot|poweroff|halt)(\s|$|[;|&])`),
+	regexp.MustCompile(`(?i)\b(sudo|doas)\s+(-\S+\s+)*?(reboot|poweroff|halt)\b`),
+	regexp.MustCompile(`(?i)\b(command|exec|nohup|setsid|busybox|xargs)\s+(reboot|poweroff|halt)\b`),
+	regexp.MustCompile(`(?i)(\b(env|timeout)\s+(\S+\s+){0,2}?|-c\s+)(reboot|poweroff|halt)\b`),
+	regexp.MustCompile(`(?i)\b(init|telinit)\s+[06]\b`),
+	// 分区/格式化工具全拦（含 fdisk -l 等只读用法：看盘走
+	// lsblk/blkid 与 /detect，不靠 exec 摸分区表后手工改）。
+	regexp.MustCompile(`(?i)\b(parted|fdisk|sfdisk|cfdisk|sgdisk|gdisk)\b`),
+	regexp.MustCompile(`(?i)\b(pvcreate|vgcreate|lvcreate|pvremove|vgremove|lvremove|zpool\s+destroy|mdadm\b.*(--zero-superblock|--create|--stop|--fail|--remove))\b`),
+	// dd 写块设备补空格/等号变体；cp/mv/tee/install/cat 重定向
+	// 直写块设备同理（dd of=/dev/ 与 > /dev/sdX 已在上方覆盖）。
+	regexp.MustCompile(`(?i)\bdd\b.*\bof\s*=\s*/dev/`),
+	regexp.MustCompile(`(?i)\b(cp|mv|tee|install)\b[^;|&]*\s/dev/(sd[a-z]|nvme\d|mmcblk\d|hd[a-z]|vd[a-z]|xvd[a-z]|loop\d|dm-\d|mapper/|disk/)`),
+	regexp.MustCompile(`>\s*/dev/(hd[a-z]|vd[a-z]|xvd[a-z]|loop\d|dm-\d|mapper/|disk/)`),
 }
 
 var (

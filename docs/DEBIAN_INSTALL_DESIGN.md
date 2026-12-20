@@ -58,13 +58,13 @@
        "target_disk": "/dev/nvme0n1",
        "instruct_id": 3,
        "dry_run": false,
-       "agent_url": "https://example.com/releases/family-nas-agent-linux-amd64",
+       "agent_url": "https://example.com/releases/family-nas-agent-linux",
        "agent_sha256": "<Linux agent 二进制的 64 位哈希>",
        "carry_over_config": true
      }
      ```
      - `agent_url` / `agent_sha256`：刷好 Debian 后首次开机下载的 Linux agent 二进制地址与校验哈希。`agent_url` 非空时必须是 http/https（不接受内嵌账号密码的 URL）且 `agent_sha256` 必须为 64 位 hex，否则 400；`agent_url` 为空表示开机后手动装 agent（firstboot 只预置配置与 marker 并写日志说明），此时不接受单独传 `agent_sha256`。
-     - `carry_over_config`：默认 `true`。把当前 hostname、配对 token 与 `tailscale.json`（客户自己的 `auth_key`/`control_url`/`remote_assist`）预置进新系统状态目录，Debian 开机后 agent 以同一 hostname、同一配对令牌、用客户自己的 Tailscale 回连。传 `false` 时不把任何机密写进 preseed，新系统需重新配置组网并生成新配对码。
+     - `carry_over_config`：默认 `true`。把当前 hostname、配对 token 与 `tailscale.json`（已保存的 `auth_key`/`control_url`/`remote_assist`；组网令牌按用户决定先保留构建注入写死，`tailscale.json` 可能为空、靠同批 Linux agent 内嵌机密入网）预置进新系统状态目录，Debian 开机后 agent 以同一 hostname、同一配对令牌回连。传 `false` 时不把任何机密写进 preseed，新系统需重新配置组网并生成新配对码。
      - `dry_run: true` 响应含 `agent_url`、`carry_over`/`carry_over_config` 与 `carry_over_has_auth_key`（只回显是否带了机密）；`preseed_preview` 中密码、token、auth key 明文与 late_command 的长 base64 块（内含机密编码）一律打码，响应不回显 auth key/token 明文。
    - 执行步骤：
      1. 再次运行前置安全校验；不满足直接拒绝并更新状态。
@@ -82,12 +82,12 @@
 ## 3. Debian 侧 agent 回连流程（配置延续）
 
 1. **preseed 落盘**：`late_command` 在目标系统写入 `/usr/local/sbin/family-nas-firstboot.sh`（0700，root；carry-over 时内含 hostname/token/`tailscale.json` 的 base64 编码）与 `/etc/systemd/system/family-nas-firstboot.service`（oneshot，`WantedBy=multi-user.target`，已 `systemctl enable`），并建 `/var/lib/family-nas-agent`（0700）。脚本与单元以 base64 嵌入 preseed、在目标系统内用 coreutils `base64 -d` 解码，避免 preseed 里的 shell 转义；整行数 KB。
-2. **首次开机**：firstboot 先把 carry-over 的 `hostname`/`token`/`tailscale.json` 写进 `/var/lib/family-nas-agent/`（0600），再按 `agent_url` 用 curl 下载 agent 到 `/usr/local/bin/family-nas-agent` 并校验 `agent_sha256`，写 `/etc/systemd/system/family-nas-agent.service`（`StateDirectory=family-nas-agent`、`StateDirectoryMode=0700`、`ExecStart` 带 `-state /var/lib/family-nas-agent` 且**不带 `-hostname`**，以便读持久 hostname 文件、`Restart=always`），`daemon-reload` 后 enable 并 restart。
+2. **首次开机**：firstboot 先把 carry-over 的 `hostname`/`token`/`tailscale.json` 写进 `/var/lib/family-nas-agent/`（0600），再按 `agent_url` 用 curl 下载 agent 到 `/usr/local/bin/family-nas-agent` 并校验 `agent_sha256`（已装且哈希一致则跳过下载），写 `/etc/systemd/system/family-nas-agent.service`（`StateDirectory=family-nas-agent`、`StateDirectoryMode=0700`、`ExecStart` 带 `-state /var/lib/family-nas-agent` 且**不带 `-hostname`**，以便读持久 hostname 文件、`Restart=always`），`daemon-reload` 后 enable；已入网则不重启，未入网才 restart 并轮询本机 `18080/healthz`（无机密，只回 ok/connected/尾网 IP）确认 `connected:true`，健康验证通过才写 done 并自删含机密编码的 firstboot 脚本。
 3. **回连**：agent 读状态目录的 `tailscale.json` 用保存的 auth key/control 入网（构建注入版 tailscale.json 可能为空，此时靠下载的 Linux agent 内嵌机密入网，前提是 agent_url 指向同批构建产物），读 `hostname` 文件以刷机前同一 hostname 出现，读 `token` 文件配对令牌不变，客服无需重新配对。前提：保存的机密须为 **Reusable**（tsnet 节点状态不延续，Debian 侧是新节点注册；一次性 key 会导致回连失败，需重新下发）；Tailscale 后台若留有旧同名设备，新设备名可能被加后缀，删旧设备即可。carry-over 只延续已保存到 `tailscale.json` 的配置，经环境变量/激活文件注入而未保存的 auth key 不会带过去；构建注入版同理（`carry_over_has_auth_key=false` 时注意，此时回连依赖 agent_url 产物内嵌的机密）。
-4. **幂等与重试**：脚本可重复执行；成功后写 `/var/lib/family-nas-agent/.firstboot-done`，之后开机直接退出、不再下载（单元另有 `ConditionPathExists` 跳过）。下载/校验/启动失败时脚本非零退出，oneshot 单元 `Restart=on-failure`（30 秒）重试，下次开机也会再试；配置在下载前已落盘，失败不丢身份。
-5. **无 `agent_url`**：脚本只写 carry-over 配置与 `.firstboot-manual-agent` marker，日志说明需手动把 agent 装到 `/usr/local/bin/family-nas-agent` 并按 `deploy/family-nas-agent.service` 启用服务，然后写 done 标记退出，不反复重试。
+4. **幂等与重试**：脚本可重复执行；健康验证通过后才写 `/var/lib/family-nas-agent/.firstboot-done` 并自删脚本，之后开机直接退出、不再下载（单元另有 `ConditionPathExists` 跳过，`TimeoutStartSec=900` 覆盖最长 600 秒下载+180 秒健康等待）。下载/校验/健康验证失败时脚本非零退出且**不写 done**，oneshot 单元 `Restart=on-failure`（30 秒）重试，下次开机也会再试；配置在下载前已落盘，失败不丢身份。
+5. **无 `agent_url`**：已装二进制存在则沿用并继续写服务+健康验证；无已装二进制时写 carry-over 配置与 `.firstboot-manual-agent` marker 后**非零退出、不写 done**（不假完成），靠单元重试/下次开机再试，人工按 `deploy/family-nas-firstboot.sh` 补装后重跑即可闭环。
 6. **机密边界**：auth key/token 只出现在 preseed 文件（0600）、目标系统 firstboot 脚本（0700）与状态目录文件（0600）中；日志只记动作不记机密与完整下载 URL，接口响应与 `preseed_preview` 打码（见第 2 节）。
-7. **deploy/ 独立版与健康检查**：`deploy/family-nas-firstboot.sh` + `deploy/family-nas-firstboot.service` 是嵌入脚本的独立版（手动/救援补装：`AGENT_URL` 或 `AGENT_BIN_SRC` + `AGENT_SHA256`，`CARRY_DIR`/`PAIRING_TOKEN_FILE` 恢复身份 0600），且比嵌入版多一步：启动后轮询本机 `18080/uistatus` 确认「已连接成功」才写 `.firstboot-done`，超时非零退出重试；`deploy/health-check.sh` 做本机健康检查（不打印令牌）。嵌入版目前启动后即写 done、无健康验证，且 firstboot 单元未设 `TimeoutStartSec`（默认约 90s 会杀掉最长 600s 的下载），两处待整合进 `install_debian.go`（补丁片段见协调报告），整合前不要宣称首启已验证入网。agent 无主动心跳，客服侧靠后端/operator 轮询尾网 8765 `/health`。
+7. **deploy/ 独立版与健康检查**：`deploy/family-nas-firstboot.sh` + `deploy/family-nas-firstboot.service` 是嵌入脚本的独立版（手动/救援补装：`AGENT_URL` 或 `AGENT_BIN_SRC` + `AGENT_SHA256`，`CARRY_DIR`/`PAIRING_TOKEN_FILE` 恢复身份 0600）。两版现已同口径：启动后轮询本机 `18080/healthz` 确认 `connected:true` 才写 `.firstboot-done`，超时非零退出重试；嵌入版单元 `TimeoutStartSec=900`。独立版健康检查另查 systemd active 与本地聊天口 `/health`，且无二进制来源时同样非零退出不写 done。`deploy/health-check.sh` 做本机健康检查（不打印令牌）。代码已对齐不等于真机验证：引导写入未闭环前不要宣称首启已验证入网。agent 无主动心跳，客服侧靠后端/operator 轮询尾网 8765 `/health`。
 8. **`agent_url` 托管约束**：Linux agent 内嵌组网机密，GitHub Actions artifact 需登录且 30 天过期、不能直链；`agent_url` 必须是同批 `family-nas-agent-linux` 的短时签名 URL（SHA 取同批 `SHA256SUMS.txt`），禁止公开长期托管。签名过期是首启失败的预期故障模式之一，靠第 7 条手动补装兜底。
 9. **NAS 服务未自动部署**：preseed 只建 `/srv/*` 目录，不装 Docker/Samba/Immich；Debian 回连后由客服经远程 `exec` 按 `deploy/` 手动部署（`up.sh` + check-env 门禁，端口默认绑 127.0.0.1、局域网访问设 `BIND_ADDR`；备份/恢复见 `docs/BACKUP_RESTORE.md`，真机演练未做），刷机闭环与 NAS 闭环是两段，不要混为一谈。
 

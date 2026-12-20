@@ -87,6 +87,7 @@ abstract class FilesModule extends FamilyModule {
     // 分类过滤：0 全部 / 1 照片 / 2 视频 / 3 文档（本地过滤已拉列表，不重复请求）
     protected int filesFilter;
     protected final TextView[] filesChips = new TextView[4];
+    protected TextView filesChipNote; // 分类范围说明（本文件夹内/本次搜索结果）
     protected org.json.JSONArray filesEntriesCache;
     protected boolean filesTruncated;
     protected String filesSearchQuery = "";
@@ -196,6 +197,11 @@ abstract class FilesModule extends FamilyModule {
             chipRow.addView(chip);
         }
         listCard.addView(chipRow);
+        // 分类只是本地筛选已拉到的列表，如实说明范围，不冒充全盘分类
+        filesChipNote = text("分类只筛选本文件夹内已显示的文件，不搜索子文件夹",
+                13, cSub, false);
+        filesChipNote.setPadding(0, dp(8), 0, 0);
+        listCard.addView(filesChipNote);
         styleFilesChips();
 
         LinearLayout actRow = new LinearLayout(this);
@@ -345,6 +351,8 @@ abstract class FilesModule extends FamilyModule {
 
         filesEntriesCache = o.optJSONArray("entries");
         filesTruncated = o.optBoolean("truncated");
+        if (filesChipNote != null) filesChipNote.setText(
+                "分类只筛选本文件夹内已显示的文件，不搜索子文件夹");
         renderFilteredFiles();
 
         if (filesPath.isEmpty()) {
@@ -400,8 +408,11 @@ abstract class FilesModule extends FamilyModule {
                     filesBackBtn.setVisibility(View.VISIBLE);
                     filesRecentCard.setVisibility(View.GONE);
                     filesEntriesCache = arr;
-                    filesTruncated = false;
+                    // 服务端给了 truncated 就如实透传，不假装结果完整
+                    filesTruncated = o.optBoolean("truncated");
                     filesSearchQuery = q;
+                    if (filesChipNote != null) filesChipNote.setText(
+                            "分类只筛选本次搜索结果");
                     renderFilteredFiles();
                 });
             } catch (Exception e) {
@@ -448,6 +459,8 @@ abstract class FilesModule extends FamilyModule {
             if (filesSearchMode) {
                 filesListView.addView(emptyRow(
                         "没找到名字里带“" + filesSearchQuery + "”的文件。"));
+                if (filesTruncated) filesListView.addView(emptyRow(
+                        "搜索结果太多，只显示了前一部分，请缩小关键词。"));
             } else {
                 filesListView.addView(emptyState("这个文件夹是空的",
                         "上传第一个文件进来，家人就能在这里看到。",
@@ -467,11 +480,14 @@ abstract class FilesModule extends FamilyModule {
         }
         if (shown == 0) {
             String[] names = {"全部", "照片", "视频", "文档"};
-            filesListView.addView(emptyRow("这里暂无" + names[filesFilter]
-                    + "，切换到「全部」看看。"));
+            filesListView.addView(emptyRow((filesSearchMode
+                    ? "本次搜索结果里暂无" : "本文件夹内暂无")
+                    + names[filesFilter] + "，切换到「全部」看看。"));
         }
         if (filesTruncated) {
-            filesListView.addView(emptyRow("文件太多，只显示了前 1000 个。"));
+            filesListView.addView(emptyRow(filesSearchMode
+                    ? "搜索结果太多，只显示了前一部分，请缩小关键词。"
+                    : "文件太多，只显示了前 1000 个。"));
         }
     }
 

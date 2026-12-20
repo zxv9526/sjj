@@ -26,6 +26,10 @@ var (
 )
 
 func handleInstruct(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -104,10 +108,14 @@ func handleInstructStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // danger 确认一次一用且会过期：弹窗推送后 30 分钟内须确认，
-// 确认后 10 分钟内须被消费（如 Debian 安装），消费/过期后必须重新推送确认。
+// 确认后 5 分钟内须被消费（如 Debian 安装/系统切换），消费/过期
+// 后必须重新推送确认。确认后窗口与 plan 消费 TTL（planAckTTL）
+// 必须一致：status 显示 acked 的有效期与执行端能消费的窗口是
+// 同一个 5 分钟，不再出现 status 还说 acked、执行却已过期的
+// 10/5 分钟错位。
 const (
 	dangerAckWindow     = 30 * time.Minute
-	dangerConfirmWindow = 10 * time.Minute
+	dangerConfirmWindow = planAckTTL
 )
 
 var (
@@ -211,17 +219,22 @@ func instructStatusFields() map[string]any {
 	}
 }
 
-// revokeDangerOnPause 客户暂停远程即撤销已确认未消费的 danger：
-// 恢复后客服必须重新推送、客户重新确认，不能拿暂停前的确认办事。
+// revokeDangerOnPause 客户暂停远程即撤销全部未消费的 danger，
+// 含尚未确认（pending）的弹窗：暂停后客户界面上残留的确认按钮
+// 点下去也不能再产生有效确认，恢复后客服必须重新推送、客户
+// 重新确认，不能拿暂停前推送/确认的弹窗办事。
 func revokeDangerOnPause() {
 	instructMu.Lock()
 	defer instructMu.Unlock()
-	if instructDanger && instructAcked && !instructConsumed {
+	if instructDanger && !instructConsumed && !instructRejected {
+		wasAcked := instructAcked
 		instructAcked = false
 		instructAckNonce = ""
 		instructAckedAt = time.Time{}
 		instructRejected = true
 		instructRejectedAt = time.Now()
+		auditDanger("pause_revoke", instructPlanID,
+			map[bool]string{true: "acked", false: "pending"}[wasAcked])
 	}
 }
 

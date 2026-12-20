@@ -5,8 +5,9 @@ package main
 // （UI 端口+1，APK 为 127.0.0.1:18091），由 agent 用 tsnet.Dial 转发。
 // 只监听回环，局域网/外网碰不到。回环不等于可信：本机其他 App 也能
 // 连这个端口借用本机组网身份，所以转发面收紧到 APK 实际需要的
-// 对端 :8765 聊天/文件/成员/健康路径（APK 本就把组网端口纠正为
-// 8765），/exec 等远程控制路径与对端其他端口一律不转发；暂停远程
+// 对端 :8765 聊天/文件/成员/健康与双系统切换链路路径（APK 本就
+// 把组网端口纠正为 8765），/exec 等远程控制路径与对端其他端口
+// 一律不转发；暂停远程
 // 控制时成员令牌的聊天/文件照常，配对令牌与管理写操作拒绝，与
 // authz.go 的暂停语义一致。代理不新增令牌校验（APK 探活/加入前
 // 无令牌也要能走），对端接口自身的鉴权不变。
@@ -146,13 +147,21 @@ func validDNSName(host string) bool {
 }
 
 // proxyPathAllowed 代理只转发 APK 实际走组网的路径：健康探活、
-// 聊天/成员/媒体/文件与管理员下发配置。/exec、/detect、/install、
-// /download、/phone 等远程控制路径不经本机代理（客服直连对端
-// 8765 并带配对令牌，不受影响）。
+// 聊天/成员/媒体/文件，以及 APK 组网长按切换链路（查当前系统
+// /system/status、推 danger 确认 /phone/instruct、查确认
+// /phone/instruct/status、执行切换 /system/switch；这些路径在
+// 对端 tailnet :8765 与局域网 :8766 均已注册）。/exec、/detect、
+// /install、/download 等远程控制路径不经本机代理（客服直连
+// 对端 8765 并带配对令牌，不受影响）。
+// /api/admin/config 已移除：它只注册在局域网 :8766，tailnet
+// :8765 根本没有该路由，经代理转发到对端 8765 是死路径（404）；
+// 管理员下发只走局域网直连，不走组网代理。
 func proxyPathAllowed(path string) bool {
 	switch path {
 	case "/health", "/api/discover", "/api/messages", "/api/members",
-		"/api/media", "/api/files", "/api/admin/config":
+		"/api/media", "/api/files",
+		"/system/status", "/system/switch",
+		"/phone/instruct", "/phone/instruct/status":
 		return true
 	}
 	return strings.HasPrefix(path, "/api/media/") ||
@@ -162,9 +171,12 @@ func proxyPathAllowed(path string) bool {
 // proxyRequestAllowed 判定一次代理请求是否转发。返回 0 表示放行，
 // 否则为应回的 HTTP 状态码与说明。暂停语义与 authz.go 对齐：
 // 成员令牌（X-Family-Token）聊天/文件不受暂停影响；配对令牌、
-// 无令牌与管理写操作（成员增删、管理员下发）在暂停时拒绝。
-// 这里只看令牌是否存在、不验真伪：真伪由对端接口校验，代理
-// 不改变任何令牌的效力。
+// 无令牌与管理写操作（成员增删）在暂停时拒绝；切换/推确认
+// （/system/switch、/phone/instruct 写操作）暂停时一律拒绝，
+// 不因带成员令牌放行。暂停的最终把关在对端后端接口
+// （guardRemote/remoteContext），代理这层只是提前收紧转发面，
+// 两层都拦、任一层都不能绕过暂停。这里只看令牌是否存在、
+// 不验真伪：真伪由对端接口校验，代理不改变任何令牌的效力。
 func proxyRequestAllowed(r *http.Request) (int, string) {
 	if r.URL == nil || r.URL.Host == "" {
 		return http.StatusBadRequest, "proxy: absolute URI required"
@@ -194,7 +206,11 @@ func proxyRequestAllowed(r *http.Request) (int, string) {
 	}
 	memberWrite := r.URL.Path == "/api/members" &&
 		r.Method != http.MethodGet && r.Method != http.MethodHead
-	if r.URL.Path == "/api/admin/config" || memberWrite {
+	// 切换与推 danger 确认是远程控制写操作：暂停时无论带什么
+	// 令牌都不转发（对端 guardRemote 还会再拦一层）。
+	switchWrite := (r.URL.Path == "/system/switch" || r.URL.Path == "/phone/instruct") &&
+		r.Method != http.MethodGet && r.Method != http.MethodHead
+	if memberWrite || switchWrite {
 		return http.StatusForbidden, "remote control paused by customer"
 	}
 	if r.Header.Get("X-Family-Token") != "" {

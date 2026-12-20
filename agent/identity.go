@@ -16,6 +16,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -99,12 +100,19 @@ func identityFingerprint() string {
 	return hex.EncodeToString(sum[:])
 }
 
-// signIdentityNonce 对手机随机 nonce 签名（绑 hostname，防跨机重放）。
-func signIdentityNonce(nonce, hostname string) string {
+// signIdentity 对手机随机 nonce 签名，payload 固定格式：
+// nonce|hostname|chat_port|configured|current_system
+// （configured 为 true/false）。把发现回复里手机据以决策的字段
+// 全绑进签名：仿冒者抄公钥/hostname 也改不了 chat_port（骗手机
+// 连错端口）、configured（骗走首次配置）与 current_system
+// （双系统切换判错当前系统），改任一字段验签即失败。APK 端按
+// 同一格式拼 payload 验签，两端必须同步改。
+func signIdentity(nonce, hostname string, chatPort int, configured bool, currentSystem string) string {
 	if nonce == "" || len(nonce) > 128 {
 		return ""
 	}
-	msg := []byte("family-nas-identity-v1\n" + nonce + "\n" + hostname)
+	msg := []byte(fmt.Sprintf("%s|%s|%d|%t|%s",
+		nonce, hostname, chatPort, configured, currentSystem))
 	digest := sha256.Sum256(msg)
 	sig, err := ecdsa.SignASN1(rand.Reader, identityPrivateKey(), digest[:])
 	if err != nil {

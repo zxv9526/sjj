@@ -27,6 +27,7 @@ import (
 	"log"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -272,13 +273,19 @@ func currentDiscoveryPort() int {
 
 func buildDiscoveryInfo(nonce string) discoveryInfo {
 	configured := agentConfigured()
+	// 签名字段先取定再组装：签名 payload 与回复字段必须同源，
+	// 不能签一套、回另一套（hostname/端口在两次调用间变化时
+	// 手机验签必失败）。
+	hostname := discoveryHostname()
+	chatPort := currentChatPort()
+	curSys := currentSystem()
 	return discoveryInfo{
 		Service:             discoveryServiceName,
 		Version:             displayVersion(),
-		Hostname:            discoveryHostname(),
+		Hostname:            hostname,
 		OS:                  runtime.GOOS,
 		Arch:                runtime.GOARCH,
-		ChatPort:            currentChatPort(),
+		ChatPort:            chatPort,
 		DiscoveryPort:       currentDiscoveryPort(),
 		Configured:          configured,
 		NeedActivation:      !configured,
@@ -286,8 +293,8 @@ func buildDiscoveryInfo(nonce string) discoveryInfo {
 		Nonce:               nonce,
 		IdentityPubkey:      identityPublicKeyB64(),
 		IdentityFingerprint: identityFingerprint(),
-		IdentitySig:         signIdentityNonce(nonce, discoveryHostname()),
-		CurrentSystem:       currentSystem(),
+		IdentitySig:         signIdentity(nonce, hostname, chatPort, configured, curSys),
+		CurrentSystem:       curSys,
 	}
 }
 
@@ -432,6 +439,22 @@ func (l *discoveryRateLimiter) allow(ip string, now time.Time) bool {
 		return false
 	}
 	return l.global.allow(now, discoveryGlobalPerSec)
+}
+
+// HTTP 发现/健康限速：/api/discover、局域网 /health、tailnet
+// /health 都是无鉴权或弱鉴权识别口，与 UDP 发现共用同一套
+// 固定窗口限速逻辑（同 IP 每秒 discoveryPerIPPerSec、全局每秒
+// discoveryGlobalPerSec），独立实例互不挤占：UDP 洪泛不锁死
+// HTTP 探活，反之亦然。超限回 429，不回识别信息。
+var httpDiscoveryLimiter = newDiscoveryRateLimiter()
+
+func httpDiscoveryRateOK(r *http.Request) bool {
+	ip := remoteAddrIP(r.RemoteAddr)
+	key := r.RemoteAddr
+	if ip != nil {
+		key = ip.String()
+	}
+	return httpDiscoveryLimiter.allow(key, time.Now())
 }
 
 // ---------- UDP 广播发现服务 ----------

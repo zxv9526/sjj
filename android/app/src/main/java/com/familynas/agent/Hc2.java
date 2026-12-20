@@ -9,7 +9,7 @@ import java.util.Date;
 import java.util.Locale;
 
 /**
- * 手动输入授权码解析：接受两种输入，二选一粘贴到管理员选项同一个输入框。
+ * 手动输入授权码解析：接受两种输入，二选一粘贴到「高级（组网自配）」同一个输入框。
  *   1. Tailscale 机密原文：tskey-auth-...
  *   2. HC2 授权码：HC2:<base64url(JSON)>，JSON 至少含 authKey，
  *      可选 controlURL / familyName / familyId / issuedBy / tsTarget / expiresAt。

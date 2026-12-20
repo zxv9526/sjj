@@ -289,6 +289,16 @@ func batteryGateError(snap detectSnapshot) error {
 	return nil
 }
 
+// detectFreshError detect 快照新鲜度门禁：超过 detectFreshWindow
+// （30 分钟）或无时间戳都拒绝，电量/fingerprint 可能已变，须重新 detect。
+// flash plan / journal 登记 running|done / stage flash running|done 共用。
+func detectFreshError(snap detectSnapshot) error {
+	if snap.At.IsZero() || time.Since(snap.At) > detectFreshWindow {
+		return fmt.Errorf("detect snapshot stale (older than %s): run /phone/detect again", detectFreshWindow)
+	}
+	return nil
+}
+
 // parseDumpsysBattery 解析 `adb shell dumpsys battery` 的 level/scale。
 func parseDumpsysBattery(out string) (int, bool) {
 	level, scale := -1, 100
@@ -837,11 +847,12 @@ func invalidateDangerAckOnPause() {
 	}
 }
 
-// danger 确认一次一用且会过期：弹窗推送后 30 分钟内须确认，
-// 确认后 10 分钟内须被消费（如 Debian 安装），消费/过期后必须重新推送确认。
+// danger 确认一次一用且会过期：与 planAckTTL/flashPlanTTL 统一 5 分钟——
+// 弹窗推送后 5 分钟内须确认，确认后 5 分钟内须被消费，
+// 消费/过期后必须重新推送确认。
 const (
-	dangerAckWindow     = 30 * time.Minute
-	dangerConfirmWindow = 10 * time.Minute
+	dangerAckWindow     = 5 * time.Minute
+	dangerConfirmWindow = 5 * time.Minute
 )
 
 var (
@@ -1444,6 +1455,11 @@ func scanBackupDir(ctx context.Context, target string, requested []string, slot 
 	for _, p := range optionalBackupPartitions {
 		bases[p] = true
 	}
+	// recovery 能备尽备地机会扫描：manifest 里已有 recovery 条目时
+	// 必须扫到并复核（否则 checkManifestAgainst 会误拒含 recovery 的
+	// 合法 manifest）；缺失不记 missing_optional（多数 A/B 机型无
+	// 独立 recovery 分区），在清单里明确要求时才按必需拒绝。
+	bases["recovery"] = true
 	entries, err := os.ReadDir(target)
 	if err != nil {
 		scan.Missing = append(scan.Missing, requested...)
@@ -1524,7 +1540,7 @@ func scanBackupDir(ctx context.Context, target string, requested []string, slot 
 		default:
 			if want[base] {
 				scan.Missing = append(scan.Missing, base)
-			} else {
+			} else if base != "recovery" {
 				scan.MissingOptional = append(scan.MissingOptional, base)
 			}
 			continue
@@ -1920,28 +1936,66 @@ func partitionBase(name string) string {
 	return strings.TrimSuffix(strings.TrimSuffix(name, "_a"), "_b")
 }
 
+// quoteRescuePath 救援命令里的镜像路径加双引号（客户电脑本地终端
+// 手工执行，路径含空格也不会断词）；路径本身含双引号时拒绝原样
+// 拼命令，改提示人工核对，避免引号逃逸拼出别的命令。
+func quoteRescuePath(path string) string {
+	if strings.ContainsAny(path, "\"\r\n") {
+		return "<路径含引号/换行，请人工核对备份目录后手工填写镜像路径>"
+	}
+	return "\"" + path + "\""
+}
+
 // buildRollbackPlan 生成手工救援命令顺序（纯生成，不执行）。
+// 每条针对本机的命令都带 -s <serial> 锁定目标手机（多台在场时
+// fastboot 也不会刷错机），镜像路径加引号。救援只能在客户电脑
+// 本地终端手工执行：经 /exec 执行会被黑名单拦截，真刷未开放。
 func buildRollbackPlan(m *backupManifest, backupDir string) []string {
+	files := map[string]string{}
+	for name, part := range m.Partitions {
+		files[name] = part.File
+	}
+	return rollbackPlan(m.Serial, backupDir, files)
+}
+
+func rollbackPlan(serial, backupDir string, files map[string]string) []string {
+	if !validSerial(serial) {
+		serial = "<serial>"
+	}
 	plan := []string{
 		"救援前提：手机保持在 fastboot 模式、数据线不要拔、电量充足；半刷状态绝不重启、绝不拔线，先按下面顺序把原厂镜像整套刷回再重启",
-		"fastboot devices  # 必须恰好一台，且序列号与备份目录一致，多台先拔掉多余设备",
-		"fastboot getvar product  # 核对机型与备份 manifest 的 device 一致",
-		"fastboot getvar current-slot  # 核对当前槽位；双槽备份按 _a/_b 分别刷对应槽，不要把 a 槽镜像刷到 b 槽",
+		"执行方式：以下命令只能在客户电脑本地终端（cmd/PowerShell，tools 目录下）手工逐条执行；经远程 /exec 执行会被黑名单拦截，结构化真刷/自动回滚未开放，不要绕过",
+		"fastboot devices  # 必须恰好一台，且序列号与备份目录一致（" + serial + "），多台先拔掉多余设备",
+		"fastboot -s " + serial + " getvar product  # 核对机型与备份 manifest 的 device 一致",
+		"fastboot -s " + serial + " getvar current-slot  # 核对当前槽位；双槽备份按 _a/_b 分别刷对应槽，不要把 a 槽镜像刷到 b 槽",
 	}
-	names := make([]string, 0, len(m.Partitions))
-	for name := range m.Partitions {
+	names := make([]string, 0, len(files))
+	for name := range files {
 		names = append(names, name)
 	}
 	for _, name := range sortedPartitionNames(names) {
-		plan = append(plan, fmt.Sprintf("fastboot flash %s %s", name,
-			filepath.Join(backupDir, m.Partitions[name].File)))
+		plan = append(plan, fmt.Sprintf("fastboot -s %s flash %s %s", serial, name,
+			quoteRescuePath(filepath.Join(backupDir, files[name]))))
 	}
 	plan = append(plan,
-		"任一分区刷写失败：保持 fastboot 连接不要重启，检查数据线/驱动后重试同一分区；主副本文件损坏时改用同级 .copy 第二副本的同名文件",
-		"全部刷回且无报错后才执行 fastboot reboot；不要执行 erase/format，不要加 --disable-verity/--disable-verification 改 vbmeta",
+		"任一分区刷写失败：保持 fastboot 连接不要重启，检查数据线/驱动后重试同一分区；主副本文件损坏时改用同级 .copy 第二副本的同名文件（命令里的目录换成 .copy 目录，-s 序列号不变）",
+		"全部刷回且无报错后才执行 fastboot -s "+serial+" reboot；不要执行 erase/format，不要加 --disable-verity/--disable-verification 改 vbmeta",
 		"刷回后仍进不了系统：停手，保留本 journal 与备份目录，联系客服走官方固件救援，不要反复乱刷其它版本镜像",
 	)
 	return plan
+}
+
+// refreshRescuePlan 按 journal 当前步骤重建救援计划：旧版 journal
+// 落盘的 rescue_plan 可能没有 -s/路径引号，读出时一律重建，
+// 不把旧格式命令交给客户手工执行。
+func (j *flashJournal) refreshRescuePlan(dir string) {
+	files := map[string]string{}
+	for _, step := range j.Steps {
+		files[step.Partition] = step.File
+	}
+	if len(files) > 0 {
+		j.RescuePlan = rollbackPlan(j.Serial, dir, files)
+	}
 }
 
 // writeFlashJournal 生成/更新 journal 并写入主目录与第二副本目录。
@@ -2010,9 +2064,57 @@ func loadFlashJournal(dir string) (*flashJournal, error) {
 	return &j, nil
 }
 
+// journalDirAllowed journal 读取只限备份根：当前备份绑定目录/第二
+// 副本，或 exe 同目录 backup/、当前目录 backup/ 之下的子目录。
+// 带任意 dir 直读会把本接口变成任意目录 flash-journal.json 读取器
+// （含路径/序列号/fingerprint），重启后绑定丢失时也只认备份根。
+func journalDirAllowed(dir string) bool {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	abs = filepath.Clean(abs)
+	if bind := getBackupBinding(); bind != nil {
+		for _, allowed := range []string{bind.Dir, bind.CopyDir} {
+			if allowed == "" {
+				continue
+			}
+			if a, err := filepath.Abs(allowed); err == nil && filepath.Clean(a) == abs {
+				return true
+			}
+		}
+	}
+	roots := []string{}
+	if exe, err := os.Executable(); err == nil {
+		roots = append(roots, filepath.Join(filepath.Dir(exe), "backup"))
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		roots = append(roots, filepath.Join(cwd, "backup"))
+	}
+	for _, root := range roots {
+		rootAbs, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		rootAbs = filepath.Clean(rootAbs)
+		// 解析符号链接后再判包含，防备份根内链接逃逸到目录外；
+		// 根或目标不存在则该根不放行。
+		realRoot, err1 := filepath.EvalSymlinks(rootAbs)
+		realAbs, err2 := filepath.EvalSymlinks(abs)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		if realAbs != realRoot && strings.HasPrefix(realAbs, realRoot+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
 // handleFlashJournal 查询刷写 journal 与救援计划。
-// 无 dir 时查当前备份绑定；带 dir 时直读该备份目录的 journal
-// （exe 重启后绑定丢失也能查救援路径）。只读，不执行任何刷机命令。
+// 无 dir 时查当前备份绑定；带 dir 时只读备份根之下的 journal
+// （exe 重启后绑定丢失也能查救援路径，任意目录拒绝）。
+// 只读，不执行任何刷机命令。
 func handleFlashJournal(w http.ResponseWriter, r *http.Request) {
 	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -2037,6 +2139,12 @@ func handleFlashJournal(w http.ResponseWriter, r *http.Request) {
 			"warning": "半刷状态绝不重启、绝不拔线；保持 fastboot 连接，按备份目录 flash-journal.json 的 rescue_plan 手工刷回原厂镜像"})
 		return
 	}
+	if !journalDirAllowed(dir) {
+		writeJSON(w, map[string]any{"ok": false, "dir": dir, "flash_execution_wired": false,
+			"error":   "journal dir outside backup root refused: pass a backup/<device>_<serial> dir under the exe backup/ root, or run /phone/backup/verify first",
+			"warning": "半刷状态绝不重启、绝不拔线；保持 fastboot 连接，联系客服确认备份目录后再刷回"})
+		return
+	}
 	journal, err := loadFlashJournal(dir)
 	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "dir": dir, "flash_execution_wired": false,
@@ -2044,14 +2152,37 @@ func handleFlashJournal(w http.ResponseWriter, r *http.Request) {
 			"warning": "半刷状态绝不重启、绝不拔线；保持 fastboot 连接，联系客服确认备份目录后再刷回"})
 		return
 	}
+	journal.refreshRescuePlan(dir)
 	writeJSON(w, map[string]any{"ok": true, "journal": journal,
 		"flash_execution_wired": false,
-		"warning":               "自动刷入/自动回滚未实现：按 rescue_plan 手工执行，半刷绝不重启"})
+		"warning":               "自动刷入/自动回滚未实现：救援命令只能在客户电脑本地终端手工执行（经 /exec 会被拦截），半刷绝不重启"})
+}
+
+// journalTransitionOK journal 步骤状态机合法跳转：
+// planned -> running/done/failed（手工一步到位登记 done/failed 合法）；
+// running -> done/failed/planned（放弃本次回到 planned）；
+// failed  -> running/done/planned（重试）；done 为终态，只许幂等
+// 重登记 done，done->running/planned/failed 一律拒绝（已刷完的
+// 记录不能被改回未刷/失败掩盖历史）；未知现状态拒绝。
+func journalTransitionOK(from, to string) bool {
+	switch from {
+	case "planned":
+		return to == "planned" || to == "running" || to == "done" || to == "failed"
+	case "running":
+		return to == "running" || to == "done" || to == "failed" || to == "planned"
+	case "failed":
+		return to == "failed" || to == "running" || to == "done" || to == "planned"
+	case "done":
+		return to == "done"
+	}
+	return false
 }
 
 // handleFlashJournalStep 登记手工刷机一步的状态（只记录，不执行）。
-// 登记 running/done 前复核单设备+电量门禁；登记 failed/planned
-// 不设门禁（记录失败本身不能被电量/连接状态挡住）。
+// 登记 running/done 前复核 detect 新鲜度（30 分钟）+电量+单设备
+// 门禁，登记 done 另复核该分区镜像哈希（主副本+第二副本与 journal
+// 记录一致才算数）；状态跳转须合法（done 终态）。登记 failed/
+// planned 不设电量/连接门禁（记录失败本身不能被挡住）。
 func handleFlashJournalStep(w http.ResponseWriter, r *http.Request) {
 	if !tokenOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -2091,7 +2222,16 @@ func handleFlashJournalStep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Status == "running" || req.Status == "done" {
-		if err := batteryGateError(getDetectSnapshot()); err != nil {
+		snap := getDetectSnapshot()
+		if err := detectFreshError(snap); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if snap.Serial != bind.Serial {
+			writeJSON(w, map[string]any{"ok": false, "error": "detected serial does not match backup binding: re-run /phone/detect and /phone/backup/verify"})
+			return
+		}
+		if err := batteryGateError(snap); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
@@ -2107,6 +2247,41 @@ func handleFlashJournalStep(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "flash journal not readable: " + err.Error()})
 		return
+	}
+	if journal.Serial != bind.Serial || journal.Fingerprint != bind.Fingerprint {
+		writeJSON(w, map[string]any{"ok": false, "error": "flash journal does not match backup binding (serial/fingerprint): re-run /phone/backup/verify"})
+		return
+	}
+	// 状态机 + done 哈希复核先于落盘：非法跳转（如 done->planned）
+	// 或镜像已被换/损坏时拒绝登记，不改 journal。
+	for i := range journal.Steps {
+		if journal.Steps[i].Partition != req.Partition {
+			continue
+		}
+		step := journal.Steps[i]
+		if !journalTransitionOK(step.Status, req.Status) {
+			writeJSON(w, map[string]any{"ok": false,
+				"error": fmt.Sprintf("illegal journal transition %s -> %s for %s (done is terminal)", step.Status, req.Status, req.Partition)})
+			return
+		}
+		if req.Status == "done" {
+			rctx, rcancel := remoteContext(r.Context())
+			dirs := []string{bind.Dir}
+			if bind.CopyDir != "" {
+				dirs = append(dirs, bind.CopyDir)
+			}
+			for _, d := range dirs {
+				hash, herr := hashFileCtx(rctx, filepath.Join(d, step.File))
+				if herr != nil || hash != step.SHA256 ||
+					(bind.Hashes[req.Partition] != "" && hash != bind.Hashes[req.Partition]) {
+					rcancel()
+					writeJSON(w, map[string]any{"ok": false,
+						"error": "backup image hash recheck failed for " + req.Partition + " in " + d + ": refusing to mark done, re-run /phone/backup/verify"})
+					return
+				}
+			}
+			rcancel()
+		}
 	}
 	found := false
 	for i := range journal.Steps {
@@ -2126,6 +2301,7 @@ func handleFlashJournalStep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	journal.UpdatedAt = time.Now().Format(time.RFC3339)
+	journal.refreshRescuePlan(bind.Dir)
 	if err := writeJSONAtomic(filepath.Join(bind.Dir, flashJournalName), journal); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": "write flash journal failed: " + err.Error()})
 		return
@@ -2580,7 +2756,12 @@ func handlePhoneStage(w http.ResponseWriter, r *http.Request) {
 		// 前仍须过电量+单设备门禁（当前 guarded 层已先行拒绝这两态，
 		// blocked/error 登记不受电量/连接状态阻挡）。
 		if req.Status == "running" || req.Status == "done" {
-			if err := batteryGateError(getDetectSnapshot()); err != nil {
+			snap := getDetectSnapshot()
+			if err := detectFreshError(snap); err != nil {
+				writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "stage": getFlashStage()})
+				return
+			}
+			if err := batteryGateError(snap); err != nil {
 				writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "stage": getFlashStage()})
 				return
 			}
