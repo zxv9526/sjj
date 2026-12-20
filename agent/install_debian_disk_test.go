@@ -9,6 +9,19 @@ import (
 	"testing"
 )
 
+// withIdentity 给测试磁盘补可信身份（型号/序列号/精确容量），
+// 身份不明现在 fail-closed，旧的裸 Bus 夹具不再能选盘。
+func withIdentity(d diskInfo, serial string) diskInfo {
+	if d.Model == "" {
+		d.Model = "TestDisk " + d.BusType
+	}
+	d.SerialNumber = serial
+	if d.SizeBytes == 0 {
+		d.SizeBytes = 512110190592
+	}
+	return d
+}
+
 func TestResolveTargetDiskEmptyListFailClosed(t *testing.T) {
 	for _, req := range []string{"", "/dev/sda", "/dev/nvme0n1"} {
 		dev, errStr := resolveTargetDisk(req, nil)
@@ -27,8 +40,8 @@ func TestResolveTargetDiskEmptyListFailClosed(t *testing.T) {
 
 func TestResolveTargetDiskExplicitMustBeDetected(t *testing.T) {
 	disks := []diskInfo{
-		{Number: "0", BusType: "NVMe"},
-		{Number: "1", BusType: "SATA"},
+		withIdentity(diskInfo{Number: "0", BusType: "NVMe"}, "NVME-SN-0001"),
+		withIdentity(diskInfo{Number: "1", BusType: "SATA"}, "SATA-SN-0002"),
 	}
 	okCases := map[string]string{
 		"/dev/nvme0n1": "/dev/nvme0n1",
@@ -53,8 +66,8 @@ func TestResolveTargetDiskExplicitRejectsRemovableUSB(t *testing.T) {
 	// USB 盘占用 sd 序号：Disk0=USB -> /dev/sda（拒绝），
 	// Disk1=SATA -> /dev/sdb（可显式选）。
 	disks := []diskInfo{
-		{Number: "0", BusType: "USB", Removable: true},
-		{Number: "1", BusType: "SATA"},
+		withIdentity(diskInfo{Number: "0", BusType: "USB", Removable: true}, "USB-SN-0001"),
+		withIdentity(diskInfo{Number: "1", BusType: "SATA"}, "SATA-SN-0002"),
 	}
 	if dev, errStr := resolveTargetDisk("/dev/sda", disks); dev != "" || !strings.Contains(errStr, "removable/USB") {
 		t.Errorf("显式 USB 盘 /dev/sda 应拒绝，got dev=%q err=%q", dev, errStr)
@@ -63,14 +76,14 @@ func TestResolveTargetDiskExplicitRejectsRemovableUSB(t *testing.T) {
 		t.Errorf("显式内置 SATA /dev/sdb 应通过，got dev=%q err=%q", dev, errStr)
 	}
 	// 只有 USB 盘时显式指定也不能绕过。
-	onlyUSB := []diskInfo{{Number: "0", BusType: "USB"}}
+	onlyUSB := []diskInfo{withIdentity(diskInfo{Number: "0", BusType: "USB"}, "USB-SN-0001")}
 	if dev, errStr := resolveTargetDisk("/dev/sda", onlyUSB); dev != "" || errStr == "" {
 		t.Errorf("唯一 USB 盘显式指定应拒绝，got dev=%q err=%q", dev, errStr)
 	}
 	// Bus 非 USB 但 Removable=True（如移动 NVMe）同样拒绝。
 	remNVMe := []diskInfo{
-		{Number: "0", BusType: "NVMe", Removable: true},
-		{Number: "1", BusType: "NVMe"},
+		withIdentity(diskInfo{Number: "0", BusType: "NVMe", Removable: true}, "NVME-SN-0001"),
+		withIdentity(diskInfo{Number: "1", BusType: "NVMe"}, "NVME-SN-0002"),
 	}
 	if dev, errStr := resolveTargetDisk("/dev/nvme0n1", remNVMe); dev != "" || !strings.Contains(errStr, "removable/USB") {
 		t.Errorf("显式 removable NVMe 应拒绝，got dev=%q err=%q", dev, errStr)
@@ -81,7 +94,7 @@ func TestResolveTargetDiskExplicitRejectsRemovableUSB(t *testing.T) {
 }
 
 func TestResolveTargetDiskRAIDNoAutoMap(t *testing.T) {
-	raid := []diskInfo{{Number: "0", BusType: "RAID"}}
+	raid := []diskInfo{withIdentity(diskInfo{Number: "0", BusType: "RAID"}, "RAID-SN-0001")}
 	dev, errStr := resolveTargetDisk("", raid)
 	if dev != "" || !strings.Contains(errStr, "RAID") || !strings.Contains(errStr, "拒绝自动映射") {
 		t.Errorf("RAID 单盘不得自动映射 /dev/sda，got dev=%q err=%q", dev, errStr)
@@ -105,11 +118,11 @@ func TestResolveTargetDiskAutoSingleDisk(t *testing.T) {
 		{diskInfo{Number: "0", BusType: "SATA"}, "/dev/sda", ""},
 		{diskInfo{Number: "0", BusType: "USB", Removable: true}, "", "removable/USB"},
 		{diskInfo{Number: "0", BusType: "SATA", Removable: true}, "", "removable/USB"},
-		{diskInfo{Number: "0", BusType: "Unknown"}, "", "不自动映射"},
+		{diskInfo{Number: "0", BusType: "Unknown"}, "", "无法映射"},
 		{diskInfo{Number: "0", BusType: "Virtual"}, "", "不自动映射"},
 	}
 	for _, c := range cases {
-		dev, errStr := resolveTargetDisk("", []diskInfo{c.disk})
+		dev, errStr := resolveTargetDisk("", []diskInfo{withIdentity(c.disk, "AUTO-SN-0001")})
 		if c.wantErr == "" {
 			if dev != c.wantDev || errStr != "" {
 				t.Errorf("自动选盘 Bus=%s 应得 %s，got dev=%q err=%q", c.disk.BusType, c.wantDev, dev, errStr)
@@ -120,7 +133,7 @@ func TestResolveTargetDiskAutoSingleDisk(t *testing.T) {
 		}
 	}
 	// 多盘未指定仍拒绝，要求显式指定。
-	multi := []diskInfo{{Number: "0", BusType: "NVMe"}, {Number: "1", BusType: "SATA"}}
+	multi := []diskInfo{withIdentity(diskInfo{Number: "0", BusType: "NVMe"}, "NVME-SN-0001"), withIdentity(diskInfo{Number: "1", BusType: "SATA"}, "SATA-SN-0002")}
 	if dev, errStr := resolveTargetDisk("", multi); dev != "" || errStr == "" {
 		t.Errorf("多盘未指定应拒绝，got dev=%q err=%q", dev, errStr)
 	}
@@ -128,21 +141,21 @@ func TestResolveTargetDiskAutoSingleDisk(t *testing.T) {
 
 func TestResolveTargetDiskUnmappableAndBadNumbers(t *testing.T) {
 	// 未知总线无法验证成员关系，显式指定也拒绝。
-	unknown := []diskInfo{{Number: "0", BusType: "Unknown"}}
+	unknown := []diskInfo{withIdentity(diskInfo{Number: "0", BusType: "Unknown"}, "UNK-SN-0001")}
 	if dev, errStr := resolveTargetDisk("/dev/sda", unknown); dev != "" || errStr == "" {
 		t.Errorf("未知总线显式指定应拒绝，got dev=%q err=%q", dev, errStr)
 	}
 	// 编号重复/非数字：映射不可信，fail-closed。
-	dup := []diskInfo{{Number: "0", BusType: "SATA"}, {Number: "0", BusType: "NVMe"}}
+	dup := []diskInfo{withIdentity(diskInfo{Number: "0", BusType: "SATA"}, "SATA-SN-0001"), withIdentity(diskInfo{Number: "0", BusType: "NVMe"}, "NVME-SN-0002")}
 	if dev, errStr := resolveTargetDisk("/dev/sda", dup); dev != "" || !strings.Contains(errStr, "fail-closed") {
 		t.Errorf("重复编号应 fail-closed，got dev=%q err=%q", dev, errStr)
 	}
-	bad := []diskInfo{{Number: "x", BusType: "SATA"}}
+	bad := []diskInfo{withIdentity(diskInfo{Number: "x", BusType: "SATA"}, "SATA-SN-0001")}
 	if dev, errStr := resolveTargetDisk("", bad); dev != "" || !strings.Contains(errStr, "fail-closed") {
 		t.Errorf("非数字编号应 fail-closed，got dev=%q err=%q", dev, errStr)
 	}
 	// 乱序输入按 Disk Number 排序映射。
-	shuffled := []diskInfo{{Number: "1", BusType: "SATA"}, {Number: "0", BusType: "USB", Removable: true}}
+	shuffled := []diskInfo{withIdentity(diskInfo{Number: "1", BusType: "SATA"}, "SATA-SN-0002"), withIdentity(diskInfo{Number: "0", BusType: "USB", Removable: true}, "USB-SN-0001")}
 	if dev, errStr := resolveTargetDisk("/dev/sdb", shuffled); dev != "/dev/sdb" || errStr != "" {
 		t.Errorf("乱序列表 SATA 应映射 /dev/sdb，got dev=%q err=%q", dev, errStr)
 	}
@@ -169,10 +182,10 @@ func TestParseDiskInfosRemovable(t *testing.T) {
 	if !disks[2].Removable {
 		t.Errorf("Removable=unknown 应按 removable 处理: %+v", disks[2])
 	}
-	// 解析结果直接喂 resolveTargetDisk：USB 盘 /dev/sda 拒绝，
-	// SATA（Removable 异常）/dev/sdb 也拒绝，NVMe 可选。
-	if dev, errStr := resolveTargetDisk("/dev/nvme0n1", disks); dev != "/dev/nvme0n1" || errStr != "" {
-		t.Errorf("解析后显式 NVMe 应通过，got dev=%q err=%q", dev, errStr)
+	// 旧格式无型号/序列号身份：解析结果直接喂 resolveTargetDisk
+	// 全部 fail-closed（身份不明），不再只凭 /dev 名放行 NVMe。
+	if dev, errStr := resolveTargetDisk("/dev/nvme0n1", disks); dev != "" || !strings.Contains(errStr, "fail-closed") {
+		t.Errorf("无身份显式 NVMe 应 fail-closed，got dev=%q err=%q", dev, errStr)
 	}
 	for _, req := range []string{"/dev/sda", "/dev/sdb"} {
 		if dev, errStr := resolveTargetDisk(req, disks); dev != "" || errStr == "" {

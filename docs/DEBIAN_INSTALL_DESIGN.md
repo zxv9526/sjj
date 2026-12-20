@@ -1,8 +1,9 @@
 # Windows → Debian 无人值守刷机模块设计方案
 
 > 本文件记录 Debian 安装接口、前置安全校验、无人值守引导和故障救援方案。
-> 现状（2026-12-19）：接口与 staged 骨架已实现，ESP/BCD 引导写入与重启
-> 未实现、未经真机验证；文中涉及引导写入的步骤均为待启用设计，不要当已打通。
+> 现状（2026-12-20）：接口与 staged 骨架已实现，ESP/BCD 引导写入与重启
+> 未实现、未经真机验证，Debian 安装闭环未打通；文中涉及引导写入的步骤
+> 均为待启用设计，不要当已打通。组网令牌按用户决定先保留构建注入写死。
 
 ## 1. 适用前提与红线（任一不满足直接拒绝执行）
 
@@ -88,7 +89,7 @@
 6. **机密边界**：auth key/token 只出现在 preseed 文件（0600）、目标系统 firstboot 脚本（0700）与状态目录文件（0600）中；日志只记动作不记机密与完整下载 URL，接口响应与 `preseed_preview` 打码（见第 2 节）。
 7. **deploy/ 独立版与健康检查**：`deploy/family-nas-firstboot.sh` + `deploy/family-nas-firstboot.service` 是嵌入脚本的独立版（手动/救援补装：`AGENT_URL` 或 `AGENT_BIN_SRC` + `AGENT_SHA256`，`CARRY_DIR`/`PAIRING_TOKEN_FILE` 恢复身份 0600），且比嵌入版多一步：启动后轮询本机 `18080/uistatus` 确认「已连接成功」才写 `.firstboot-done`，超时非零退出重试；`deploy/health-check.sh` 做本机健康检查（不打印令牌）。嵌入版目前启动后即写 done、无健康验证，且 firstboot 单元未设 `TimeoutStartSec`（默认约 90s 会杀掉最长 600s 的下载），两处待整合进 `install_debian.go`（补丁片段见协调报告），整合前不要宣称首启已验证入网。agent 无主动心跳，客服侧靠后端/operator 轮询尾网 8765 `/health`。
 8. **`agent_url` 托管约束**：Linux agent 内嵌组网机密，GitHub Actions artifact 需登录且 30 天过期、不能直链；`agent_url` 必须是同批 `family-nas-agent-linux` 的短时签名 URL（SHA 取同批 `SHA256SUMS.txt`），禁止公开长期托管。签名过期是首启失败的预期故障模式之一，靠第 7 条手动补装兜底。
-9. **NAS 服务未自动部署**：preseed 只建 `/srv/*` 目录，不装 Docker/Samba/Immich；Debian 回连后由客服经远程 `exec` 按 `deploy/` 手动部署，刷机闭环与 NAS 闭环是两段，不要混为一谈。
+9. **NAS 服务未自动部署**：preseed 只建 `/srv/*` 目录，不装 Docker/Samba/Immich；Debian 回连后由客服经远程 `exec` 按 `deploy/` 手动部署（`up.sh` + check-env 门禁，端口默认绑 127.0.0.1、局域网访问设 `BIND_ADDR`；备份/恢复见 `docs/BACKUP_RESTORE.md`，真机演练未做），刷机闭环与 NAS 闭环是两段，不要混为一谈。
 
 ## 4. 失败恢复与 U 盘救援方案
 

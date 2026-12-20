@@ -82,6 +82,12 @@ abstract class AppBase extends Activity {
     protected abstract void trimChatEntries();
     protected static final String PREFS = "family_nas";
     protected static final String KEY_SERVER = "chat_server";
+    // 双地址：同一台小主机的局域网地址与组网(tailnet)地址分别保存，
+    // KEY_SERVER 是当前生效地址；只有经 hostname 验证为同一台时才保留
+    // 备用地址并允许自动回退，避免把令牌发给另一台机器。
+    protected static final String KEY_SERVER_LAN = "chat_server_lan";
+    protected static final String KEY_SERVER_TAILNET = "chat_server_tailnet";
+    protected static final String KEY_SERVER_HOSTNAME = "chat_server_hostname";
     protected static final String KEY_NAME = "chat_name";
     protected static final String KEY_FAMILY_TOKEN = "family_token";
     protected static final String KEY_AGENT_TOKEN = "agent_token";
@@ -188,6 +194,7 @@ abstract class AppBase extends Activity {
     protected TextView statusView;
     protected Button startStopBtn;
     protected EditText serverInput;
+    protected TextView dualAddrView;
     protected EditText nameInput;
     protected EditText tokenInput;
     protected EditText authKeyInput;
@@ -198,6 +205,9 @@ abstract class AppBase extends Activity {
     protected Button discoverBtn;
     protected Button pushAdminBtn;
     protected boolean discovering;
+    // 组网对端自动识别防重叠：同一地址验证中/已处理过就不再重复处理；
+    // hostname 新验证成功时清掉，允许重新识别备用地址
+    protected String autoPickTriedAddr = "";
     protected boolean autoDiscoverTried;
     protected LinearLayout membersList;
     protected long lastMsgId;
@@ -245,18 +255,11 @@ abstract class AppBase extends Activity {
     protected static final int REQ_RECORD_AUDIO = 2;
     protected static final int REQ_PICK_IMAGE = 3;
     protected static final int REQ_PICK_FILE = 4;
-    protected static final int REQ_CALL_PERMS = 5;
+    // 通话开发中：不申请通话权限（无 REQ_CALL_PERMS），见 CallModule
     protected static final long MAX_MEDIA_BYTES = 100L * 1024 * 1024;
     protected AlertDialog callDialog;
-    protected TextView callStatusView;
-    protected long callStartMs;
-    protected boolean callMuted, callSpeaker, callCameraOff;
-    // 本次通话邀请的联系人（多人视频勾选结果；为空表示普通语音/视频通话）
+    // 本次通话预览勾选的联系人（多人视频；为空表示普通语音/视频预览）
     protected final java.util.List<String> callInvitees = new java.util.ArrayList<>();
-    // 申请通话权限期间暂存的通话请求，授权后自动继续发起
-    protected boolean hasPendingCall;
-    protected boolean pendingCallVideo;
-    protected final java.util.List<String> pendingCallInvitees = new java.util.ArrayList<>();
 
     // 家庭页：只显示联系人列表（数据来自小主机 /api/members）
     protected final java.util.List<String> contactNames = new java.util.ArrayList<>();
@@ -307,7 +310,9 @@ abstract class AppBase extends Activity {
     protected final Runnable msgPollRunnable = new Runnable() {
         @Override public void run() {
             pollMessages();
-            handler.postDelayed(this, 3000);
+            // 前台 3 秒；退到后台（进程还活着时）降为 30 秒轮询，
+            // 新消息发系统通知。进程被系统杀掉后无法轮询，不假装能收。
+            handler.postDelayed(this, polling ? 3000 : 30000);
         }
     };
 
@@ -420,6 +425,100 @@ abstract class AppBase extends Activity {
         return s;
     }
 
+    private String storedAddr(String key) {
+        return normalizeServerAddr(
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(key, ""));
+    }
+
+    /** 地址是否组网(tailnet)地址：100.64/10、*.ts.net、MagicDNS 短名。 */
+    protected boolean isTailnetAddr(String addr) {
+        try {
+            String host = new URL(normalizeServerAddr(addr)).getHost();
+            return host != null && isTailnetHost(host)
+                    && !"127.0.0.1".equals(host) && !"localhost".equals(host);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * 当前小主机的候选地址（尝试顺序）：当前生效地址在前，
+     * 已验证为同一台的备用地址（局域网/组网另一个）在后。
+     * 备用地址只在 hostname 验证一致时写入槽位（见 saveServerAddress /
+     * rememberAlternateAddress），未验证的地址不会成为回退目标，
+     * 因此回退请求带令牌也不会发给别的机器。
+     */
+    protected java.util.List<String> serverCandidates() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        String active = serverBase();
+        if (!active.isEmpty()) out.add(active);
+        for (String slot : new String[]{KEY_SERVER_LAN, KEY_SERVER_TAILNET}) {
+            String v = storedAddr(slot);
+            if (!v.isEmpty() && !out.contains(v)) out.add(v);
+        }
+        return out;
+    }
+
+    /** base 是否当前小主机的任一已知地址（双地址切换后旧请求结果仍有效）。 */
+    protected boolean isKnownServerBase(String base) {
+        return base != null && serverCandidates().contains(normalizeServerAddr(base));
+    }
+
+    /**
+     * 回退成功后把生效地址切到能通的那个（同机双地址，不清令牌/聊天），
+     * 后续请求直接走通路，不必每轮先等旧地址超时。
+     */
+    protected void promoteServerAddress(String addr) {
+        String next = normalizeServerAddr(addr);
+        if (next.isEmpty() || next.equals(serverBase())
+                || !isKnownServerBase(next)) return;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_SERVER, next).apply();
+        handler.post(() -> {
+            if (serverInput != null) serverInput.setText(next);
+            updateDualAddrView();
+        });
+    }
+
+    /** 设置页双地址状态行：让用户看得见存了哪两个地址、当前用哪个。 */
+    protected void updateDualAddrView() {
+        if (dualAddrView == null) return;
+        String lan = storedAddr(KEY_SERVER_LAN);
+        String tail = storedAddr(KEY_SERVER_TAILNET);
+        String active = serverBase();
+        if (lan.isEmpty() && tail.isEmpty()) {
+            dualAddrView.setText(active.isEmpty() ? ""
+                    : "当前地址：" + active
+                    + "（自动查找/组网验证到同一台小主机后，会同时保存局域网+组网双地址并自动切换）");
+            return;
+        }
+        StringBuilder b = new StringBuilder("已保存双地址，当前用 ")
+                .append(active.isEmpty() ? "（未选）" : active)
+                .append("，连不上自动切换：");
+        if (!lan.isEmpty()) b.append("\n局域网 ").append(lan);
+        if (!tail.isEmpty()) b.append("\n组网 ").append(tail);
+        dualAddrView.setText(b.toString());
+    }
+
+    /**
+     * 把已验证的备用地址存入对应槽位（不切换当前生效地址、不清令牌）。
+     * 仅当 hostname 与已保存小主机一致时才存；无当前地址时不存
+     * （那种情况走 saveServerAddress 直接设为生效地址）。
+     * 返回是否已保存（或本来就已保存）。
+     */
+    protected boolean rememberAlternateAddress(String raw, String verifiedHostname) {
+        String addr = normalizeServerAddr(raw);
+        String host = verifiedHostname == null ? "" : verifiedHostname.trim();
+        if (addr.isEmpty() || host.isEmpty() || serverBase().isEmpty()) return false;
+        String known = storedAddr(KEY_SERVER_HOSTNAME);
+        if (!host.equals(known)) return false;
+        String slot = isTailnetAddr(addr) ? KEY_SERVER_TAILNET : KEY_SERVER_LAN;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(slot, addr).apply();
+        handler.post(this::updateDualAddrView);
+        return true;
+    }
+
     /** 需要 Keystore 加密存储的键：家庭/配对令牌与 AI Key。 */
     protected static boolean isSecretKey(String k) {
         return KEY_FAMILY_TOKEN.equals(k) || KEY_AGENT_TOKEN.equals(k)
@@ -463,26 +562,62 @@ abstract class AppBase extends Activity {
     }
 
     /**
-     * 保存家庭服务器地址的唯一入口。地址与旧值不同（规范化后比较）时，
-     * 旧主机的 family/agent 令牌必须一并清掉，否则轮询等请求会把旧令牌
-     * 带到新主机；同时清与旧服务器绑定的内存状态（消息游标、联系人列表、
-     * 令牌输入框残留）。名字、AI 设置、ts_control_url 与服务器无关，不清。
-     * 地址相同则只保存、不清任何状态。返回是否清除了旧令牌（需重新加入家庭）。
+     * 保存家庭服务器地址的唯一入口（无 hostname 验证的手动保存等）。
+     * 见带 verifiedHostname 的重载。
      */
     protected boolean saveServerAddress(String raw) {
+        return saveServerAddress(raw, null);
+    }
+
+    /**
+     * 保存家庭服务器地址。
+     * - 地址不变：只保存，不清任何状态（带验证 hostname 时补记 hostname/槽位）。
+     * - 切到已保存的双地址之一，或 verifiedHostname 与已保存小主机一致
+     *   （同一台的局域网/组网另一地址）：只切生效地址并更新对应槽位，
+     *   不清令牌、不清聊天——在家用局域网、出门用组网是同一台机器。
+     * - 换到另一台/未验证的新地址：旧主机的 family/agent 令牌一并清掉
+     *   （否则请求会把旧令牌带到新主机），同时清消息游标/联系人/令牌
+     *   输入框残留与旧双地址槽位。名字、AI 设置、ts_control_url 不清。
+     * 返回是否清除了旧令牌（需重新加入家庭）。
+     */
+    protected boolean saveServerAddress(String raw, String verifiedHostname) {
         String next = normalizeServerAddr(raw);
+        String vhost = verifiedHostname == null ? "" : verifiedHostname.trim();
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         String prev = normalizeServerAddr(p.getString(KEY_SERVER, ""));
-        SharedPreferences.Editor e = p.edit().putString(KEY_SERVER, next);
+        String lan = storedAddr(KEY_SERVER_LAN);
+        String tail = storedAddr(KEY_SERVER_TAILNET);
+        String knownHost = storedAddr(KEY_SERVER_HOSTNAME);
         boolean changed = !next.equals(prev);
+        boolean sameHost = !next.isEmpty() && (!changed || prev.isEmpty()
+                || next.equals(lan) || next.equals(tail)
+                || (!vhost.isEmpty() && vhost.equals(knownHost)));
+        SharedPreferences.Editor e = p.edit().putString(KEY_SERVER, next);
         boolean clearedTokens = false;
-        if (changed) {
+        if (!sameHost) {
             clearedTokens = !pref(KEY_FAMILY_TOKEN).isEmpty()
                     || !pref(KEY_AGENT_TOKEN).isEmpty();
             e.remove(KEY_FAMILY_TOKEN).remove(KEY_AGENT_TOKEN);
+            // 旧主机的备用地址与 hostname 一并作废，防止日后回退到旧机器
+            e.remove(KEY_SERVER_LAN).remove(KEY_SERVER_TAILNET)
+                    .remove(KEY_SERVER_HOSTNAME);
+            lan = tail = "";
+        }
+        if (!next.isEmpty()) {
+            // 当前地址记入对应槽位；同机切换时另一槽位保留作备用
+            e.putString(isTailnetAddr(next)
+                    ? KEY_SERVER_TAILNET : KEY_SERVER_LAN, next);
+        }
+        if (!vhost.isEmpty() && (sameHost || prev.isEmpty() || !changed)) {
+            e.putString(KEY_SERVER_HOSTNAME, vhost);
+        } else if (!sameHost && !vhost.isEmpty()) {
+            // 换到一台已验证的新主机：记下它的 hostname，
+            // 之后它的另一地址（局域网/组网）验证一致即可作备用
+            e.putString(KEY_SERVER_HOSTNAME, vhost);
         }
         e.apply();
-        if (changed) {
+        if (!vhost.isEmpty()) autoPickTriedAddr = "";
+        if (changed && !sameHost) {
             // 旧服务器的游标/气泡/缓存一并清掉，否则新服务器消息会与旧气泡混排、
             // 游标还会跳过新服务器 id 较小的消息
             clearChatState();
@@ -492,6 +627,7 @@ abstract class AppBase extends Activity {
             if (tokenInput != null) tokenInput.setText("");
             renderContacts();
         }
+        updateDualAddrView();
         return clearedTokens;
     }
 
@@ -517,38 +653,138 @@ abstract class AppBase extends Activity {
         if (!at.isEmpty()) c.setRequestProperty("X-Agent-Token", at);
     }
 
+    /**
+     * GET 请求，带双地址回退：url 以当前小主机任一已知地址开头时，
+     * 先试该地址，连接层失败（IOException，如离家后局域网地址不通）
+     * 再试备用地址，成功后把生效地址切过去。HTTP 状态错误（如 401）
+     * 是服务端明确答复，不回退（备用地址同机也会同样报错）。
+     * 只用于 GET；POST 不自动重试，避免重复提交。
+     */
     protected String httpGet(String url) throws Exception {
-        HttpURLConnection c = openConn(url);
-        try {
-            c.setConnectTimeout(8000); c.setReadTimeout(8000);
-            authHeaders(c);
-            int code = c.getResponseCode();
-            java.io.InputStream in = code >= 200 && code < 300
-                    ? c.getInputStream() : c.getErrorStream();
-            String body = in == null ? ""
-                    : new String(readAllBytesCompat(in), StandardCharsets.UTF_8);
-            if (code < 200 || code >= 300) throw new Exception("http " + code);
-            return body;
-        } finally {
-            c.disconnect();
-        }
-    }
-
-    /** 轮询拉取新消息并显示（每 3 秒）。 */
-    protected boolean httpOk(String url) {
-        try {
-            HttpURLConnection c = openConn(url);
+        java.util.List<String> tries = candidateUrls(url);
+        Exception lastIo = null;
+        for (int i = 0; i < tries.size(); i++) {
+            String tryUrl = tries.get(i);
+            HttpURLConnection c = openConn(tryUrl);
             try {
-                c.setConnectTimeout(6000);
-                c.setReadTimeout(6000);
+                // 有备用地址时首选地址连接超时收短，回退不用等满 8 秒
+                c.setConnectTimeout(tries.size() > 1 && i == 0 ? 3500 : 8000);
+                c.setReadTimeout(8000);
                 authHeaders(c);
-                return c.getResponseCode() == 200;
+                int code = c.getResponseCode();
+                java.io.InputStream in = code >= 200 && code < 300
+                        ? c.getInputStream() : c.getErrorStream();
+                String body = in == null ? ""
+                        : new String(readAllBytesCompat(in), StandardCharsets.UTF_8);
+                if (code < 200 || code >= 300) throw new Exception("http " + code);
+                promoteIfAlternate(url, tryUrl);
+                return body;
+            } catch (java.io.IOException e) {
+                lastIo = e; // 连接层失败：试下一个候选地址
             } finally {
                 c.disconnect();
             }
-        } catch (Exception e) {
-            return false;
         }
+        throw lastIo != null ? lastIo : new Exception("http failed");
+    }
+
+    /** url 的候选改写列表：原地址在前，同机备用地址在后（非小主机地址只试原样）。 */
+    private java.util.List<String> candidateUrls(String url) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        out.add(url);
+        for (String base : serverCandidates()) {
+            if (url.equals(base) || url.startsWith(base + "/")) {
+                String suffix = url.substring(base.length());
+                for (String alt : serverCandidates()) {
+                    String u = alt + suffix;
+                    if (!out.contains(u)) out.add(u);
+                }
+                break;
+            }
+        }
+        return out;
+    }
+
+    private void promoteIfAlternate(String origUrl, String usedUrl) {
+        if (origUrl.equals(usedUrl)) return;
+        for (String base : serverCandidates()) {
+            if (usedUrl.equals(base) || usedUrl.startsWith(base + "/")) {
+                promoteServerAddress(base);
+                return;
+            }
+        }
+    }
+
+    /** 探测连接（带双地址回退，任一候选通即算通并切换生效地址）。 */
+    protected boolean httpOk(String url) {
+        for (String tryUrl : candidateUrls(url)) {
+            try {
+                HttpURLConnection c = openConn(tryUrl);
+                try {
+                    c.setConnectTimeout(3500);
+                    c.setReadTimeout(6000);
+                    authHeaders(c);
+                    if (c.getResponseCode() == 200) {
+                        promoteIfAlternate(url, tryUrl);
+                        return true;
+                    }
+                } finally {
+                    c.disconnect();
+                }
+            } catch (Exception ignored) {
+                // 试下一个候选地址
+            }
+        }
+        return false;
+    }
+
+    // ---------- 后台新消息通知 ----------
+    protected static final String MSG_CHANNEL_ID = "messages";
+    protected static final int MSG_NOTIFICATION_ID = 2;
+
+    /** 后台轮询收到家人新消息时发系统通知（前台只用未读角标，不打扰）。 */
+    protected void notifyNewMessages(int count, String lastFrom, String lastText) {
+        if (count <= 0) return;
+        try {
+            android.app.NotificationManager nm =
+                    getSystemService(android.app.NotificationManager.class);
+            if (nm == null) return;
+            if (nm.getNotificationChannel(MSG_CHANNEL_ID) == null) {
+                nm.createNotificationChannel(new android.app.NotificationChannel(
+                        MSG_CHANNEL_ID, "家庭聊天消息",
+                        android.app.NotificationManager.IMPORTANCE_DEFAULT));
+            }
+            Intent open = new Intent(this, MainActivity.class);
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
+                    this, 2, open,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                            | android.app.PendingIntent.FLAG_IMMUTABLE);
+            String title = count > 1
+                    ? "家庭聊天有 " + count + " 条新消息"
+                    : (lastFrom == null || lastFrom.isEmpty()
+                            ? "家庭聊天新消息" : lastFrom);
+            String body = snippet(lastText == null ? "" : lastText);
+            nm.notify(MSG_NOTIFICATION_ID,
+                    new android.app.Notification.Builder(this, MSG_CHANNEL_ID)
+                            .setContentTitle(title)
+                            .setContentText(body)
+                            .setStyle(new android.app.Notification.BigTextStyle()
+                                    .bigText(body))
+                            .setSmallIcon(android.R.drawable.stat_notify_chat)
+                            .setContentIntent(pi)
+                            .setAutoCancel(true)
+                            .build());
+        } catch (Exception ignored) {
+            // 通知权限未授予等情况静默失败，未读角标仍在
+        }
+    }
+
+    protected void cancelMessageNotification() {
+        try {
+            android.app.NotificationManager nm =
+                    getSystemService(android.app.NotificationManager.class);
+            if (nm != null) nm.cancel(MSG_NOTIFICATION_ID);
+        } catch (Exception ignored) { }
     }
 
     protected String snippet(String body) {

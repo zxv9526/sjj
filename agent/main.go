@@ -50,8 +50,11 @@ func displayVersion() string {
 	return version + " (" + v + ")"
 }
 
-// 组网机密构建时注入 exe（buildAuthKey），客户双击自动加入客服组网；
-// ACL 隔离客户节点。管理员选项仍可手动覆盖（调试/换网）。
+// 组网机密构建时注入 exe（buildAuthKey，写死保留现行行为），客户双击
+// 自动加入预置组网；ACL 隔离客户节点。注入存在时，管理员选项保存的
+// 机密不会覆盖内置机密（仅命令行 -authkey / 环境变量 TS_AUTHKEY 可
+// 在启动时指定，见 main 的优先级）；界面文案须如实说明，不得宣称
+// “不提供组网、客户自配生效”。无注入的构建才走客户保存的配置。
 
 var token string
 
@@ -88,6 +91,27 @@ func tokenOK(r *http.Request) bool {
 		}
 	}
 	return true
+}
+
+// handleTailnetHealth 尾网 :8765 探活，指纹最小化：未带正确配对令牌
+// 只回 ok/service（APK 只看状态码、operator 只探活，均兼容）；
+// hostname/os/arch/version/build 只给已鉴权的配对令牌持有者
+// （operator.py 本就带令牌请求，诊断信息不丢）。暂停时仍可探活，
+// 与既有只读状态语义一致；令牌本身的校验规则不变。
+func handleTailnetHealth(w http.ResponseWriter, r *http.Request, hostname string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	out := map[string]any{"ok": true, "service": discoveryServiceName}
+	if tokenOK(r) {
+		out["hostname"] = hostname
+		out["os"] = runtime.GOOS
+		out["arch"] = runtime.GOARCH
+		out["version"] = displayVersion()
+		out["build"] = buildVersion
+	}
+	writeJSON(w, out)
 }
 
 var (
@@ -278,7 +302,7 @@ func main() {
 		}
 		mux := http.NewServeMux()
 		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-			writeJSON(w, map[string]any{"ok": true, "hostname": *hostname, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": displayVersion(), "build": buildVersion})
+			handleTailnetHealth(w, r, *hostname)
 		})
 		mux.HandleFunc("/exec", handleExec)
 		mux.HandleFunc("/download", handleDownload)

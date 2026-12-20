@@ -1,47 +1,70 @@
 # 家庭 NAS 服务部署清单（Debian 上运行）
 #
 # 数据目录（Debian 引导写入未实现前均为手动部署；先运行：sudo bash deploy/init-nas-dirs.sh，
-# 再 cp deploy/.env.example deploy/.env 填强密码、chmod 600 deploy/.env、sh deploy/check-env.sh）：
+# 再 cp deploy/.env.example deploy/.env 填强密码、chmod 600 deploy/.env）：
 #   /srv/nas               NAS 共享文件（Samba 暴露为 \\小主机IP\Data）
 #   /srv/immich/library    Immich 照片库（与 Samba 隔离，避免共享误删系统缩略图/原图）
 #   /srv/immich/postgres   Immich 数据库（严禁放在 Samba 共享目录内）
 #   /srv/chat              预留目录（聊天数据在 agent 状态目录 chat.json）
+#   /srv/backup            备份包目录（deploy/backup.sh 写入，root 700，不进 Samba 共享）
 #
+# 启动方式：sudo bash deploy/up.sh（先跑 check-env 强密码校验再 compose up -d；
+# 加 Immich：sudo bash deploy/up.sh --profile immich up -d）。
+# 即使直接 docker compose up，env-check 一次性服务也会先校验 .env，
+# 弱/默认密码时其余服务因 depends_on 不会启动（--no-deps 绕过属违规操作）。
+#
+# 端口绑定：默认只绑 127.0.0.1（本机可达，局域网不可达）。要让家里电脑/手机
+# 用 Samba/Immich，在 deploy/.env 设 BIND_ADDR=小主机局域网IP（如 192.168.1.10）；
+# 设 0.0.0.0 是绑定所有网卡，check-env 会警告。无论哪种，都不要在路由器上
+# 做端口转发把 139/445/2283 暴露到公网，远程访问走组网。
+#
+# 镜像钉版：下面 tag 均为具体版本，不用 latest。进一步钉 digest 的方法
+# （不要凭记忆编造 digest）：在能联网的机器上 docker pull 对应镜像后
+# docker images --digests 抄录 sha256，再在 deploy/.env 设
+# SAMBA_IMAGE=dockurr/samba@sha256:<抄录值>（VALKEY_IMAGE / IMMICH_DB_IMAGE /
+# IMMICH_SERVER_IMAGE 同理）；check-env 只接受 digest 形式的覆盖。
 # 国内拉镜像慢/失败时，可给 Docker 配国内镜像加速后重试，例如
 # /etc/docker/daemon.json 写入 registry-mirrors（选当时可用的源），
 # 然后 systemctl restart docker；或在有网环境 docker save 导出镜像包，
 # 拷到小主机 docker load 离线导入。
 #
-# 必须先创建同目录 .env 设置密码再启动（NAS_SMB_PASS 与 IMMICH_DB_PASSWORD，
-# 缺失时 compose 直接报错拒绝启动，这是故意的）：
-# 启动基础 NAS：docker compose up -d
-# 同时启用 Immich：docker compose --profile immich up -d
-#
-# 端口暴露：139/445（Samba）与 2283（Immich）绑定所有网卡，局域网内可达；
-# 不要在路由器上做端口转发把它们暴露到公网，远程访问走组网。
+# 备份/恢复：deploy/backup.sh、deploy/restore.sh，说明见 docs/BACKUP_RESTORE.md。
 
 services:
+  # 一次性门禁：校验 deploy/.env 强密码/BIND_ADDR/镜像 digest，失败则
+  # 依赖它的服务不启动。复用 valkey 镜像只为跑 sh，不新增镜像依赖；
+  # deploy 目录只读挂载，脚本不写任何文件。
+  env-check:
+    image: ${VALKEY_IMAGE:-docker.io/valkey/valkey:8-alpine}
+    container_name: family-nas-env-check
+    restart: "no"
+    entrypoint: ["sh", "/deploy/check-env.sh"]
+    volumes: ["./:/deploy:ro"]
+
   samba:
     # 锁定版本，避免 latest 漂移导致行为或权限变化
-    image: dockurr/samba:4.21
+    image: ${SAMBA_IMAGE:-dockurr/samba:4.21}
     container_name: samba
     restart: unless-stopped
+    depends_on:
+      env-check:
+        condition: service_completed_successfully
     environment:
       NAME: "NAS"
       USER: "${NAS_SMB_USER:-nas}"
       PASS: "${NAS_SMB_PASS:?请先在 deploy/.env 设置 NAS_SMB_PASS 强密码}"
       UID: "1000"
       GID: "1000"
-    ports: ["139:139", "445:445"]
+    ports: ["${BIND_ADDR:-127.0.0.1}:139:139", "${BIND_ADDR:-127.0.0.1}:445:445"]
     volumes: ["/srv/nas:/storage"]
 
   # Immich 照片备份（可选，profile 控制，默认不启动；升级前请核对官方 release notes 并同步锁定版本）
   immich-server:
     profiles: ["immich"]
-    image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-v1.132.3}
+    image: ${IMMICH_SERVER_IMAGE:-ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-v1.132.3}}
     container_name: immich-server
     restart: unless-stopped
-    ports: ["2283:2283"]
+    ports: ["${BIND_ADDR:-127.0.0.1}:2283:2283"]
     environment:
       DB_HOSTNAME: immich-db
       DB_USERNAME: postgres
@@ -52,6 +75,8 @@ services:
       - /srv/immich/library:/usr/src/app/upload
       - /etc/localtime:/etc/localtime:ro
     depends_on:
+      env-check:
+        condition: service_completed_successfully
       immich-redis:
         condition: service_healthy
       immich-db:
@@ -59,9 +84,12 @@ services:
 
   immich-redis:
     profiles: ["immich"]
-    image: docker.io/valkey/valkey:8-alpine
+    image: ${VALKEY_IMAGE:-docker.io/valkey/valkey:8-alpine}
     container_name: immich-redis
     restart: unless-stopped
+    depends_on:
+      env-check:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -70,9 +98,12 @@ services:
 
   immich-db:
     profiles: ["immich"]
-    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
+    image: ${IMMICH_DB_IMAGE:-ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0}
     container_name: immich-db
     restart: unless-stopped
+    depends_on:
+      env-check:
+        condition: service_completed_successfully
     environment:
       POSTGRES_PASSWORD: "${IMMICH_DB_PASSWORD:?请先在 deploy/.env 设置 IMMICH_DB_PASSWORD 强密码}"
       POSTGRES_USER: postgres

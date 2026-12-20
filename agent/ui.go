@@ -91,6 +91,24 @@ func checkAdminWarning() {
 	}
 }
 
+// buildInjectedWarning 构建内置机密时的如实说明：保存配置不覆盖内置
+// 机密（现行写死行为保留），界面与接口响应共用同一句，避免误导。
+const buildInjectedWarning = "本程序构建时已内置组网机密，启动后自动加入预置组网；管理员选项保存的机密不会覆盖内置机密。"
+
+// networkingNoticeHTML 管理员选项上方的组网说明，按是否有构建注入
+// 如实二选一：有注入就明说内置优先，无注入才说客户自己注册配置。
+func networkingNoticeHTML() string {
+	if buildAuthKey != "" {
+		return `<p class="tip">` + buildInjectedWarning +
+			`下面保存的机密只会保存在本机，当前不会生效；如需换网，请联系客服更换程序版本。</p>`
+	}
+	return `<p class="tip">组网由你自己注册配置：到 tailscale.com 注册账号，在后台 Settings → Keys 生成 auth key（机密），或粘贴 HC2: 授权码，到下面保存（HC2 多为一次性码，只能用在一台设备）。控制面地址留空用 Tailscale 官方；自建 Headscale 才填 https 地址。机密只保存在本机，不会显示明文。</p>`
+}
+
+// lanPlaintextWarningHTML 局域网明文风险提示：聊天/发现走局域网
+// 明文 HTTP，同网段设备可窃听，绝不能把端口转发到公网。
+const lanPlaintextWarningHTML = `<p class="tip">注意：局域网连接（8766/8768 端口）是明文 HTTP，同一 Wi-Fi/网段的其他设备可能窃听或冒充。请勿把这些端口转发到公网，开放（无密码）Wi-Fi 下慎用；能用组网连接时优先用组网。</p>`
+
 var uiLn net.Listener
 var uiPort = "18080"
 
@@ -239,13 +257,19 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 			map[bool]string{true: "block", false: "none"}[snap.AdminWarning != ""], html.EscapeString(snap.AdminWarning))
 		if snap.NeedActivation {
 			fmt.Fprintf(w, `<p>首次配置码（在手机管理员选项填写）：</p><div class="code">%s</div>`, html.EscapeString(currentSetupCode()))
-			fmt.Fprint(w, `<p>还没配置组网。请先自己注册 Tailscale，在下面管理员选项里填你自己的机密（auth key）。</p>
+			if buildAuthKey != "" {
+				fmt.Fprint(w, `<p>还没连上组网。本程序已内置组网机密，请检查网络后点“重新连接”；仍连不上请联系客服。</p>`)
+			} else {
+				fmt.Fprint(w, `<p>还没配置组网。请先自己注册 Tailscale，在下面管理员选项里填你自己的机密（auth key）。</p>
 <p class="tip">我们不提供组网账号：网络是你自己的，客服只能在你开启远程协助时连接。</p>`)
+			}
+			fmt.Fprint(w, `<p class="tip">首次配置码只填在你自己的手机上，不要发给陌生人。</p>`+lanPlaintextWarningHTML)
 		} else if snap.Token != "" {
 			fmt.Fprintf(w, `<p>把下面的配对码发给客服：</p><div class="code" id="code">%s<br>%s</div>
 <p><button onclick="copyCode(this)">复制配对码</button></p>
 <p class="tip">客服检测完成后，会通过弹窗通知你确认安装。安装会清空硬盘，请提前备份重要文件。<br>请保持这个窗口和程序开着，不要关闭。</p>
 <p class="tip" id="flow">流程：正在连接客服…</p>`, html.EscapeString(snap.Hostname), html.EscapeString(snap.Token))
+			fmt.Fprint(w, lanPlaintextWarningHTML)
 		}
 		fmt.Fprint(w, `<hr style="margin:28px 0;border:0;border-top:1px solid #ddd">
 <p><button id="remoteBtn" onclick="toggleRemote()">暂停远程控制</button></p>
@@ -256,13 +280,13 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 <p class="tip" id="debian"></p>
 <div style="text-align:left">
 <p style="font-weight:bold">管理员选项</p>
-<p class="tip">组网由你自己注册配置：到 tailscale.com 注册账号，在后台 Settings → Keys 生成 auth key（机密），或粘贴 HC2: 授权码，到下面保存（HC2 多为一次性码，只能用在一台设备）。控制面地址留空用 Tailscale 官方；自建 Headscale 才填 https 地址。机密只保存在本机，不会显示明文。</p>
+`+networkingNoticeHTML()+lanPlaintextWarningHTML+`
 <p><input id="authKey" type="password" placeholder="粘贴 Tailscale 机密 tskey-auth-... 或 HC2: 授权码" style="width:100%;padding:12px;border-radius:10px;box-sizing:border-box;font-size:15px"></p>
 <p><input id="controlUrl" placeholder="控制面地址（可留空）https://..." style="width:100%;padding:12px;border-radius:10px;box-sizing:border-box;font-size:15px"></p>
 <p><button onclick="saveAdmin(this)">保存组网配置</button></p>
 <p class="tip" id="adminState"></p>
 <p style="font-weight:bold">客服远程协助</p>
-<p class="tip">开启后，客服凭配对码经你的 Tailscale 网络远程检测硬件、弹窗让你确认、协助安装；关闭后客服无法远程操作（聊天和文件不受影响）。危险操作仍需你在弹窗里勾选确认。随时可关。</p>
+<p class="tip">开启后，客服凭配对码经组网远程检测硬件、弹窗让你确认、协助安装；关闭后客服无法远程操作（聊天和文件不受影响）。危险操作仍需你在弹窗里勾选确认。随时可关。</p>
 <p><button id="assistBtn" onclick="toggleAssist()">关闭远程协助</button></p>
 </div>
 <div style="text-align:left"><p style="font-weight:bold">最近操作记录</p><ul id="ops" style="color:#555;font-size:14px;line-height:1.7;padding-left:20px"></ul></div>`)
@@ -294,7 +318,7 @@ async function saveAdmin(btn){
  btn.disabled=true;
  try{
   const r=await (await fetch('/admin/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auth_key:document.getElementById('authKey').value,control_url:document.getElementById('controlUrl').value})})).json();
-  document.getElementById('adminState').innerText=r.ok?('已保存'+(r.restart_required?'，重启程序后生效':'，正在连接…')):('保存失败：'+(r.error||''));
+  document.getElementById('adminState').innerText=r.ok?('已保存'+(r.warning?('。'+r.warning):(r.restart_required?'，重启程序后生效':'，正在连接…'))):('保存失败：'+(r.error||''));
   if(r.ok) document.getElementById('authKey').value='';
  }catch(e){ document.getElementById('adminState').innerText='保存失败，请先启动程序'; }
  btn.disabled=false;
@@ -604,7 +628,11 @@ poll();
 			return
 		}
 		addOp("管理员更新了组网配置")
-		writeJSON(w, map[string]any{"ok": true, "restart_required": needRestart, "admin": adminStatus()})
+		resp := map[string]any{"ok": true, "restart_required": needRestart, "admin": adminStatus()}
+		if buildAuthKey != "" {
+			resp["warning"] = buildInjectedWarning
+		}
+		writeJSON(w, resp)
 	})
 	mux.HandleFunc("/admin/remote", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -664,17 +692,30 @@ func openBrowser(url string) {
 	}
 }
 
+// adminStatus 组网配置状态（不回显机密明文）：configured 按生效
+// 机密判断（构建内置也算已配置），effective_source 如实区分来源；
+// 内置机密不做打码展示（连首尾片段都不露），保存机密才打码。
 func adminStatus() map[string]any {
 	cfg := currentConfig()
+	source := configSourceOf(buildAuthKey, cfg.AuthKey)
+	mask := maskKey(cfg.AuthKey)
+	if source == "build" {
+		mask = "构建内置机密（不显示）"
+	}
 	return map[string]any{
-		"configured":    cfg.AuthKey != "",
-		"auth_key_mask": maskKey(cfg.AuthKey),
-		"control_url":   cfg.ControlURL,
-		"remote_assist": remoteIsEnabled(),
+		"configured":       source != "none",
+		"saved_configured": cfg.AuthKey != "",
+		"build_injected":   buildAuthKey != "",
+		"effective_source": source,
+		"auth_key_mask":    mask,
+		"control_url":      cfg.ControlURL,
+		"remote_assist":    remoteIsEnabled(),
 	}
 }
 
-// saveAdminConfig 校验并保存客户自己的组网机密；等待配置时唤醒 main 连接。
+// saveAdminConfig 校验并保存管理员填写的组网机密；等待配置时唤醒
+// main 连接。构建内置机密存在时保存仍落盘、但不覆盖内置机密
+// （现行行为），调用方须在响应/界面如实提示（buildInjectedWarning）。
 func saveAdminConfig(input, control string) string {
 	if !validateControlURL(control) {
 		return "控制面地址不正确，应为 https:// 开头或留空"
@@ -685,7 +726,7 @@ func saveAdminConfig(input, control string) string {
 		if cur := currentConfig(); cur.AuthKey != "" && strings.TrimSpace(input) == "" {
 			key, cu = cur.AuthKey, control
 		} else {
-			return "机密不正确，请粘贴你自己 Tailscale 后台生成的 auth key（tskey-auth- 开头）或 HC2: 授权码（确认整串复制完整、未过期）"
+			return "机密不正确，请粘贴 Tailscale 后台生成的 auth key（tskey-auth- 开头）或 HC2: 授权码（确认整串复制完整、未过期）"
 		}
 	}
 	// HC2 码里带的控制面也要校验，不能只校验手填的那个

@@ -85,6 +85,9 @@ public class MainActivity extends AiModule {
         }
         checkChatConnection();
         handler.postDelayed(msgPollRunnable, 1000);
+        // 自启恢复：组网服务此前在运行但进程被杀/开机后没拉起来时，
+        // 打开 App 即自动恢复（用户主动停止过则不恢复，见 AgentService）
+        AgentService.restoreIfWasRunning(this);
     }
 
     // ---------- 基础控件 ----------
@@ -203,7 +206,7 @@ public class MainActivity extends AiModule {
         aiPage.setVisibility(idx == 3 ? View.VISIBLE : View.GONE);
         settingsPage.setVisibility(idx == 4 ? View.VISIBLE : View.GONE);
         currentPage = idx;
-        if (idx == 0) setUnread(0);
+        if (idx == 0) { setUnread(0); cancelMessageNotification(); }
         for (int i = 0; i < navItems.length; i++) {
             boolean sel = i == idx;
             navItems[i].setTextColor(sel ? GREEN : cSub);
@@ -229,6 +232,7 @@ public class MainActivity extends AiModule {
     protected void onResume() {
         super.onResume();
         polling = true;
+        cancelMessageNotification();
         handler.removeCallbacks(poll);
         handler.post(poll);
         handler.removeCallbacks(msgPollRunnable);
@@ -242,7 +246,10 @@ public class MainActivity extends AiModule {
         persistChatCache();
         polling = false;
         handler.removeCallbacks(poll);
-        handler.removeCallbacks(msgPollRunnable); // 后台不轮询，省电
+        // 后台降频轮询（30 秒，见 msgPollRunnable）以便新消息通知；
+        // 进程被系统杀掉后轮询停止，不假装后台必达
+        handler.removeCallbacks(msgPollRunnable);
+        handler.postDelayed(msgPollRunnable, 30000);
         super.onPause();
     }
 

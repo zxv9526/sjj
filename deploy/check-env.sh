@@ -41,4 +41,39 @@ if [ -n "$user" ]; then
     *[!a-z0-9_-]*|[0-9-]*) echo "NAS_SMB_USER 只能用小写字母/数字/下划线/连字符且不以数字或连字符开头" >&2; exit 1 ;;
   esac
 fi
+# 可选键校验：端口绑定地址与镜像覆盖。写错了宁可启动前失败，
+# 也不要静默绑到所有网卡或拉到浮动 tag 的镜像。
+bind_addr="$(get BIND_ADDR)"
+if [ -n "$bind_addr" ]; then
+  # 只接受 IPv4 点分四段（compose 端口绑定语法）；每段 0-255 由 awk 核对
+  printf '%s' "$bind_addr" | grep -Eq '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' \
+    || { echo "BIND_ADDR 必须是 IPv4 地址（如 127.0.0.1 或小主机局域网 IP），当前值不合法" >&2; exit 1; }
+  printf '%s' "$bind_addr" | awk -F. '{ for (i=1;i<=4;i++) if ($i>255) exit 1 }' \
+    || { echo "BIND_ADDR 每段必须在 0-255 之间" >&2; exit 1; }
+  [ "$bind_addr" = "0.0.0.0" ] \
+    && echo "警告：BIND_ADDR=0.0.0.0 表示 Samba/Immich 绑定所有网卡，确认路由器没有端口转发到公网" >&2
+fi
+# 镜像覆盖（*_IMAGE）只许用 digest 钉版（name@sha256:<64位hex>），
+# 不许用浮动 tag 覆盖 compose 里已钉的版本；digest 必须在能联网的
+# 机器上实拉后抄录（docker images --digests），不要凭记忆填写。
+for key in SAMBA_IMAGE VALKEY_IMAGE IMMICH_DB_IMAGE IMMICH_SERVER_IMAGE; do
+  value="$(get "$key")"
+  [ -n "$value" ] || continue
+  case "$value" in
+    *@sha256:*) ;;
+    *) echo "$key 覆盖镜像必须用 digest 钉版（name@sha256:<64位hex>），不要用 tag" >&2; exit 1 ;;
+  esac
+  digest="${value##*@sha256:}"
+  { [ "${#digest}" -eq 64 ] && printf '%s' "$digest" | grep -Eq '^[0-9a-f]{64}$'; } \
+    || { echo "$key 的 sha256 digest 必须是 64 位小写 hex" >&2; exit 1; }
+  case "$value" in
+    *' '*|*'$'*|*'#'*|*'"'*|*"'"*)
+      echo "$key 不能含空格 \$ # 引号" >&2; exit 1 ;;
+  esac
+done
+immich_version="$(get IMMICH_VERSION)"
+if [ -n "$immich_version" ]; then
+  printf '%s' "$immich_version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+    || { echo "IMMICH_VERSION 必须是具体版本（如 v1.132.3），不要用 latest" >&2; exit 1; }
+fi
 echo ".env 密码强度校验通过"

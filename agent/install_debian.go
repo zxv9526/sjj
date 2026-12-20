@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -32,6 +33,38 @@ type diskInfo struct {
 	Removable      bool   `json:"removable"`
 	Size           string `json:"size"`
 	Raw            string `json:"raw"`
+	// 身份字段：型号/序列号/精确容量。Windows 下由
+	// queryWindowsDiskIdentities（Get-Disk + Win32_DiskDrive）
+	// 尽量补齐，或 detect 输出带 Model=/Serial=/SizeBytes= 时解析。
+	// 任一缺失/占位/冲突都视为身份不明，目标盘校验 fail-closed，
+	// 绝不只凭 /dev 名或 Disk Number 认盘。
+	Model            string `json:"model,omitempty"`
+	SerialNumber     string `json:"serial_number,omitempty"`
+	SizeBytes        int64  `json:"size_bytes,omitempty"`
+	LinuxDevice      string `json:"linux_device,omitempty"`
+	IdentityConflict string `json:"identity_conflict,omitempty"`
+}
+
+// diskIdentity 已校验通过的目标盘身份（binding/plan/状态共用）。
+type diskIdentity struct {
+	Model        string `json:"model"`
+	SerialNumber string `json:"serial_number"`
+	SizeBytes    int64  `json:"size_bytes"`
+	BusType      string `json:"bus_type"`
+	LinuxDevice  string `json:"linux_device"`
+	WindowsDisk  string `json:"windows_disk_number"`
+}
+
+// espBCDStatus ESP/BCD 引导写入的真实状态：未实现、未真机验证。
+// staged 只表示安装文件下载校验完成，绝不代表已写引导/已刷机。
+const espBCDStatus = "not_implemented_not_verified_on_real_hardware"
+
+const espBCDNote = "ESP/BCD 引导写入尚未实现、未经真机验证：本次仅下载校验安装文件并暂存（staged），不会写 ESP/BCD、不会重启、不会擦除磁盘；真正整盘擦除发生在后续引导写入启用并重启进入 Debian 安装器时"
+
+// ensureBootWriteBlocked 引导写入硬阻断：真机验证前任何调用都拒绝，
+// 防止后续代码误以为 staged 即可写 ESP/BCD 或重启。
+func ensureBootWriteBlocked() error {
+	return errors.New("ESP/BCD boot write is not implemented and not verified on real hardware; staged only, refusing to write boot entries or reboot")
 }
 
 type debianPrecheckResult struct {
@@ -40,9 +73,15 @@ type debianPrecheckResult struct {
 	BlockingReasons []string        `json:"blocking_reasons"`
 	WiredNICs       []string        `json:"wired_nics,omitempty"`
 	Disks           []diskInfo      `json:"disks,omitempty"`
-	FirmwareNote    string          `json:"firmware_note,omitempty"`
-	Detected        map[string]any  `json:"detected"`
-	RawReport       string          `json:"raw_report,omitempty"`
+	IdentityNote    string          `json:"identity_note,omitempty"`
+	// Ready 只表示可进入 staged 准备；BootReady 恒 false，
+	// ESP/BCD 未实现未真机验证前不允许宣称可刷机/可重启。
+	ReadyForStaged bool           `json:"ready_for_staged"`
+	BootReady      bool           `json:"boot_ready"`
+	ESPBCDStatus   string         `json:"esp_bcd_status"`
+	FirmwareNote   string         `json:"firmware_note,omitempty"`
+	Detected       map[string]any `json:"detected"`
+	RawReport      string         `json:"raw_report,omitempty"`
 }
 
 type debianInstallState struct {
@@ -60,8 +99,19 @@ type debianInstallState struct {
 	Checks          map[string]bool `json:"checks,omitempty"`
 	BlockingReasons []string        `json:"blocking_reasons,omitempty"`
 	TargetDisk      string          `json:"target_disk,omitempty"`
-	Username        string          `json:"username,omitempty"`
-	UpdatedAt       string          `json:"updated_at,omitempty"`
+	// 目标盘身份随状态持久化（型号/序列号/容量/总线），重启后仍可
+	// 核对 staged 对应哪块物理盘；机密（密码/token/auth key）绝不进状态。
+	TargetIdentity   *diskIdentity `json:"target_identity,omitempty"`
+	PlanID           string        `json:"plan_id,omitempty"`
+	BindingSHA256    string        `json:"binding_sha256,omitempty"`
+	DryRun           bool          `json:"dry_run,omitempty"`
+	ESPBCDStatus     string        `json:"esp_bcd_status,omitempty"`
+	BootWriteEnabled bool          `json:"boot_write_enabled"`
+	PreseedExpiresAt string        `json:"preseed_expires_at,omitempty"`
+	PreseedCleanup   string        `json:"preseed_cleanup,omitempty"`
+	Username         string        `json:"username,omitempty"`
+	UpdatedAt        string        `json:"updated_at,omitempty"`
+	UpdatedAtRFC3339 string        `json:"updated_at_rfc3339,omitempty"`
 }
 
 var (
@@ -74,6 +124,11 @@ var (
 	// 持锁，第二个并发安装请求立即拒绝，绝不并发写 preseed/下载
 	// 同一批文件、互相覆盖状态或重复消费 danger 确认。
 	debianInstallMu sync.Mutex
+	// 状态持久化：debianStateDirOverride 仅测试注入；生产用 cfgDir
+	// （状态目录）。debianStateLoaded 保证重启后只从磁盘恢复一次，
+	// 之后以内存为准，避免旧文件覆盖新状态。
+	debianStateDirOverride string
+	debianStateLoaded      bool
 )
 
 func copyDebianState(st debianInstallState) debianInstallState {
@@ -87,32 +142,210 @@ func copyDebianState(st debianInstallState) debianInstallState {
 	if st.BlockingReasons != nil {
 		st.BlockingReasons = append([]string{}, st.BlockingReasons...)
 	}
+	if st.TargetIdentity != nil {
+		id := *st.TargetIdentity
+		st.TargetIdentity = &id
+	}
 	return st
 }
 
+// debianStateDir 状态目录：测试注入 > cfgDir（loadTailscaleConfig
+// 设定的状态目录）> exec 审计目录。都未知时返回空、跳过持久化，
+// 绝不退到 exe 目录乱写（测试/只读安装目录都会被污染）。
+func debianStateDir() string {
+	if debianStateDirOverride != "" {
+		return debianStateDirOverride
+	}
+	if cfgDir != "" {
+		return cfgDir
+	}
+	execAuditMu.Lock()
+	defer execAuditMu.Unlock()
+	if execAuditPath != "" {
+		return filepath.Dir(execAuditPath)
+	}
+	return ""
+}
+
+func debianStatePath() string {
+	dir := debianStateDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "debian-install-state.json")
+}
+
+var debianStateURLRe = regexp.MustCompile(`https?://\S+`)
+
+// sanitizeDebianStateForDisk 落盘前脱敏：状态结构本身不含密码/token/
+// auth key，这里再兜底抹掉 Message 里可能带出的签名下载 URL。
+func sanitizeDebianStateForDisk(st debianInstallState) debianInstallState {
+	st = copyDebianState(st)
+	st.Message = debianStateURLRe.ReplaceAllString(st.Message, "[url]")
+	if len(st.Message) > 500 {
+		st.Message = st.Message[:500]
+	}
+	return st
+}
+
+// writeFileAtomic0600 原子写 0600 文件：临时文件 O_EXCL+0600、
+// fsync、rename、目录 fsync（Windows 跳过目录 fsync，见 syncConfigDir）。
+func writeFileAtomic0600(path string, b []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	_ = os.Chmod(dir, 0o700)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	_ = os.Chmod(path, 0o600)
+	return syncConfigDir(dir)
+}
+
+// persistDebianState 状态落盘到状态目录（0600），重启可读。
+// 只落非机密字段（sanitize 兜底）；失败返回 error 供 staged 响应标注，
+// 不假装已持久化。
+func persistDebianState(st debianInstallState) error {
+	path := debianStatePath()
+	if path == "" {
+		return errors.New("state dir unknown, debian state not persisted")
+	}
+	b, err := json.MarshalIndent(sanitizeDebianStateForDisk(st), "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic0600(path, append(b, '\n'))
+}
+
+var validDebianStates = map[string]bool{
+	"idle": true, "checking": true, "dry_run_ok": true, "downloading": true,
+	"staged": true, "staged_expired": true, "cancelled": true,
+	"blocked": true, "error": true,
+}
+
+// loadPersistedDebianState 从状态目录恢复（重启路径）。文件不存在/
+// 损坏/状态非法返回 false（保持 idle，不编造状态）；恢复到
+// checking/downloading 说明上次 agent 中途退出，改判 error 中断，
+// 绝不假装还在下载或已 staged；staged 时校验 preseed 是否过期/丢失。
+func loadPersistedDebianState() (debianInstallState, bool) {
+	path := debianStatePath()
+	if path == "" {
+		return debianInstallState{}, false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return debianInstallState{}, false
+	}
+	var st debianInstallState
+	if json.Unmarshal(b, &st) != nil || !validDebianStates[st.State] {
+		return debianInstallState{}, false
+	}
+	if st.ESPBCDStatus == "" {
+		st.ESPBCDStatus = espBCDStatus
+	}
+	st.BootWriteEnabled = false
+	switch st.State {
+	case "checking", "downloading":
+		st.State = "error"
+		st.Message = "agent 重启，上次 Debian 安装准备已中断（未写 ESP/BCD、未擦除磁盘）；请重新执行 dry-run 与 danger 确认"
+		st.Percent = 0
+	case "staged":
+		if st.PreseedPath == "" {
+			st.State = "staged_expired"
+			st.Message = "staged 记录缺少 preseed 路径，已失效（未写 ESP/BCD）；请重新准备"
+		} else if expired, _ := preseedExpired(st.PreseedPath, time.Now()); expired {
+			_ = cleanupStagedPreseed(st.WorkDir, "expired-on-restart")
+			st.State = "staged_expired"
+			st.Message = "staged preseed 已过期并已清理（含机密文件已删除，未写 ESP/BCD）；请重新 dry-run 与 danger 确认"
+			st.PreseedPath = ""
+		}
+	}
+	return copyDebianState(st), true
+}
+
+// ensureDebianStateLoadedLocked 调用方须持有 debianMu。内存为 idle
+// 且尚未恢复过时从磁盘恢复一次；状态目录未知时不标记已恢复，
+// 等 cfgDir 就绪后下次再试。
+func ensureDebianStateLoadedLocked() {
+	if debianStateLoaded || debianSt.State != "idle" {
+		return
+	}
+	if debianStatePath() == "" {
+		return
+	}
+	debianStateLoaded = true
+	if st, ok := loadPersistedDebianState(); ok && st.State != "idle" {
+		debianSt = st
+		// 恢复后把中断/过期改判结果写回，保持磁盘与内存一致。
+		_ = persistDebianState(debianSt)
+	}
+}
+
+func stampDebianState(st *debianInstallState) {
+	now := time.Now()
+	st.UpdatedAt = now.Format("15:04:05")
+	st.UpdatedAtRFC3339 = now.Format(time.RFC3339)
+	if st.ESPBCDStatus == "" {
+		st.ESPBCDStatus = espBCDStatus
+	}
+	st.BootWriteEnabled = false
+}
+
 func setDebianState(st debianInstallState) {
-	st.UpdatedAt = time.Now().Format("15:04:05")
+	stampDebianState(&st)
 	debianMu.Lock()
+	debianStateLoaded = true
 	debianSt = copyDebianState(st)
+	snapshot := copyDebianState(debianSt)
 	debianMu.Unlock()
+	// 落盘在锁外做，避免磁盘 IO 堵住状态读取；失败不回滚内存状态，
+	// staged 响应会单独标注 state_persisted。
+	_ = persistDebianState(snapshot)
 }
 
 // setDebianStateGen 代际校验版：旧安装 goroutine 的进度/结果
 // 不得串写到新一次安装的状态上。返回是否写入。
 func setDebianStateGen(gen int64, st debianInstallState) bool {
-	st.UpdatedAt = time.Now().Format("15:04:05")
+	stampDebianState(&st)
 	debianMu.Lock()
-	defer debianMu.Unlock()
 	if debianGen != gen {
+		debianMu.Unlock()
 		return false
 	}
+	debianStateLoaded = true
 	debianSt = copyDebianState(st)
+	snapshot := copyDebianState(debianSt)
+	debianMu.Unlock()
+	_ = persistDebianState(snapshot)
 	return true
 }
 
 func getDebianState() debianInstallState {
 	debianMu.Lock()
 	defer debianMu.Unlock()
+	ensureDebianStateLoadedLocked()
 	return copyDebianState(debianSt)
 }
 
@@ -163,6 +396,9 @@ func isBitLockerSafe(vals []string) bool {
 
 // parseDiskInfos parses detect.go DiskStyle lines, e.g.
 // "0 GPT Bus=NVMe Boot=True Removable=False 512GB".
+// 兼容扩展身份 token（detect 后续可直接输出）：
+// Model=<无空格或 ModelB64=> Serial=/SerialNumber=/SerialB64=
+// SizeBytes=<精确字节>。含空格的型号请用 B64 变体，避免解析歧义。
 func parseDiskInfos(parsed map[string]any) []diskInfo {
 	var out []diskInfo
 	vals, _ := parsed["DiskStyle"].([]string)
@@ -187,35 +423,375 @@ func parseDiskInfos(parsed map[string]any) []diskInfo {
 				// 值不是明确的 false 一律按 removable 处理（fail-closed）：
 				// 检测输出异常时宁可拒绝选盘，也不能把移动盘当内置盘刷。
 				d.Removable = !strings.EqualFold(v, "false")
+			case strings.HasPrefix(low, "modelb64="):
+				if v, err := base64.StdEncoding.DecodeString(tok[len("ModelB64="):]); err == nil {
+					d.Model = strings.TrimSpace(string(v))
+				}
+			case strings.HasPrefix(low, "model="):
+				d.Model = tok[len("Model="):]
+			case strings.HasPrefix(low, "serialb64="):
+				if v, err := base64.StdEncoding.DecodeString(tok[len("SerialB64="):]); err == nil {
+					d.SerialNumber = strings.TrimSpace(string(v))
+				}
+			case strings.HasPrefix(low, "serialnumber="):
+				d.SerialNumber = tok[len("SerialNumber="):]
+			case strings.HasPrefix(low, "serial="):
+				d.SerialNumber = tok[len("Serial="):]
+			case strings.HasPrefix(low, "sizebytes="):
+				if n, err := strconv.ParseInt(tok[len("SizeBytes="):], 10, 64); err == nil && n > 0 {
+					d.SizeBytes = n
+				}
 			case strings.HasSuffix(strings.ToUpper(tok), "GB") || strings.HasSuffix(strings.ToUpper(tok), "TB"):
 				d.Size = tok
 			}
 		}
 		out = append(out, d)
 	}
+	if mapped, mapErr := mapDetectedDisks(out); mapErr == "" {
+		byNumber := map[string]string{}
+		for dev, md := range mapped {
+			byNumber[md.Number] = dev
+		}
+		for i := range out {
+			out[i].LinuxDevice = byNumber[out[i].Number]
+		}
+	}
 	return out
+}
+
+// ---- 目标盘身份绑定 ----
+// 身份 = 型号 + 序列号 + 精确容量 + 总线，缺一/占位/冲突/重复
+// 一律 fail-closed。binding 与 danger plan 绑身份哈希而非仅 /dev 名：
+// 换一块同名设备（拔插/换盘）后旧确认自动失效。
+
+func normalizeDiskModel(m string) string {
+	return strings.ToLower(strings.Join(strings.Fields(m), " "))
+}
+
+// normalizeDiskSerial 序列号规范化：去空白/连字符/下划线并大写，
+// 消除 Windows 不同来源（Get-Disk 带尾随空格等）的格式差异。
+func normalizeDiskSerial(sn string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(sn) {
+		if r == ' ' || r == '\t' || r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.ToUpper(b.String())
+}
+
+func isPlaceholderIdentity(v string) bool {
+	n := normalizeDiskSerial(v)
+	switch n {
+	case "", "UNKNOWN", "NONE", "NA", "NOTSPECIFIED", "DEFAULTSTRING",
+		"TOBEFILLEDBYOEM", "SERIALNUMBER", "0", "0000", "00000000",
+		"000000000000", "FFFFFFFF", "12345678", "123456789":
+		return true
+	}
+	allSame := true
+	for i := 1; i < len(n); i++ {
+		if n[i] != n[0] {
+			allSame = false
+			break
+		}
+	}
+	return allSame && len(n) >= 4
+}
+
+// parseApproxDiskSize 解析 detect 的约数容量（"512GB"/"1TB"，十进制）。
+// 仅作身份容量的兜底与冲突比对，精确容量优先用 SizeBytes。
+func parseApproxDiskSize(size string) int64 {
+	size = strings.ToUpper(strings.TrimSpace(size))
+	for _, suf := range []struct {
+		s string
+		m float64
+	}{{"TB", 1e12}, {"GB", 1e9}, {"MB", 1e6}} {
+		if strings.HasSuffix(size, suf.s) {
+			if f, err := strconv.ParseFloat(strings.TrimSuffix(size, suf.s), 64); err == nil && f > 0 {
+				return int64(f * suf.m)
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+func (d diskInfo) effectiveSizeBytes() int64 {
+	if d.SizeBytes > 0 {
+		return d.SizeBytes
+	}
+	return parseApproxDiskSize(d.Size)
+}
+
+// validateDiskIdentity 返回空串表示身份可信，否则为拒绝原因。
+func validateDiskIdentity(d diskInfo) string {
+	if d.IdentityConflict != "" {
+		return fmt.Sprintf("磁盘 %s 身份来源冲突（%s），拒绝安装（fail-closed）", d.Number, d.IdentityConflict)
+	}
+	if strings.TrimSpace(d.Model) == "" || isPlaceholderIdentity(d.Model) {
+		return fmt.Sprintf("磁盘 %s 未取得可信型号（Model=%q），身份不明拒绝安装（fail-closed）", d.Number, d.Model)
+	}
+	if sn := normalizeDiskSerial(d.SerialNumber); len(sn) < 4 || isPlaceholderIdentity(d.SerialNumber) {
+		return fmt.Sprintf("磁盘 %s 未取得可信序列号（SerialNumber=%q），身份不明拒绝安装（fail-closed）", d.Number, d.SerialNumber)
+	}
+	if d.SizeBytes <= 0 {
+		// 只有 detect 约数（如 512GB）不算精确容量：binding/plan
+		// 展示的字节数必须可信，缺精确值 fail-closed。
+		return fmt.Sprintf("磁盘 %s 未取得精确容量字节数（仅有约数 %q），身份不明拒绝安装（fail-closed）", d.Number, d.Size)
+	}
+	size := d.SizeBytes
+	if size < 8*1000*1000*1000 {
+		return fmt.Sprintf("磁盘 %s 容量 %s 过小，不像是内置系统盘，拒绝安装（fail-closed）", d.Number, formatDiskCapacity(size))
+	}
+	if strings.TrimSpace(d.BusType) == "" || strings.EqualFold(strings.TrimSpace(d.BusType), "Unknown") {
+		return fmt.Sprintf("磁盘 %s 总线类型未知，无法确认 Linux 映射，拒绝安装（fail-closed）", d.Number)
+	}
+	return ""
+}
+
+func (d diskInfo) identity(linuxDevice string) diskIdentity {
+	return diskIdentity{
+		Model:        strings.Join(strings.Fields(d.Model), " "),
+		SerialNumber: strings.TrimSpace(d.SerialNumber),
+		SizeBytes:    d.effectiveSizeBytes(),
+		BusType:      strings.TrimSpace(d.BusType),
+		LinuxDevice:  linuxDevice,
+		WindowsDisk:  d.Number,
+	}
+}
+
+// identityKey 稳定身份键（规范化后），plan.Device 与 binding 用它，
+// 换盘/换容量/换总线都会改变，旧 danger 确认随之失效。
+func (id diskIdentity) identityKey() string {
+	return fmt.Sprintf("disk:v1|serial=%s|model=%s|size_bytes=%d|bus=%s",
+		normalizeDiskSerial(id.SerialNumber), normalizeDiskModel(id.Model),
+		id.SizeBytes, strings.ToUpper(strings.TrimSpace(id.BusType)))
+}
+
+func (id diskIdentity) identityHash() string {
+	sum := sha256.Sum256([]byte(id.identityKey()))
+	return hex.EncodeToString(sum[:])
+}
+
+// expectedDiskIdentity 客服可选传入的期望身份（来自 /check 结果），
+// 传入任一字段就必须与实测一致，不一致（尤其容量）fail-closed。
+type expectedDiskIdentity struct {
+	Model     string
+	Serial    string
+	SizeBytes int64
+}
+
+func (e expectedDiskIdentity) check(id diskIdentity) string {
+	if strings.TrimSpace(e.Model) != "" && normalizeDiskModel(e.Model) != normalizeDiskModel(id.Model) {
+		return fmt.Sprintf("目标盘型号不匹配：期望 %q，实测 %q（%s），拒绝安装（fail-closed）", e.Model, id.Model, id.LinuxDevice)
+	}
+	if strings.TrimSpace(e.Serial) != "" && normalizeDiskSerial(e.Serial) != normalizeDiskSerial(id.SerialNumber) {
+		return fmt.Sprintf("目标盘序列号不匹配：期望 %q，实测 %q（%s），可能已换盘，拒绝安装（fail-closed）", e.Serial, id.SerialNumber, id.LinuxDevice)
+	}
+	if e.SizeBytes > 0 {
+		diff := e.SizeBytes - id.SizeBytes
+		if diff < 0 {
+			diff = -diff
+		}
+		// 容忍厂商标注约数（512GB vs 精确字节）约 1% 误差，
+		// 超出即视为容量不匹配/认错盘。
+		tol := id.SizeBytes / 100
+		if tol < 2*1000*1000*1000 {
+			tol = 2 * 1000 * 1000 * 1000
+		}
+		if diff > tol {
+			return fmt.Sprintf("目标盘容量不匹配：期望 %d 字节，实测 %d 字节（%s），拒绝安装（fail-closed）", e.SizeBytes, id.SizeBytes, id.LinuxDevice)
+		}
+	}
+	return ""
+}
+
+// windowsDiskIdentityScript 在 Windows 上尽量取每块盘的
+// FriendlyName/Model/SerialNumber/Size/BusType（Get-Disk 为主，
+// Win32_DiskDrive 按 Index 补 Model/SerialNumber）。只读查询。
+const windowsDiskIdentityScript = `
+$ErrorActionPreference='SilentlyContinue'
+$byIndex=@{}
+try { Get-CimInstance Win32_DiskDrive | ForEach-Object { $byIndex[[int]$_.Index]=$_ } } catch {}
+$out=@()
+try {
+  Get-Disk | ForEach-Object {
+    $dd=$byIndex[[int]$_.Number]
+    $model="$($_.FriendlyName)"; if($dd -and "$($dd.Model)".Trim()){ $model="$($dd.Model)" }
+    $serial="$($_.SerialNumber)"; if(-not $serial.Trim() -and $dd){ $serial="$($dd.SerialNumber)" }
+    $serialWin32=""; if($dd){ $serialWin32="$($dd.SerialNumber)" }
+    $out += [pscustomobject]@{
+      number="$($_.Number)"; model=$model.Trim(); serial_number=$serial.Trim();
+      serial_win32=$serialWin32.Trim(); size_bytes=[int64]$_.Size;
+      bus_type="$($_.BusType)"; partition_style="$($_.PartitionStyle)";
+      is_boot=[bool]$_.IsBoot; media_type=$(if($dd){"$($dd.MediaType)"}else{""})
+    }
+  }
+} catch {}
+$out | ConvertTo-Json -Compress
+`
+
+type windowsDiskIdentityRow struct {
+	Number         string `json:"number"`
+	Model          string `json:"model"`
+	SerialNumber   string `json:"serial_number"`
+	SerialWin32    string `json:"serial_win32"`
+	SizeBytes      int64  `json:"size_bytes"`
+	BusType        string `json:"bus_type"`
+	PartitionStyle string `json:"partition_style"`
+	IsBoot         bool   `json:"is_boot"`
+	MediaType      string `json:"media_type"`
+}
+
+// parseWindowsDiskIdentityJSON 解析身份查询输出（数组或单对象）。
+func parseWindowsDiskIdentityJSON(b []byte) ([]windowsDiskIdentityRow, error) {
+	b = []byte(strings.TrimSpace(string(b)))
+	if len(b) == 0 || string(b) == "null" {
+		return nil, errors.New("empty disk identity output")
+	}
+	var rows []windowsDiskIdentityRow
+	if err := json.Unmarshal(b, &rows); err == nil {
+		return rows, nil
+	}
+	var one windowsDiskIdentityRow
+	if err := json.Unmarshal(b, &one); err != nil {
+		return nil, err
+	}
+	return []windowsDiskIdentityRow{one}, nil
+}
+
+// queryWindowsDiskIdentities 可替换变量便于测试注入。
+var queryWindowsDiskIdentities = func(ctx context.Context) ([]windowsDiskIdentityRow, error) {
+	if runtime.GOOS != "windows" {
+		return nil, errors.New("disk identity query only on windows")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
+		"[Console]::OutputEncoding=[Text.Encoding]::UTF8; "+windowsDiskIdentityScript)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	return parseWindowsDiskIdentityJSON(out)
+}
+
+// enrichDiskIdentities 把身份查询结果按 Disk Number 合并进 detect
+// 磁盘列表。返回 (合并后列表, 说明, 映射是否不确定)。
+// 数量/编号对不上、序列号两来源冲突、容量与 detect 约数差太多
+// 都标记冲突/不确定，目标校验 fail-closed，绝不猜。
+func enrichDiskIdentities(ctx context.Context, disks []diskInfo) ([]diskInfo, string, bool) {
+	rows, err := queryWindowsDiskIdentities(ctx)
+	if err != nil || len(rows) == 0 {
+		return disks, "未能取得磁盘型号/序列号身份（Get-Disk/Win32_DiskDrive 查询失败），身份不明时拒绝安装（fail-closed）", false
+	}
+	byNumber := map[string]windowsDiskIdentityRow{}
+	for _, r := range rows {
+		if _, dup := byNumber[r.Number]; dup {
+			return disks, fmt.Sprintf("磁盘身份查询出现重复编号 %s，映射不确定，拒绝安装（fail-closed）", r.Number), true
+		}
+		byNumber[r.Number] = r
+	}
+	uncertain := false
+	note := ""
+	if len(rows) != len(disks) {
+		uncertain = true
+		note = fmt.Sprintf("detect 磁盘数 %d 与身份查询磁盘数 %d 不一致，Linux 映射不确定，拒绝安装（fail-closed）", len(disks), len(rows))
+	}
+	out := append([]diskInfo(nil), disks...)
+	for i := range out {
+		r, ok := byNumber[out[i].Number]
+		if !ok {
+			uncertain = true
+			out[i].IdentityConflict = "身份查询中无此 Disk Number"
+			continue
+		}
+		delete(byNumber, out[i].Number)
+		if out[i].Model == "" {
+			out[i].Model = strings.TrimSpace(r.Model)
+		} else if r.Model != "" {
+			a, b := normalizeDiskModel(out[i].Model), normalizeDiskModel(r.Model)
+			if a != b && !strings.Contains(a, b) && !strings.Contains(b, a) {
+				out[i].IdentityConflict = "detect 与身份查询型号不一致"
+			}
+		}
+		serial := strings.TrimSpace(r.SerialNumber)
+		if serial == "" {
+			serial = strings.TrimSpace(r.SerialWin32)
+		}
+		if r.SerialNumber != "" && r.SerialWin32 != "" &&
+			normalizeDiskSerial(r.SerialNumber) != normalizeDiskSerial(r.SerialWin32) &&
+			!isPlaceholderIdentity(r.SerialNumber) && !isPlaceholderIdentity(r.SerialWin32) {
+			out[i].IdentityConflict = "Get-Disk 与 Win32_DiskDrive 序列号不一致"
+		}
+		if out[i].SerialNumber == "" {
+			out[i].SerialNumber = serial
+		} else if serial != "" && normalizeDiskSerial(out[i].SerialNumber) != normalizeDiskSerial(serial) {
+			out[i].IdentityConflict = "detect 与身份查询序列号不一致"
+		}
+		if r.SizeBytes > 0 {
+			if approx := parseApproxDiskSize(out[i].Size); approx > 0 {
+				diff := r.SizeBytes - approx
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff > approx/20+2*1000*1000*1000 {
+					out[i].IdentityConflict = "detect 约数容量与身份查询精确容量差异过大"
+				}
+			}
+			out[i].SizeBytes = r.SizeBytes
+		}
+		if r.BusType != "" && out[i].BusType != "" &&
+			!strings.EqualFold(r.BusType, out[i].BusType) {
+			out[i].IdentityConflict = fmt.Sprintf("总线类型不一致 detect=%s identity=%s", out[i].BusType, r.BusType)
+		}
+		if out[i].BusType == "" {
+			out[i].BusType = r.BusType
+		}
+	}
+	if len(byNumber) > 0 {
+		uncertain = true
+		if note == "" {
+			note = "身份查询存在 detect 未列出的磁盘，Linux 映射不确定，拒绝安装（fail-closed）"
+		}
+	}
+	// 合并后刷新 Linux 设备名展示。
+	if mapped, mapErr := mapDetectedDisks(out); mapErr == "" {
+		byNum := map[string]string{}
+		for dev, md := range mapped {
+			byNum[md.Number] = dev
+		}
+		for i := range out {
+			out[i].LinuxDevice = byNum[out[i].Number]
+		}
+	}
+	return out, note, uncertain
 }
 
 func evaluateDebianPrecheck(ctx context.Context) debianPrecheckResult {
 	checks := map[string]bool{
-		"windows_host":    runtime.GOOS == "windows",
-		"is_admin":        false,
-		"uefi":            false,
-		"secure_boot_off": false,
-		"bitlocker_off":   false,
-		"wired_ethernet":  false,
-		"free_space_ok":   false,
+		"windows_host":        runtime.GOOS == "windows",
+		"is_admin":            false,
+		"uefi":                false,
+		"secure_boot_off":     false,
+		"bitlocker_off":       false,
+		"wired_ethernet":      false,
+		"free_space_ok":       false,
+		"disk_identity_known": false,
 	}
 	var reasons []string
 	if runtime.GOOS != "windows" {
 		reasons = append(reasons, "当前系统不是 Windows，不支持 Windows -> Debian 引导安装")
-		return debianPrecheckResult{Ready: false, Checks: checks, BlockingReasons: reasons, Detected: map[string]any{}}
+		return debianPrecheckResult{Ready: false, Checks: checks, BlockingReasons: reasons, Detected: map[string]any{},
+			ESPBCDStatus: espBCDStatus, BootReady: false}
 	}
 	report, err := runDetect(ctx)
 	parsed := parseDetectReport(report)
 	if err != nil && len(parsed) == 0 {
 		reasons = append(reasons, "硬件检测执行失败: "+err.Error())
-		return debianPrecheckResult{Ready: false, Checks: checks, BlockingReasons: reasons, Detected: parsed, RawReport: report}
+		return debianPrecheckResult{Ready: false, Checks: checks, BlockingReasons: reasons, Detected: parsed, RawReport: report,
+			ESPBCDStatus: espBCDStatus, BootReady: false}
 	}
 
 	if v, ok := parsed["IsAdmin"].(bool); ok && v {
@@ -271,13 +847,52 @@ func evaluateDebianPrecheck(ctx context.Context) debianPrecheckResult {
 		reasons = append(reasons, "系统盘可用空间不足 4GB")
 	}
 
+	// 磁盘身份：detect 只有 DiskStyle 时再查 Get-Disk/Win32_DiskDrive
+	// 补型号/序列号/精确容量；查不到或映射不确定则身份不明，
+	// 安装阶段 fail-closed（check 阶段先明确标注）。
+	disks := parseDiskInfos(parsed)
+	identityNote := ""
+	needEnrich := len(disks) == 0
+	for _, d := range disks {
+		if validateDiskIdentity(d) != "" {
+			needEnrich = true
+			break
+		}
+	}
+	if needEnrich {
+		var uncertain bool
+		disks, identityNote, uncertain = enrichDiskIdentities(ctx, disks)
+		if uncertain && identityNote != "" {
+			reasons = append(reasons, identityNote)
+		}
+	}
+	knownIdentity := 0
+	for _, d := range disks {
+		if validateDiskIdentity(d) == "" && !isRemovableOrUSB(d) {
+			knownIdentity++
+		}
+	}
+	if knownIdentity > 0 {
+		checks["disk_identity_known"] = true
+	} else {
+		reasons = append(reasons, "未取得任何内置磁盘的可信身份（型号/序列号/容量），身份不明拒绝安装（fail-closed）；请查看 disks 列表与 identity_note")
+		if identityNote == "" {
+			identityNote = "无内置盘身份可信；多盘时须显式 target_disk 并核对型号/序列号/容量"
+		}
+	}
+
 	fwNote := "preseed 已启用 non-free-firmware 与 hw-detect/load_firmware；若为新型号 2.5G 网卡（如 RTL8125/I226），需确认对应内核驱动与 firmware-realtek/firmware-misc-nonfree 可用"
+	ready := len(reasons) == 0
 	return debianPrecheckResult{
-		Ready:           len(reasons) == 0,
+		Ready:           ready,
+		ReadyForStaged:  ready,
+		BootReady:       false,
+		ESPBCDStatus:    espBCDStatus,
 		Checks:          checks,
 		BlockingReasons: reasons,
 		WiredNICs:       wiredNICs,
-		Disks:           parseDiskInfos(parsed),
+		Disks:           disks,
+		IdentityNote:    identityNote,
 		FirmwareNote:    fwNote,
 		Detected:        parsed,
 		RawReport:       report,
@@ -304,7 +919,20 @@ func handleDebianStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	writeJSON(w, getDebianState())
+	st := getDebianState()
+	// staged preseed 过期即清理机密文件并改判 staged_expired，
+	// 不让含密码/token 的 preseed 无限期留在磁盘上。
+	if st.State == "staged" && st.WorkDir != "" {
+		if expired, _ := preseedExpired(preseedPathIn(st.WorkDir), time.Now()); expired {
+			_ = cleanupStagedPreseed(st.WorkDir, "expired-or-missing")
+			st.State = "staged_expired"
+			st.Message = "staged preseed 已过期并已清理（含机密文件已删除，未写 ESP/BCD）；请重新 dry-run 与 danger 确认"
+			st.PreseedPath = ""
+			setDebianState(st)
+			st = getDebianState()
+		}
+	}
+	writeJSON(w, st)
 }
 
 func isSafeMirrorHost(h string) bool {
@@ -459,66 +1087,113 @@ func mapDetectedDisks(disks []diskInfo) (map[string]diskInfo, string) {
 	return mapped, ""
 }
 
-// resolveTargetDisk 防刷错盘核心校验（fail-closed）：
+// resolveTargetDisk 防刷错盘核心校验（fail-closed），见
+// resolveTargetDiskWithIdentity。保留旧签名供既有调用/测试，
+// 但同样严格校验身份：身份不明不再放行。
+func resolveTargetDisk(requested string, disks []diskInfo) (string, string) {
+	dev, _, errStr := resolveTargetDiskWithIdentity(requested, disks, expectedDiskIdentity{})
+	return dev, errStr
+}
+
+// resolveTargetDiskWithIdentity 目标盘解析 + 身份绑定校验：
 //   - 磁盘列表为空直接拒绝，显式指定 target_disk 也不能绕过；
 //   - 显式指定的 target_disk 必须精确对应检测列表中的一块盘
 //     （按 mapDetectedDisks 映射），且该盘非 removable/USB；
-//   - 未指定时仅单盘可自动映射，且 Bus=RAID 拒绝自动映射为
-//     /dev/sda（RAID 逻辑盘在 Linux 下的设备名不确定，必须由
-//     客服显式指定并经上述成员校验），removable/USB 单盘拒绝。
-func resolveTargetDisk(requested string, disks []diskInfo) (string, string) {
+//   - 未指定时仅单盘可自动映射，多盘必须显式指定；Bus=RAID 拒绝
+//     自动映射为 /dev/sda，removable/USB 单盘拒绝；
+//   - 任一磁盘总线不可映射（Unknown/Storage Spaces 等）时 Linux
+//     设备名顺序不确定，整体拒绝（它可能占用 sd/nvme 序号）；
+//   - 目标盘身份（型号/序列号/容量/总线）缺失/占位/冲突拒绝；
+//     与另一块盘序列号重复（身份不唯一）拒绝；
+//   - 客服传入期望型号/序列号/容量时必须与实测一致，容量不匹配拒绝。
+func resolveTargetDiskWithIdentity(requested string, disks []diskInfo, expected expectedDiskIdentity) (string, diskIdentity, string) {
 	targetDisk := strings.TrimSpace(requested)
 	if targetDisk != "" && !isSafeTargetDisk(targetDisk) {
-		return "", "invalid_format"
+		return "", diskIdentity{}, "invalid_format"
 	}
 	if len(disks) == 0 {
-		return "", "未检测到任何磁盘（磁盘列表为空），无法确认目标盘，拒绝安装（fail-closed）；请先检查 /detect 结果"
+		return "", diskIdentity{}, "未检测到任何磁盘（磁盘列表为空），无法确认目标盘，拒绝安装（fail-closed）；请先检查 /detect 结果"
 	}
 	mapped, mapErr := mapDetectedDisks(disks)
 	if mapErr != "" {
-		return "", mapErr
+		return "", diskIdentity{}, mapErr
 	}
+	// Linux 映射校验：有不可映射总线的盘时，sd/nvme 序号可能被它
+	// 占用而整体错位，不能只看目标盘本身。
+	mappedNumbers := map[string]bool{}
+	for _, md := range mapped {
+		mappedNumbers[md.Number] = true
+	}
+	for _, d := range disks {
+		if !mappedNumbers[d.Number] {
+			return "", diskIdentity{}, fmt.Sprintf("磁盘 %s 总线类型 (%s) 无法映射为 Linux 设备名，整机设备名顺序不确定，拒绝安装（fail-closed）；请拔掉/移除该设备或改用 U 盘安装", d.Number, d.BusType)
+		}
+	}
+	var selected diskInfo
+	var dev string
 	if targetDisk == "" {
 		if len(disks) > 1 {
-			return "", "检测到多块硬盘，请在 target_disk 明确指定目标盘（如 /dev/nvme0n1 或 /dev/sda）"
+			return "", diskIdentity{}, "检测到多块硬盘，请在 target_disk 明确指定目标盘（如 /dev/nvme0n1 或 /dev/sda），并核对型号/序列号/容量"
 		}
 		d := disks[0]
 		if isRemovableOrUSB(d) {
-			return "", fmt.Sprintf("唯一检测到的磁盘为 removable/USB 设备（Bus=%s Removable=%v），拒绝自动选中，也不能显式指定为目标盘；请拔掉移动设备后重试", d.BusType, d.Removable)
+			return "", diskIdentity{}, fmt.Sprintf("唯一检测到的磁盘为 removable/USB 设备（Bus=%s Removable=%v），拒绝自动选中，也不能显式指定为目标盘；请拔掉移动设备后重试", d.BusType, d.Removable)
 		}
 		bus := strings.ToUpper(strings.TrimSpace(d.BusType))
 		if bus == "RAID" {
-			return "", "唯一检测到的磁盘 Bus=RAID，拒绝自动映射为 /dev/sda（RAID 逻辑盘在 Linux 下设备名不确定）；确认无误后请显式传入 target_disk"
+			return "", diskIdentity{}, "唯一检测到的磁盘 Bus=RAID，拒绝自动映射为 /dev/sda（RAID 逻辑盘在 Linux 下设备名不确定）；确认无误后请显式传入 target_disk"
 		}
 		switch bus {
 		case "NVME", "SATA", "ATA", "SCSI", "SAS", "IDE":
-			for dev, md := range mapped {
+			for mdev, md := range mapped {
 				if md.Number == d.Number {
-					return dev, ""
+					dev, selected = mdev, md
 				}
 			}
-			return "", fmt.Sprintf("无法把检测到的磁盘（Bus=%s）映射为 Linux 设备名，拒绝安装（fail-closed）", d.BusType)
+			if dev == "" {
+				return "", diskIdentity{}, fmt.Sprintf("无法把检测到的磁盘（Bus=%s）映射为 Linux 设备名，拒绝安装（fail-closed）", d.BusType)
+			}
 		default:
-			return "", fmt.Sprintf("磁盘总线类型 (%s) 不自动映射，请在 target_disk 明确指定目标盘", d.BusType)
+			return "", diskIdentity{}, fmt.Sprintf("磁盘总线类型 (%s) 不自动映射，请在 target_disk 明确指定目标盘", d.BusType)
+		}
+	} else {
+		d, ok := mapped[targetDisk]
+		if !ok {
+			known := make([]string, 0, len(mapped))
+			for mdev := range mapped {
+				known = append(known, mdev)
+			}
+			sort.Strings(known)
+			knownStr := strings.Join(known, ", ")
+			if knownStr == "" {
+				knownStr = "无（检测到的磁盘总线均不可映射）"
+			}
+			return "", diskIdentity{}, fmt.Sprintf("target_disk %s 不在检测到的磁盘列表中（检测到可映射设备: %s），拒绝安装（fail-closed）", targetDisk, knownStr)
+		}
+		if isRemovableOrUSB(d) {
+			return "", diskIdentity{}, fmt.Sprintf("target_disk %s 对应 removable/USB 磁盘（Disk %s Bus=%s Removable=%v），拒绝安装；请改选内置盘", targetDisk, d.Number, d.BusType, d.Removable)
+		}
+		dev, selected = targetDisk, d
+	}
+	// 身份校验：型号/序列号/容量/总线缺一不可。
+	if reason := validateDiskIdentity(selected); reason != "" {
+		return "", diskIdentity{}, reason
+	}
+	// 身份唯一性：序列号与另一块盘重复则无法区分物理盘，拒绝。
+	selSerial := normalizeDiskSerial(selected.SerialNumber)
+	for _, d := range disks {
+		if d.Number == selected.Number {
+			continue
+		}
+		if normalizeDiskSerial(d.SerialNumber) == selSerial && selSerial != "" {
+			return "", diskIdentity{}, fmt.Sprintf("目标盘序列号与磁盘 %s 重复，身份不唯一，拒绝安装（fail-closed）", d.Number)
 		}
 	}
-	d, ok := mapped[targetDisk]
-	if !ok {
-		known := make([]string, 0, len(mapped))
-		for dev := range mapped {
-			known = append(known, dev)
-		}
-		sort.Strings(known)
-		knownStr := strings.Join(known, ", ")
-		if knownStr == "" {
-			knownStr = "无（检测到的磁盘总线均不可映射）"
-		}
-		return "", fmt.Sprintf("target_disk %s 不在检测到的磁盘列表中（检测到可映射设备: %s），拒绝安装（fail-closed）", targetDisk, knownStr)
+	id := selected.identity(dev)
+	if reason := expected.check(id); reason != "" {
+		return "", diskIdentity{}, reason
 	}
-	if isRemovableOrUSB(d) {
-		return "", fmt.Sprintf("target_disk %s 对应 removable/USB 磁盘（Disk %s Bus=%s Removable=%v），拒绝安装；请改选内置盘", targetDisk, d.Number, d.BusType, d.Removable)
-	}
-	return targetDisk, ""
+	return dev, id, ""
 }
 
 // debianAgentOptions 描述刷好 Debian 后 agent 的自动回连方式。
@@ -663,7 +1338,12 @@ else
 fi
 touch "$DONE_MARKER"
 chmod 0600 "$DONE_MARKER"
-log "done; family-nas-agent enabled, started and confirmed online"
+# 机密清理：本脚本内含 carry-over 机密的 base64 编码，成功后自删，
+# 不在目标系统长期留存；done 标记保证不会再被单元拉起。
+# 失败路径不删（需重试恢复身份），但文件始终 0700 仅 root 可读。
+log "done; family-nas-agent enabled, started and confirmed online; removing firstboot script (contained carried-over secrets)"
+: > /usr/local/sbin/family-nas-firstboot.sh 2>/dev/null || true
+rm -f /usr/local/sbin/family-nas-firstboot.sh
 `
 	r := strings.NewReplacer(
 		"__AGENT_URL_B64__", b64(opts.URL),
@@ -725,6 +1405,10 @@ func buildDebianPreseed(mirrorHost, username, password, targetDisk string, agent
 		"; in-target chmod 0644 /etc/systemd/system/family-nas-firstboot.service" +
 		"; in-target systemctl enable family-nas-firstboot.service"
 	return fmt.Sprintf(`#_preseed_V1
+# WARNING: this preseed contains secrets (user password and, when
+# carry-over is enabled, pairing token / Tailscale auth key in the
+# base64 firstboot script). Keep 0600 in a 0700 dir, never share or
+# log it, delete it after install or on expiry (see cleanup script).
 d-i debian-installer/language string en
 d-i debian-installer/country string CN
 d-i debian-installer/locale string en_US.UTF-8
@@ -783,6 +1467,9 @@ type debianProgressWriter struct {
 	checks     map[string]bool
 	kernelPath string
 	preseed    string
+	identity   *diskIdentity
+	planID     string
+	expiresAt  string
 }
 
 func (p *debianProgressWriter) Write(b []byte) (int, error) {
@@ -802,19 +1489,22 @@ func (p *debianProgressWriter) Write(b []byte) (int, error) {
 			}
 		}
 		setDebianStateGen(p.gen, debianInstallState{
-			State:       "downloading",
-			File:        p.fileLabel,
-			Downloaded:  p.done,
-			Total:       p.total,
-			Percent:     pct,
-			MirrorHost:  p.mirrorHost,
-			WorkDir:     p.workDir,
-			KernelPath:  p.kernelPath,
-			PreseedPath: p.preseed,
-			Checks:      p.checks,
-			TargetDisk:  p.targetDisk,
-			Username:    p.username,
-			Message:     fmt.Sprintf("正在下载并校验 Debian %s", p.fileLabel),
+			State:            "downloading",
+			File:             p.fileLabel,
+			Downloaded:       p.done,
+			Total:            p.total,
+			Percent:          pct,
+			MirrorHost:       p.mirrorHost,
+			WorkDir:          p.workDir,
+			KernelPath:       p.kernelPath,
+			PreseedPath:      p.preseed,
+			Checks:           p.checks,
+			TargetDisk:       p.targetDisk,
+			TargetIdentity:   p.identity,
+			PlanID:           p.planID,
+			PreseedExpiresAt: p.expiresAt,
+			Username:         p.username,
+			Message:          fmt.Sprintf("正在下载并校验 Debian %s", p.fileLabel),
 		})
 	}
 	return n, err
@@ -908,6 +1598,255 @@ func debianBinding(targetDisk, mirrorHost, kernelURL, kernelSHA, initrdURL, init
 		carryOver, carryIDHash, dryRun, workDir, hex.EncodeToString(preseedSum[:]))
 }
 
+// debianBindingWithIdentity binding 绑目标盘身份哈希而非仅 /dev 名：
+// 同名设备换盘（序列号/型号/容量变化）后 binding 变化，旧确认失效。
+func debianBindingWithIdentity(id diskIdentity, mirrorHost, kernelURL, kernelSHA, initrdURL, initrdSHA, agentURL, agentSHA string, carryOver bool, workDir, maskedPreseed, carryIDHash string) string {
+	// dry_run 不进 binding：dry-run 与正式共用同一结构化 plan，
+	// dry-run 只 peek 不消费，正式才消费（见 handleDebianInstall）。
+	base := debianBinding(id.LinuxDevice, mirrorHost, kernelURL, kernelSHA,
+		initrdURL, initrdSHA, agentURL, agentSHA, carryOver, false,
+		workDir, maskedPreseed, carryIDHash)
+	return base + "|disk_identity_sha256=" + id.identityHash()
+}
+
+// buildDebianDangerPlan 系统生成 canonical 结构化 plan：文案字段
+// 全部来自实测身份与本次参数，客服只能原样推送此 plan（note 作
+// 补充说明）；执行端重算 plan_id 比对，自由文案/改字段一律失效。
+func buildDebianDangerPlan(id diskIdentity, binding, kernelSHA string) *DangerPlan {
+	bindingSum := sha256.Sum256([]byte(binding))
+	return &DangerPlan{
+		Op:            "debian_install",
+		Device:        id.identityKey(),
+		Partition:     "整盘（全部现有分区）",
+		ImageName:     "Debian bookworm netboot（kernel+initrd，staged 下载校验）",
+		ImageSHA:      strings.ToLower(strings.TrimSpace(kernelSHA)),
+		EraseScope:    fmt.Sprintf("整盘擦除 %s（%s，序列号 %s，容量 %s）：全部现有分区、Windows 与个人文件将被删除且无法恢复", id.LinuxDevice, id.Model, id.SerialNumber, formatDiskCapacity(id.SizeBytes)),
+		Reversible:    false,
+		DiskModel:     id.Model,
+		DiskSerial:    id.SerialNumber,
+		DiskSizeBytes: id.SizeBytes,
+		BusType:       id.BusType,
+		LinuxDevice:   id.LinuxDevice,
+		BindingSHA256: hex.EncodeToString(bindingSum[:]),
+		StageNote:     espBCDNote,
+	}
+}
+
+// ---- preseed 机密生命周期 ----
+// staged preseed 含系统密码与（carry-over 时）token/auth key 的
+// base64：0700 目录 + 0600 文件、预览打码、过期自动清理、下载
+// 失败/取消立即清理、staged 时生成清理脚本供完成后手动执行。
+
+const preseedTTL = 2 * time.Hour
+
+func preseedPathIn(workDir string) string {
+	if workDir == "" {
+		return ""
+	}
+	return filepath.Join(workDir, "preseed.cfg")
+}
+
+// preseedExpired 按文件 mtime 判断过期；文件不存在视为已过期/失效。
+func preseedExpired(path string, now time.Time) (bool, time.Time) {
+	if path == "" {
+		return true, time.Time{}
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return true, time.Time{}
+	}
+	expires := st.ModTime().Add(preseedTTL)
+	return now.After(expires), expires
+}
+
+// scrubAndRemoveFile 尽力覆写后删除（SSD 上不保证物理擦除，
+// 主要防误删后随手恢复；权限与过期清理才是主防线）。
+func scrubAndRemoveFile(path string) error {
+	if path == "" {
+		return nil
+	}
+	if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
+		if f, err := os.OpenFile(path, os.O_WRONLY, 0o600); err == nil {
+			zeros := make([]byte, 8192)
+			for written := int64(0); written < st.Size(); {
+				n, werr := f.Write(zeros)
+				if werr != nil || n == 0 {
+					break
+				}
+				written += int64(n)
+			}
+			_ = f.Sync()
+			_ = f.Close()
+		}
+	}
+	err := os.Remove(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
+// cleanupStagedPreseed 清理接口：删除 workDir 内 preseed 及其临时
+// 文件（不删 kernel/initrd）。reason 仅用于调用方记录，不落机密。
+// 路径必须落在 workDir 内，防止误删其他文件。
+func cleanupStagedPreseed(workDir, reason string) error {
+	if workDir == "" {
+		return nil
+	}
+	_ = reason
+	var firstErr error
+	for _, name := range []string{"preseed.cfg", "preseed.cfg.part"} {
+		path := filepath.Join(workDir, name)
+		if filepath.Dir(path) != filepath.Clean(workDir) {
+			continue
+		}
+		if err := scrubAndRemoveFile(path); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	// 清理 writePreseedFile 的临时残留。
+	if tmps, err := filepath.Glob(filepath.Join(workDir, ".preseed-*")); err == nil {
+		for _, tmp := range tmps {
+			_ = scrubAndRemoveFile(tmp)
+		}
+	}
+	return firstErr
+}
+
+// cleanupExpiredPreseed 过期才清理，返回是否已清理。
+func cleanupExpiredPreseed(workDir string, now time.Time) bool {
+	path := preseedPathIn(workDir)
+	if expired, _ := preseedExpired(path, now); expired {
+		if _, err := os.Stat(path); err == nil {
+			_ = cleanupStagedPreseed(workDir, "expired")
+			return true
+		}
+	}
+	return false
+}
+
+// writePreseedFile 原子写 preseed：0700 目录、临时文件 0600、
+// rename 后再 Chmod 0600 兜底；目标是符号链接时先移除不跟随，
+// 防止机密被写到链接指向的其他位置。
+func writePreseedFile(workDir, content string) (string, error) {
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(workDir, 0o700)
+	path := preseedPathIn(workDir)
+	if st, err := os.Lstat(path); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(path); err != nil {
+			return "", err
+		}
+	}
+	tmp, err := os.CreateTemp(workDir, ".preseed-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(path, 0o600)
+	return path, nil
+}
+
+// writePreseedCleanupScript 生成完成后手动清理脚本（PowerShell，
+// Windows 目标机用；不含任何机密，只删同目录 preseed.cfg）。
+func writePreseedCleanupScript(workDir string) (string, error) {
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		return "", err
+	}
+	script := "# Delete the staged preseed (contains secrets) after install completes or expires.\r\n" +
+		"$p = Join-Path $PSScriptRoot 'preseed.cfg'\r\n" +
+		"if (Test-Path $p) { Remove-Item -Force $p; Write-Host 'preseed.cfg deleted' } else { Write-Host 'preseed.cfg already gone' }\r\n"
+	path := filepath.Join(workDir, "cleanup-preseed.ps1")
+	if err := writeFileAtomic0600(path, []byte(script)); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(path, 0o700)
+	return path, nil
+}
+
+func fileSHA256(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", n, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// validateStagedArtifacts staged 校验（可测试）：kernel/initrd 存在
+// 非空且 SHA256 与确认参数一致、preseed 存在未过期且 partman/grub
+// 目标盘与身份设备一致、非 Windows 下 preseed 权限 0600/目录 0700
+// （Windows ACL 无法用 chmod 验证，靠状态目录与管理员账户，明确标注）。
+// 校验通过也只代表 staged，ESP/BCD 仍未实现未真机验证。
+func validateStagedArtifacts(workDir, kernelSHA, initrdSHA string, id diskIdentity, now time.Time) error {
+	if err := ensureBootWriteBlocked(); err == nil {
+		return errors.New("boot write unexpectedly enabled")
+	}
+	for _, f := range []struct{ name, sha string }{
+		{"linux", kernelSHA}, {"initrd.gz", initrdSHA},
+	} {
+		sum, n, err := fileSHA256(filepath.Join(workDir, f.name))
+		if err != nil {
+			return fmt.Errorf("staged %s unreadable: %w", f.name, err)
+		}
+		if n == 0 || sum != strings.ToLower(strings.TrimSpace(f.sha)) {
+			return fmt.Errorf("staged %s sha256 mismatch", f.name)
+		}
+	}
+	preseedPath := preseedPathIn(workDir)
+	b, err := os.ReadFile(preseedPath)
+	if err != nil {
+		return fmt.Errorf("staged preseed unreadable: %w", err)
+	}
+	content := string(b)
+	for _, want := range []string{
+		"d-i partman-auto/disk string " + id.LinuxDevice,
+		"d-i grub-installer/bootdev string " + id.LinuxDevice,
+		"WARNING: this preseed contains secrets",
+	} {
+		if !strings.Contains(content, want) {
+			return fmt.Errorf("staged preseed missing %q", want)
+		}
+	}
+	if expired, _ := preseedExpired(preseedPath, now); expired {
+		return errors.New("staged preseed already expired")
+	}
+	if runtime.GOOS != "windows" {
+		if st, err := os.Stat(preseedPath); err != nil || st.Mode().Perm() != 0o600 {
+			return errors.New("staged preseed permission must be 0600")
+		}
+		if st, err := os.Stat(workDir); err != nil || st.Mode().Perm() != 0o700 {
+			return errors.New("staged work dir permission must be 0700")
+		}
+	}
+	return nil
+}
+
 // POST /install/debian
 // 前置硬校验 + danger 确认校验 + 国内源 preseed 生成与镜像 SHA256 下载校验骨架。
 // 在测试小主机完成实机验证前，不直接写 ESP/BCD 或执行 shutdown 重启。
@@ -948,6 +1887,19 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		// CarryOverConfig 默认 true：把当前 hostname/token/tailscale.json
 		// 带到新系统，agent 以同一 hostname、同一配对令牌回连。
 		CarryOverConfig *bool `json:"carry_over_config"`
+		// 结构化 danger plan 确认：客服原样推送服务端返回的
+		// required_plan，客户确认后从 instruct status 取 ack_nonce，
+		// 连同 instruct_id/plan_id 一起回传。自由文案 danger 不再接受。
+		PlanID   string `json:"plan_id"`
+		AckNonce string `json:"ack_nonce"`
+		// 期望目标盘身份（可选，来自 /check 的 disks）：传入即必须
+		// 与实测一致，型号/序列号/容量任一不匹配 fail-closed。
+		ExpectedDiskModel     string `json:"expected_disk_model"`
+		ExpectedDiskSerial    string `json:"expected_disk_serial"`
+		ExpectedDiskSizeBytes int64  `json:"expected_disk_size_bytes"`
+		// 明确拒绝任何引导写入请求：ESP/BCD 未实现未真机验证。
+		EnableBootWrite bool `json:"enable_boot_write"`
+		WriteESPBCD     bool `json:"write_esp_bcd"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		http.Error(w, "bad request: invalid json", http.StatusBadRequest)
@@ -998,6 +1950,16 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: agent_sha256 requires agent_url", http.StatusBadRequest)
 		return
 	}
+	if req.EnableBootWrite || req.WriteESPBCD {
+		// 不伪装：引导写入未实现未真机验证，请求即明确阻断。
+		writeJSON(w, map[string]any{"ok": false, "state": "blocked",
+			"error": ensureBootWriteBlocked().Error(), "esp_bcd_status": espBCDStatus, "boot_write_enabled": false})
+		return
+	}
+	if req.ExpectedDiskSizeBytes < 0 {
+		http.Error(w, "bad request: expected_disk_size_bytes must be >= 0", http.StatusBadRequest)
+		return
+	}
 	carryOver := req.CarryOverConfig == nil || *req.CarryOverConfig
 	if !guardRemote(w, "准备安装 Debian 系统") {
 		return
@@ -1012,7 +1974,13 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	setDebianState(debianInstallState{State: "checking", MirrorHost: req.MirrorHost, Message: "正在执行安装前置安全校验"})
+	workDir := "debian-install"
+	if exe, err := os.Executable(); err == nil {
+		workDir = filepath.Join(filepath.Dir(exe), "debian-install")
+	}
+	// 新一次准备前先清理过期 staged preseed 机密文件。
+	_ = cleanupExpiredPreseed(workDir, time.Now())
+	setDebianState(debianInstallState{State: "checking", MirrorHost: req.MirrorHost, WorkDir: workDir, DryRun: req.DryRun, Message: "正在执行安装前置安全校验"})
 	pre := evaluateDebianPrecheck(rctx)
 	if !remoteIsEnabled() {
 		setDebianState(debianInstallState{State: "cancelled", MirrorHost: req.MirrorHost, Message: "已由您暂停并取消 Debian 安装准备"})
@@ -1031,7 +1999,9 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetDisk, diskErr := resolveTargetDisk(req.TargetDisk, pre.Disks)
+	targetDisk, targetIdentity, diskErr := resolveTargetDiskWithIdentity(req.TargetDisk, pre.Disks, expectedDiskIdentity{
+		Model: req.ExpectedDiskModel, Serial: req.ExpectedDiskSerial, SizeBytes: req.ExpectedDiskSizeBytes,
+	})
 	if diskErr == "invalid_format" {
 		setDebianState(debianInstallState{State: "blocked", MirrorHost: req.MirrorHost, Checks: pre.Checks, Message: "目标磁盘格式无效"})
 		http.Error(w, "bad request: invalid target_disk (expect whole disk like /dev/nvme0n1 or /dev/sda)", http.StatusBadRequest)
@@ -1045,7 +2015,7 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 			BlockingReasons: []string{diskErr},
 			Message:         diskErr,
 		})
-		writeJSON(w, map[string]any{"ok": false, "state": "blocked", "error": diskErr, "disks": pre.Disks})
+		writeJSON(w, map[string]any{"ok": false, "state": "blocked", "error": diskErr, "disks": pre.Disks, "esp_bcd_status": espBCDStatus, "boot_write_enabled": false})
 		return
 	}
 
@@ -1060,6 +2030,13 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 	// 目录（0600），不进日志、不进响应明文；预览经 maskPreseedPreview
 	// 打码（含 base64 块整段打码）。
 	cfg := currentConfig()
+	// 令牌按用户决定保留构建注入写死且优先于保存配置（与启动/
+	// 重连行为一致）：carry-over 必须带实际生效机密，否则仅内置
+	// 机密时 Debian firstboot 拿不到 auth key 无法回连。只在内存
+	// 覆盖，不写回 tailscale.json。
+	if buildAuthKey != "" {
+		cfg.AuthKey = buildAuthKey
+	}
 	agentOpts := debianAgentOptions{
 		URL:       req.AgentURL,
 		SHA256:    req.AgentSHA256,
@@ -1070,10 +2047,6 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	preseed := buildDebianPreseed(req.MirrorHost, username, password, targetDisk, agentOpts)
 	maskedPreseed := maskPreseedPreview(preseed, password, token, cfg.AuthKey)
-	workDir := "debian-install"
-	if exe, err := os.Executable(); err == nil {
-		workDir = filepath.Join(filepath.Dir(exe), "debian-install")
-	}
 	// danger 绑定全部落盘面：目标盘/镜像/kernel+initrd+agent 下载
 	// URL 与内容哈希/carry_over/dry_run/工作目录/preseed 内容哈希。
 	// 确认后换盘、换下载地址、改 carry_over、换落盘目录都必须
@@ -1085,40 +2058,81 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		sum := sha256.Sum256([]byte(agentOpts.Hostname + "\x00" + token + "\x00" + cfg.AuthKey + "\x00" + cfg.ControlURL))
 		carryIDHash = hex.EncodeToString(sum[:])
 	}
-	binding := debianBinding(targetDisk, req.MirrorHost,
+	binding := debianBindingWithIdentity(targetIdentity, req.MirrorHost,
 		req.KernelURL, req.KernelSHA256, req.InitrdURL, req.InitrdSHA256,
-		req.AgentURL, req.AgentSHA256, carryOver, req.DryRun, workDir, maskedPreseed, carryIDHash)
+		req.AgentURL, req.AgentSHA256, carryOver, workDir, maskedPreseed, carryIDHash)
+	// 系统生成 canonical 结构化 plan：客户看到的型号/序列号/容量/
+	// 擦除范围/阶段说明全部来自实测身份与本次参数。客服自由文案
+	// danger（旧 binding 路径）不能替代，改 plan 任一字段 plan_id
+	// 即变化、确认失效。
+	plan := buildDebianDangerPlan(targetIdentity, binding, req.KernelSHA256)
+	if err := plan.validate(); err != nil {
+		setDebianState(debianInstallState{State: "blocked", MirrorHost: req.MirrorHost, Checks: pre.Checks, TargetDisk: targetDisk, TargetIdentity: &targetIdentity, Message: "结构化 danger plan 生成失败: " + err.Error()})
+		writeJSON(w, map[string]any{"ok": false, "state": "blocked", "error": err.Error()})
+		return
+	}
+	planID := plan.planID()
+	planTitle, planBody, planConfirm := renderPlanText(plan, "")
 	if !remoteIsEnabled() {
 		setDebianState(debianInstallState{State: "cancelled", MirrorHost: req.MirrorHost, Message: "已由您暂停并取消 Debian 安装准备"})
 		writeJSON(w, map[string]any{"ok": false, "state": "cancelled", "error": "remote control paused by customer"})
 		return
 	}
-	if !consumeDangerConfirmation(req.InstructID, binding) {
-		setDebianState(debianInstallState{State: "blocked", MirrorHost: req.MirrorHost, Checks: pre.Checks, TargetDisk: targetDisk, Message: "等待客户在界面确认危险操作（danger 确认未匹配/已过期）"})
-		writeJSON(w, map[string]any{"ok": false, "error": "danger确认与本次安装参数不匹配或已过期/已使用，请按 binding 重新推送确认弹窗", "binding": binding})
+	// dry-run 只 peek 不消费：同一确认可随后用于正式 staged，
+	// 不烧正式确认；正式才 consume（一次性，ack 后 5 分钟内）。
+	confirmed := false
+	if req.PlanID == "" || req.PlanID == planID {
+		if req.DryRun {
+			confirmed = peekPlanConfirmation(req.InstructID, planID, req.AckNonce, plan.Device)
+		} else {
+			confirmed = consumePlanConfirmationForInstruct(req.InstructID, planID, req.AckNonce, plan.Device)
+		}
+	}
+	if !confirmed {
+		setDebianState(debianInstallState{State: "blocked", MirrorHost: req.MirrorHost, Checks: pre.Checks, TargetDisk: targetDisk, TargetIdentity: &targetIdentity, PlanID: planID, DryRun: req.DryRun, Message: "等待客户在界面确认结构化危险操作 plan（未推送/未确认/已过期/参数已变化）"})
+		writeJSON(w, map[string]any{
+			"ok": false, "state": "blocked",
+			"error":   "danger 结构化 plan 确认未匹配或已过期/已使用：请把 required_plan 原样以 {danger:true, plan:required_plan} 推送 /phone/instruct（note 只能作补充说明），客户确认后从 instruct status 取 ack_nonce，再带 instruct_id/plan_id/ack_nonce 重试；dry-run 与正式共用同一 plan，dry-run 不消费确认",
+			"binding": binding, "plan_id": planID, "required_plan": plan,
+			"plan_title": planTitle, "plan_body": planBody, "plan_confirm": planConfirm,
+			"target_disk": targetDisk, "target_disk_identity": targetIdentity,
+			"esp_bcd_status": espBCDStatus, "boot_write_enabled": false,
+			"dry_run_consumes_confirmation": false,
+		})
 		return
 	}
 
 	if req.DryRun {
+		// dry-run 不写 preseed 文件、不下载、不消费确认。
 		setDebianState(debianInstallState{
-			State:      "dry_run_ok",
-			MirrorHost: req.MirrorHost,
-			Message:    "Dry-run 校验通过，未修改磁盘或引导项",
-			Checks:     pre.Checks,
-			TargetDisk: targetDisk,
-			Username:   username,
+			State:          "dry_run_ok",
+			MirrorHost:     req.MirrorHost,
+			WorkDir:        workDir,
+			Message:        "Dry-run 校验通过，未修改磁盘或引导项，未消费 danger 确认；" + espBCDNote,
+			Checks:         pre.Checks,
+			TargetDisk:     targetDisk,
+			TargetIdentity: &targetIdentity,
+			PlanID:         planID,
+			DryRun:         true,
+			Username:       username,
 		})
 		writeJSON(w, map[string]any{
-			"ok":                true,
-			"state":             "dry_run_ok",
-			"precheck":          pre,
-			"preseed_preview":   maskedPreseed,
-			"binding":           binding,
-			"kernel_url":        req.KernelURL,
-			"initrd_url":        req.InitrdURL,
-			"agent_url":         req.AgentURL,
-			"carry_over":        carryOver,
-			"carry_over_config": carryOver,
+			"ok":                            true,
+			"state":                         "dry_run_ok",
+			"precheck":                      pre,
+			"preseed_preview":               maskedPreseed,
+			"binding":                       binding,
+			"plan_id":                       planID,
+			"required_plan":                 plan,
+			"target_disk_identity":          targetIdentity,
+			"esp_bcd_status":                espBCDStatus,
+			"boot_write_enabled":            false,
+			"dry_run_consumes_confirmation": false,
+			"kernel_url":                    req.KernelURL,
+			"initrd_url":                    req.InitrdURL,
+			"agent_url":                     req.AgentURL,
+			"carry_over":                    carryOver,
+			"carry_over_config":             carryOver,
 			// 只回显是否带了组网机密，不回显 auth key/token 明文。
 			"carry_over_has_auth_key": carryOver && cfg.AuthKey != "",
 			"username":                username,
@@ -1133,21 +2147,15 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": false, "state": "cancelled", "error": "remote control paused by customer"})
 		return
 	}
-	// 工作目录含 preseed（机密+系统密码）：0700，且已存在目录也收紧。
-	if err := os.MkdirAll(workDir, 0o700); err != nil {
-		setDebianState(debianInstallState{State: "error", TargetDisk: targetDisk, Username: username, Message: err.Error()})
+	// 工作目录含 preseed（机密+系统密码）：0700 目录 + 0600 文件，
+	// 原子写、不跟随符号链接（writePreseedFile）。
+	preseedPath, err := writePreseedFile(workDir, preseed)
+	if err != nil {
+		setDebianState(debianInstallState{State: "error", TargetDisk: targetDisk, TargetIdentity: &targetIdentity, PlanID: planID, Username: username, Message: err.Error()})
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	_ = os.Chmod(workDir, 0o700)
-	preseedPath := filepath.Join(workDir, "preseed.cfg")
-	// WriteFile 对已存在文件不改权限，写后显式 Chmod 0600 兜底。
-	if err := os.WriteFile(preseedPath, []byte(preseed), 0o600); err != nil {
-		setDebianState(debianInstallState{State: "error", TargetDisk: targetDisk, Username: username, Message: err.Error()})
-		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	_ = os.Chmod(preseedPath, 0o600)
+	_, preseedExpiresAt := preseedExpired(preseedPath, time.Now())
 
 	kernelPath := filepath.Join(workDir, "linux")
 	initrdPath := filepath.Join(workDir, "initrd.gz")
@@ -1177,91 +2185,121 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	handleDownloadErr := func(label string, dlErr error) {
+		// 下载失败/取消立即清理 preseed 机密文件，不留 staged 残留。
+		_ = cleanupStagedPreseed(workDir, "download-failed")
 		debianMu.Lock()
 		reason := debianCancelReason
 		debianMu.Unlock()
 		if reason == "paused" || !remoteIsEnabled() {
 			setDebianState(debianInstallState{
-				State:      "cancelled",
-				MirrorHost: req.MirrorHost,
-				WorkDir:    workDir,
-				TargetDisk: targetDisk,
-				Username:   username,
-				Message:    "已由您暂停并取消安装文件下载",
+				State:          "cancelled",
+				MirrorHost:     req.MirrorHost,
+				WorkDir:        workDir,
+				TargetDisk:     targetDisk,
+				TargetIdentity: &targetIdentity,
+				PlanID:         planID,
+				Username:       username,
+				Message:        "已由您暂停并取消安装文件下载，preseed 机密文件已清理",
 			})
 			addOp("已暂停取消 Debian " + label + " 下载")
 		} else {
 			setDebianState(debianInstallState{
-				State:      "error",
-				MirrorHost: req.MirrorHost,
-				WorkDir:    workDir,
-				TargetDisk: targetDisk,
-				Username:   username,
-				Message:    label + " 下载校验失败: " + dlErr.Error(),
+				State:          "error",
+				MirrorHost:     req.MirrorHost,
+				WorkDir:        workDir,
+				TargetDisk:     targetDisk,
+				TargetIdentity: &targetIdentity,
+				PlanID:         planID,
+				Username:       username,
+				Message:        label + " 下载校验失败，preseed 机密文件已清理: " + dlErr.Error(),
 			})
 		}
 		writeJSON(w, map[string]any{"ok": false, "error": dlErr.Error()})
 	}
 
 	setDebianState(debianInstallState{
-		State:       "downloading",
-		File:        "linux",
-		MirrorHost:  req.MirrorHost,
-		WorkDir:     workDir,
-		PreseedPath: preseedPath,
-		Checks:      pre.Checks,
-		TargetDisk:  targetDisk,
-		Username:    username,
-		Message:     "正在下载并校验 Debian 安装内核",
+		State:            "downloading",
+		File:             "linux",
+		MirrorHost:       req.MirrorHost,
+		WorkDir:          workDir,
+		PreseedPath:      preseedPath,
+		Checks:           pre.Checks,
+		TargetDisk:       targetDisk,
+		TargetIdentity:   &targetIdentity,
+		PlanID:           planID,
+		PreseedExpiresAt: preseedExpiresAt.Format(time.RFC3339),
+		Username:         username,
+		Message:          "正在下载并校验 Debian 安装内核",
 	})
 	if err := downloadVerifiedFile(ctx, req.KernelURL, req.KernelSHA256, kernelPath, &debianProgressWriter{
 		gen: gen, fileLabel: "linux", mirrorHost: req.MirrorHost, workDir: workDir,
 		targetDisk: targetDisk, username: username, checks: pre.Checks, preseed: preseedPath,
+		identity: &targetIdentity, planID: planID, expiresAt: preseedExpiresAt.Format(time.RFC3339),
 	}); err != nil {
 		handleDownloadErr("kernel", err)
 		return
 	}
 
 	setDebianState(debianInstallState{
-		State:       "downloading",
-		File:        "initrd.gz",
-		MirrorHost:  req.MirrorHost,
-		WorkDir:     workDir,
-		KernelPath:  kernelPath,
-		PreseedPath: preseedPath,
-		Checks:      pre.Checks,
-		TargetDisk:  targetDisk,
-		Username:    username,
-		Message:     "正在下载并校验 Debian initrd",
+		State:            "downloading",
+		File:             "initrd.gz",
+		MirrorHost:       req.MirrorHost,
+		WorkDir:          workDir,
+		KernelPath:       kernelPath,
+		PreseedPath:      preseedPath,
+		Checks:           pre.Checks,
+		TargetDisk:       targetDisk,
+		TargetIdentity:   &targetIdentity,
+		PlanID:           planID,
+		PreseedExpiresAt: preseedExpiresAt.Format(time.RFC3339),
+		Username:         username,
+		Message:          "正在下载并校验 Debian initrd",
 	})
 	if err := downloadVerifiedFile(ctx, req.InitrdURL, req.InitrdSHA256, initrdPath, &debianProgressWriter{
 		gen: gen, fileLabel: "initrd.gz", mirrorHost: req.MirrorHost, workDir: workDir,
 		targetDisk: targetDisk, username: username, checks: pre.Checks, kernelPath: kernelPath, preseed: preseedPath,
+		identity: &targetIdentity, planID: planID, expiresAt: preseedExpiresAt.Format(time.RFC3339),
 	}); err != nil {
 		handleDownloadErr("initrd", err)
 		return
 	}
 
 	if !remoteIsEnabled() {
-		setDebianState(debianInstallState{State: "cancelled", MirrorHost: req.MirrorHost, WorkDir: workDir, TargetDisk: targetDisk, Username: username, Message: "已由您暂停，安装文件已下载但未进入 staged"})
+		_ = cleanupStagedPreseed(workDir, "paused-after-download")
+		setDebianState(debianInstallState{State: "cancelled", MirrorHost: req.MirrorHost, WorkDir: workDir, TargetDisk: targetDisk, TargetIdentity: &targetIdentity, PlanID: planID, Username: username, Message: "已由您暂停，安装文件已下载但未进入 staged，preseed 机密文件已清理"})
 		writeJSON(w, map[string]any{"ok": false, "state": "cancelled", "error": "remote control paused by customer"})
 		return
 	}
-	msg := "前置校验、危险确认与内核/initrd SHA256 校验已完成；ESP/BCD 引导写入与重启需在 Windows 测试机实测后启用"
-	setDebianState(debianInstallState{
-		State:       "staged",
-		MirrorHost:  req.MirrorHost,
-		WorkDir:     workDir,
-		KernelPath:  kernelPath,
-		InitrdPath:  initrdPath,
-		PreseedPath: preseedPath,
-		Checks:      pre.Checks,
-		TargetDisk:  targetDisk,
-		Username:    username,
-		Percent:     100,
-		Message:     msg,
-	})
-	addOp("已完成 Debian 安装文件校验（待实机启用引导写入）")
+	// staged 校验：文件哈希/preseed 目标盘/权限/未过期全过才算 staged。
+	if err := validateStagedArtifacts(workDir, req.KernelSHA256, req.InitrdSHA256, targetIdentity, time.Now()); err != nil {
+		_ = cleanupStagedPreseed(workDir, "staged-validation-failed")
+		setDebianState(debianInstallState{State: "error", MirrorHost: req.MirrorHost, WorkDir: workDir, TargetDisk: targetDisk, TargetIdentity: &targetIdentity, PlanID: planID, Username: username, Message: "staged 校验失败，preseed 机密文件已清理: " + err.Error()})
+		writeJSON(w, map[string]any{"ok": false, "state": "error", "error": err.Error(), "esp_bcd_status": espBCDStatus, "boot_write_enabled": false})
+		return
+	}
+	cleanupScript, _ := writePreseedCleanupScript(workDir)
+	msg := "前置校验、结构化 danger 确认与内核/initrd SHA256 校验已完成，安装文件已暂存（staged）；" + espBCDNote
+	stagedState := debianInstallState{
+		State:            "staged",
+		MirrorHost:       req.MirrorHost,
+		WorkDir:          workDir,
+		KernelPath:       kernelPath,
+		InitrdPath:       initrdPath,
+		PreseedPath:      preseedPath,
+		Checks:           pre.Checks,
+		TargetDisk:       targetDisk,
+		TargetIdentity:   &targetIdentity,
+		PlanID:           planID,
+		BindingSHA256:    plan.BindingSHA256,
+		PreseedExpiresAt: preseedExpiresAt.Format(time.RFC3339),
+		PreseedCleanup:   fmt.Sprintf("preseed 含机密，%s 过期自动清理；完成后运行 %s 或调用 cleanupStagedPreseed", preseedExpiresAt.Format(time.RFC3339), cleanupScript),
+		Username:         username,
+		Percent:          100,
+		Message:          msg,
+	}
+	setDebianState(stagedState)
+	statePersisted := persistDebianState(getDebianState()) == nil
+	addOp("已完成 Debian 安装文件校验（staged，ESP/BCD 未实现未真机验证）")
 	writeJSON(w, map[string]any{
 		"ok":                      true,
 		"state":                   "staged",
@@ -1276,6 +2314,14 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		"username":                username,
 		"password":                password,
 		"target_disk":             targetDisk,
+		"target_disk_identity":    targetIdentity,
+		"plan_id":                 planID,
+		"esp_bcd_status":          espBCDStatus,
+		"boot_write_enabled":      false,
+		"preseed_path":            preseedPath,
+		"preseed_expires_at":      preseedExpiresAt.Format(time.RFC3339),
+		"preseed_cleanup_script":  cleanupScript,
+		"state_persisted":         statePersisted,
 		"precheck":                pre,
 	})
 }

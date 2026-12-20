@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
@@ -33,6 +34,55 @@ public class AgentService extends Service {
     public static final String ACTION_STOP = "com.familynas.agent.STOP";
     private static final String CHANNEL_ID = "agent";
     private static final int NOTIFICATION_ID = 1;
+    // 自启恢复标记：用户启动过组网服务且未主动停止时为 true。
+    // 开机/升级广播与打开 App 时据此恢复；主动停止或组件缺失时清除。
+    static final String PREFS = "family_nas";
+    static final String KEY_WAS_RUNNING = "agent_was_running";
+
+    static void setWasRunning(Context ctx, boolean v) {
+        try {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit().putBoolean(KEY_WAS_RUNNING, v).apply();
+        } catch (Exception ignored) { }
+    }
+
+    static boolean wasRunning(Context ctx) {
+        try {
+            return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getBoolean(KEY_WAS_RUNNING, false);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * 此前在运行但现在没跑时尝试恢复（开机广播 / 打开 App 调用）。
+     * 返回是否已发起启动。系统限制前台服务后台启动时（如部分机型
+     * 开机广播不允许拉起 dataSync 前台服务）捕获异常不崩溃，
+     * 用户打开 App 时 onCreate 还会再试一次。
+     */
+    public static boolean restoreIfWasRunning(Context ctx) {
+        if (isRunning() || !wasRunning(ctx)) return false;
+        if (!new File(ctx.getApplicationInfo().nativeLibraryDir,
+                "libnasagent.so").exists()) {
+            setWasRunning(ctx, false);
+            lastError = "缺少本机架构的 agent 组件，请安装完整版 APK";
+            return false;
+        }
+        try {
+            Intent i = new Intent(ctx, AgentService.class);
+            i.setAction(ACTION_START);
+            if (Build.VERSION.SDK_INT >= 26) {
+                ctx.startForegroundService(i);
+            } else {
+                ctx.startService(i);
+            }
+            return true;
+        } catch (Exception e) {
+            lastError = "组网服务自动恢复失败，请打开应用手动启动";
+            return false;
+        }
+    }
 
     private static volatile Process process;
     private static volatile int adoptedPid;
@@ -65,6 +115,7 @@ public class AgentService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stopping = true;
+            setWasRunning(this, false); // 用户主动停止：开机/App 打开不再自启
             stopAgent();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
@@ -76,9 +127,13 @@ public class AgentService extends Service {
                 "家庭 NAS 助手运行中",
                 "保持运行，客服才能远程检测。点此打开界面。", true));
         if (!startAgent()) {
+            // 启动即失败（如缺组件）：清自启标记，避免每次开机反复失败；
+            // 运行中意外退出走 watcher 的 failAndStop，标记保留待恢复
+            setWasRunning(this, false);
             failAndStop();
             return START_NOT_STICKY;
         }
+        setWasRunning(this, true);
         return START_STICKY;
     }
 

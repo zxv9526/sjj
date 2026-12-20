@@ -248,13 +248,13 @@ abstract class FilesModule extends FamilyModule {
                 JSONObject o = new JSONObject(body);
                 handler.post(() -> {
                     filesLoading = false;
-                    if (!expectedBase.equals(serverBase())) return;
+                    if (!isKnownServerBase(expectedBase)) return;
                     renderFilesList(o);
                 });
             } catch (Exception e) {
                 handler.post(() -> {
                     filesLoading = false;
-                    if (!expectedBase.equals(serverBase())) return;
+                    if (!isKnownServerBase(expectedBase)) return;
                     filesStorageView.setText("连不上小主机：" + base);
                     filesStorageView.setTextColor(cDanger);
                     filesCapView.setText("请确认小主机开机、手机与小主机在同一 WiFi，"
@@ -342,7 +342,7 @@ abstract class FilesModule extends FamilyModule {
                 org.json.JSONArray arr = o.optJSONArray("entries");
                 handler.post(() -> {
                     if (filesRecentView == null || !filesPath.isEmpty()
-                            || !base.equals(serverBase())) return;
+                            || !isKnownServerBase(base)) return;
                     filesRecentView.removeAllViews();
                     if (arr == null || arr.length() == 0) {
                         filesRecentView.addView(emptyRow("暂无文件，上传后会显示在这里。"));
@@ -372,7 +372,7 @@ abstract class FilesModule extends FamilyModule {
                         + URLEncoder.encode(q, "UTF-8")));
                 org.json.JSONArray arr = o.optJSONArray("entries");
                 handler.post(() -> {
-                    if (!base.equals(serverBase())) return;
+                    if (!isKnownServerBase(base)) return;
                     filesSearchMode = true;
                     filesPathView.setText("搜索：“" + q + "”");
                     filesBackBtn.setVisibility(View.VISIBLE);

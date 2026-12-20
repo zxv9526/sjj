@@ -17,6 +17,17 @@ import (
 // fingerprint 匹配、journal 与救援计划。
 
 func setDetectSnapshot(snap detectSnapshot) {
+	// 测试便利：未显式给的机型/版本/槽位补齐全值，专门测字段缺失
+	// 的用例直接写 lastDetect，不走这里。
+	if snap.Model == "" {
+		snap.Model = "Pixel 7"
+	}
+	if snap.Version == "" {
+		snap.Version = "1234567"
+	}
+	if !snap.SlotKnown {
+		snap.Slot, snap.SlotKnown, snap.ABUpdate = "a", true, true
+	}
 	backupBindMu.Lock()
 	lastDetect = snap
 	backupBindMu.Unlock()

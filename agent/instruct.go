@@ -52,8 +52,16 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 	if !guardRemote(w, "推送弹窗："+req.Title) {
 		return
 	}
+	if req.Plan != nil && !req.Danger {
+		// 结构化 plan 只用于 danger 确认；非 danger 推送带 plan 会让
+		// 客户以为已确认危险操作、执行端却不认，直接拒绝。
+		http.Error(w, "bad request: plan requires danger=true", http.StatusBadRequest)
+		return
+	}
 	deprecated := false
 	if req.Danger && req.Plan != nil {
+		// 系统模板文案完全覆盖客服传入的 title/body/confirm：
+		// 自由文案只能经 note 作一行补充说明，不能替代结构化 plan。
 		if err := req.Plan.validate(); err != nil {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
@@ -193,6 +201,8 @@ func instructStatusFields() map[string]any {
 	}
 	return map[string]any{
 		"id": instructID, "acked": instructAckedLocked(now),
+		"title": instructTitle, "body": instructBody, "confirm": instructConfirm,
+		"plan":   instructPlan,
 		"danger": instructDanger, "consumed": instructConsumed,
 		"expired": instructExpiredLocked(now), "binding": instructBinding,
 		"rejected": instructRejected, "rejected_at": rejectedAt,
@@ -208,8 +218,21 @@ func revokeDangerOnPause() {
 	defer instructMu.Unlock()
 	if instructDanger && instructAcked && !instructConsumed {
 		instructAcked = false
+		instructAckNonce = ""
 		instructAckedAt = time.Time{}
 		instructRejected = true
 		instructRejectedAt = time.Now()
 	}
+}
+
+// instructIDCurrent 调用方须持有 instructMu（plan.go 校验用）。
+func instructIDCurrent() int { return instructID }
+
+// peekDangerConfirmation 只校验不消费（旧 binding 路径的 dry-run 用；
+// Debian 正式路径已改走结构化 plan，见 install_debian.go）。
+func peekDangerConfirmation(id int, binding string) bool {
+	instructMu.Lock()
+	defer instructMu.Unlock()
+	return id > 0 && id == instructID && instructDanger && !instructRejected &&
+		binding != "" && binding == instructBinding && instructAckedLocked(time.Now())
 }

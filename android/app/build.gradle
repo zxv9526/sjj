@@ -1,8 +1,109 @@
 plugins { id 'com.android.application' }
+
+// ---- 版本号：CI 注入递增，本地有合理默认 ----
+// 优先级：环境变量 > Gradle property（-PVERSION_CODE=... / gradle.properties）> 默认。
+//   VERSION_CODE / VERSION_NAME（也认 ANDROID_VERSION_CODE / ANDROID_VERSION_NAME）
+// 未注入时：GitHub Actions 用 1000+GITHUB_RUN_NUMBER（随构建单调递增，
+// 高于历史写死的 1，可覆盖安装）；本地默认 1 / '1.0'。
+// CI 若显式注入 VERSION_CODE，必须保证单调递增且 > 已发布值，否则无法覆盖安装。
+def injected = { List<String> names ->
+    for (String n : names) {
+        String v = System.getenv(n)
+        if (v != null && !v.trim().isEmpty()) return v.trim()
+        Object p = project.findProperty(n)
+        if (p != null && !p.toString().trim().isEmpty()) return p.toString().trim()
+    }
+    return null
+}
+def parseVersionCode = { String raw, String source ->
+    try {
+        long v = Long.parseLong(raw)
+        if (v < 1 || v > 2100000000L) throw new NumberFormatException('range')
+        return (int) v
+    } catch (Exception e) {
+        throw new GradleException(
+            "${source}='${raw}' 不是合法 versionCode（须为 1..2100000000 的整数）")
+    }
+}
+String injectedCode = injected(['VERSION_CODE', 'ANDROID_VERSION_CODE'])
+int appVersionCode
+if (injectedCode != null) {
+    appVersionCode = parseVersionCode(injectedCode, 'VERSION_CODE')
+} else if (System.getenv('GITHUB_RUN_NUMBER') != null) {
+    appVersionCode = 1000 + parseVersionCode(
+            System.getenv('GITHUB_RUN_NUMBER'), 'GITHUB_RUN_NUMBER')
+} else {
+    appVersionCode = 1
+}
+String appVersionName = injected(['VERSION_NAME', 'ANDROID_VERSION_NAME'])
+        ?: (appVersionCode > 1 ? "1.0.${appVersionCode}" : '1.0')
+
+// ---- Release 签名：条件接入，绝不生成假签名 ----
+// 全部齐全（env 或同名 property）才配置 release signingConfig：
+//   ANDROID_KEYSTORE_PATH      keystore 文件路径（CI 从 secret 解码落盘后指向它）
+//   ANDROID_KEYSTORE_PASSWORD  keystore 密码
+//   ANDROID_KEY_ALIAS          密钥别名
+//   ANDROID_KEY_PASSWORD       密钥密码（缺省时回退用 keystore 密码，常见单密码 keystore）
+// 也认无前缀的 KEYSTORE_PATH / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD。
+// 缺任一项或 keystore 文件不存在时：assembleRelease/bundleRelease 等 release
+// 打包任务在执行前明确失败并列出缺什么（见下方 taskGraph 检查），不会产出
+// debug 签名或未签名 APK 冒充正式包；assembleDebug 不受影响，照常构建。
+String ksPath = injected(['ANDROID_KEYSTORE_PATH', 'KEYSTORE_PATH'])
+String ksPassword = injected(['ANDROID_KEYSTORE_PASSWORD', 'KEYSTORE_PASSWORD'])
+String keyAliasValue = injected(['ANDROID_KEY_ALIAS', 'KEY_ALIAS'])
+String keyPasswordValue = injected(['ANDROID_KEY_PASSWORD', 'KEY_PASSWORD']) ?: ksPassword
+List<String> missingSigning = []
+if (ksPath == null) missingSigning << 'ANDROID_KEYSTORE_PATH'
+else if (!file(ksPath).isFile()) missingSigning << "ANDROID_KEYSTORE_PATH 指向的文件不存在: ${ksPath}"
+if (ksPassword == null) missingSigning << 'ANDROID_KEYSTORE_PASSWORD'
+if (keyAliasValue == null) missingSigning << 'ANDROID_KEY_ALIAS'
+if (keyPasswordValue == null) missingSigning << 'ANDROID_KEY_PASSWORD'
+boolean releaseSigningReady = missingSigning.isEmpty()
+
 android {
   namespace 'com.familynas.agent'
   compileSdk 34
-  defaultConfig { applicationId 'com.familynas.agent'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+  defaultConfig {
+    applicationId 'com.familynas.agent'
+    minSdk 26
+    targetSdk 34
+    versionCode appVersionCode
+    versionName appVersionName
+  }
+  signingConfigs {
+    if (releaseSigningReady) {
+      release {
+        storeFile file(ksPath)
+        storePassword ksPassword
+        keyAlias keyAliasValue
+        keyPassword keyPasswordValue
+      }
+    }
+  }
+  buildTypes {
+    release {
+      // 只有真签名齐全才绑 signingConfig；缺 secret 时不绑任何签名，
+      // 并由下方检查让 release 打包任务直接失败，杜绝假签名产物。
+      if (releaseSigningReady) {
+        signingConfig signingConfigs.release
+      }
+    }
+  }
   // libnasagent.so 必须解压到 nativeLibraryDir 才能 exec 启动，禁止压缩/免解压打包
   packaging { jniLibs { useLegacyPackaging true } }
+}
+
+if (!releaseSigningReady) {
+  gradle.taskGraph.whenReady { graph ->
+    def releasePackaging = graph.allTasks.findAll { t ->
+      t.name ==~ /(?i)(assemble|bundle|package|sign).*release.*/ &&
+          !(t.name ==~ /(?i).*test.*/)
+    }
+    if (!releasePackaging.isEmpty()) {
+      throw new GradleException(
+          'Release 签名未配置，拒绝打包（不会用 debug/假签名冒充正式包）。' +
+          '缺少: ' + missingSigning.join(', ') +
+          '。请在 CI secret 中配置后以环境变量注入；本地调试请用 assembleDebug。')
+    }
+  }
 }

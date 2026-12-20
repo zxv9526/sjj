@@ -97,7 +97,7 @@ abstract class FamilyModule extends ChatModule {
                 }
                 handler.post(() -> {
                     loadingMembers = false;
-                    if (!base.equals(serverBase())) return;
+                    if (!isKnownServerBase(base)) return;
                     contactNames.clear();
                     contactNames.addAll(names);
                     contactDescs.clear();
@@ -108,7 +108,7 @@ abstract class FamilyModule extends ChatModule {
             } catch (Exception e) {
                 handler.post(() -> {
                     loadingMembers = false;
-                    if (!base.equals(serverBase())) return;
+                    if (!isKnownServerBase(base)) return;
                     if (contactNames.isEmpty())
                         contactsEmptyDesc = "连不上小主机，确认开机后重新进入本页";
                     renderContacts();
@@ -168,7 +168,7 @@ abstract class FamilyModule extends ChatModule {
                 if (ft.isEmpty()) throw new Exception("empty family_token");
                 handler.post(() -> {
                     // 加入途中服务器被切换：令牌属于旧服务器，不能存到新服务器名下
-                    if (!base.equals(serverBase())) {
+                    if (!isKnownServerBase(base)) {
                         Toast.makeText(this, "服务器已切换，请重新加入家庭",
                                 Toast.LENGTH_LONG).show();
                         return;

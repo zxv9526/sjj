@@ -382,7 +382,7 @@ abstract class MediaModule extends AppBase {
             final long sid = serverId;
             final String smid = serverMediaId;
             handler.post(() -> {
-                if (!chatEntries.contains(e) || !base.equals(serverBase())) return;
+                if (!chatEntries.contains(e) || !isKnownServerBase(base)) return;
                 if (sid >= 0) {
                     if (sid > 0) {
                         e.id = sid;

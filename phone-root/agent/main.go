@@ -242,6 +242,7 @@ func main() {
 		mux.HandleFunc("/phone/detect", handlePhoneDetect)
 		mux.HandleFunc("/phone/status", handlePhoneStatus)
 		mux.HandleFunc("/phone/backup/verify", handleBackupVerify)
+		mux.HandleFunc("/phone/flash/plan", handleFlashPlan)                // 结构化刷机 dry-run 计划回显，真刷未开放不执行
 		mux.HandleFunc("/phone/flash/journal", handleFlashJournal)          // 只读查询 journal/救援计划，不执行刷机
 		mux.HandleFunc("/phone/flash/journal/step", handleFlashJournalStep) // 登记手工步骤状态，不执行刷机
 		mux.HandleFunc("/phone/stage", handlePhoneStageGuarded)             // flash 执行未接入 danger 确认，见 remote.go

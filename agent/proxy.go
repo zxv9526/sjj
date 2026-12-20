@@ -3,7 +3,13 @@ package main
 // 本地 tailnet 代理：tsnet 是用户态组网，手机系统流量不会自动走它。
 // APK 连组网对端（100.x / *.ts.net）时把 HTTP 请求发到本机代理端口
 // （UI 端口+1，APK 为 127.0.0.1:18091），由 agent 用 tsnet.Dial 转发。
-// 只监听回环，局域网/外网碰不到；目标只允许 tailnet 地址，防被当开放代理。
+// 只监听回环，局域网/外网碰不到。回环不等于可信：本机其他 App 也能
+// 连这个端口借用本机组网身份，所以转发面收紧到 APK 实际需要的
+// 对端 :8765 聊天/文件/成员/健康路径（APK 本就把组网端口纠正为
+// 8765），/exec 等远程控制路径与对端其他端口一律不转发；暂停远程
+// 控制时成员令牌的聊天/文件照常，配对令牌与管理写操作拒绝，与
+// authz.go 的暂停语义一致。代理不新增令牌校验（APK 探活/加入前
+// 无令牌也要能走），对端接口自身的鉴权不变。
 
 import (
 	"context"
@@ -104,30 +110,104 @@ func proxyPort() string {
 
 func isTailnetHost(host string) bool {
 	host = strings.ToLower(strings.Trim(host, "[]"))
-	if strings.HasSuffix(host, ".ts.net") || !strings.Contains(host, ".") {
-		return true // MagicDNS 名
+	if host == "" || host == "localhost" {
+		return false // 单标签不等于 MagicDNS：localhost 等本机名绝不转发
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			return ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 // 100.64/10
+		}
+		_, ula, _ := net.ParseCIDR("fd7a:115c:a1e0::/48") // Tailscale IPv6 ULA
+		return ula.Contains(ip)
+	}
+	if strings.HasSuffix(host, ".ts.net") {
+		return validDNSName(host)
+	}
+	// MagicDNS 短名：单个合法 DNS 标签（字母/数字/连字符，不以连字符起止）。
+	return !strings.Contains(host, ".") && validDNSName(host)
+}
+
+func validDNSName(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
 		return false
 	}
-	ip4 := ip.To4()
-	if ip4 != nil {
-		return ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 // 100.64/10
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 ||
+			label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
 	}
-	return strings.HasPrefix(host, "fd7a:115c:a1e0:") // Tailscale IPv6 ULA
+	return true
+}
+
+// proxyPathAllowed 代理只转发 APK 实际走组网的路径：健康探活、
+// 聊天/成员/媒体/文件与管理员下发配置。/exec、/detect、/install、
+// /download、/phone 等远程控制路径不经本机代理（客服直连对端
+// 8765 并带配对令牌，不受影响）。
+func proxyPathAllowed(path string) bool {
+	switch path {
+	case "/health", "/api/discover", "/api/messages", "/api/members",
+		"/api/media", "/api/files", "/api/admin/config":
+		return true
+	}
+	return strings.HasPrefix(path, "/api/media/") ||
+		strings.HasPrefix(path, "/api/files/")
+}
+
+// proxyRequestAllowed 判定一次代理请求是否转发。返回 0 表示放行，
+// 否则为应回的 HTTP 状态码与说明。暂停语义与 authz.go 对齐：
+// 成员令牌（X-Family-Token）聊天/文件不受暂停影响；配对令牌、
+// 无令牌与管理写操作（成员增删、管理员下发）在暂停时拒绝。
+// 这里只看令牌是否存在、不验真伪：真伪由对端接口校验，代理
+// 不改变任何令牌的效力。
+func proxyRequestAllowed(r *http.Request) (int, string) {
+	if r.URL == nil || r.URL.Host == "" {
+		return http.StatusBadRequest, "proxy: absolute URI required"
+	}
+	if r.URL.Scheme != "http" {
+		return http.StatusForbidden, "proxy: only http targets"
+	}
+	if r.URL.User != nil {
+		return http.StatusForbidden, "proxy: userinfo not allowed"
+	}
+	if !isTailnetHost(r.URL.Hostname()) {
+		return http.StatusForbidden, "proxy: only tailnet targets"
+	}
+	if r.URL.Port() != "8765" {
+		return http.StatusForbidden, "proxy: only tailnet agent port 8765"
+	}
+	if !proxyPathAllowed(r.URL.Path) {
+		return http.StatusForbidden, "proxy: path not allowed"
+	}
+	if remoteIsEnabled() {
+		return 0, ""
+	}
+	// 已暂停远程控制。
+	if r.URL.Path == "/health" &&
+		(r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		return 0, "" // 只读探活，暂停时仍可查（与对端 /health 一致）
+	}
+	memberWrite := r.URL.Path == "/api/members" &&
+		r.Method != http.MethodGet && r.Method != http.MethodHead
+	if r.URL.Path == "/api/admin/config" || memberWrite {
+		return http.StatusForbidden, "remote control paused by customer"
+	}
+	if r.Header.Get("X-Family-Token") != "" {
+		return 0, "" // 家人成员聊天/文件不受暂停影响
+	}
+	return http.StatusForbidden, "remote control paused by customer"
 }
 
 func startTailnetProxy() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL == nil || r.URL.Host == "" {
-			http.Error(w, "proxy: absolute URI required", http.StatusBadRequest)
-			return
-		}
-		host := r.URL.Hostname()
-		if !isTailnetHost(host) {
-			http.Error(w, "proxy: only tailnet targets", http.StatusForbidden)
+		if code, msg := proxyRequestAllowed(r); code != 0 {
+			http.Error(w, msg, code)
 			return
 		}
 		tsSrvMu.Lock()
@@ -145,7 +225,12 @@ func startTailnetProxy() {
 		}
 		out := r.Clone(r.Context())
 		out.RequestURI = ""
-		out.Header.Del("Proxy-Connection")
+		// 本机专用凭证绝不转发给对端：UI 令牌/Cookie 只对本机界面
+		// 有效，带去对端只会泄露；代理鉴权头同理剥离。
+		for _, h := range []string{"Proxy-Connection", "Proxy-Authorization",
+			"X-UI-Token", "Cookie"} {
+			out.Header.Del(h)
+		}
 		resp, err := tr.RoundTrip(out)
 		if err != nil {
 			http.Error(w, "proxy dial: "+err.Error(), http.StatusBadGateway)
@@ -168,7 +253,9 @@ func startTailnetProxy() {
 			continue
 		}
 		log.Printf("tailnet proxy listening on 127.0.0.1:%s", proxyPort())
-		http.Serve(ln, mux)
+		// 只限请求头阶段超时，媒体大文件传输不设总时限。
+		(&http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}).Serve(ln)
 		time.Sleep(2 * time.Second)
 	}
 }

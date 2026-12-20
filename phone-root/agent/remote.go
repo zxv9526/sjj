@@ -429,6 +429,8 @@ func rejectInstruct(id int) (string, bool) {
 	}
 	instructAcked = false
 	instructAckedAt = time.Time{}
+	instructAckNonce = ""
+	auditDanger("reject", instructPlanID, "rejected")
 	return instructTitle, true
 }
 
@@ -474,6 +476,7 @@ func handleInstructStatusWithReject(w http.ResponseWriter, r *http.Request) {
 		"expired":  instructExpiredLocked(now),
 		"rejected": rejected, "rejected_at": rejectedAt, "state": state,
 		"plan_id": instructPlanID, "ack_nonce": instructAckNonce,
+		"expires_at": instructExpiresAtLocked(),
 		"deprecated": instructDeprecated,
 		// 未接入标注：真实刷机接口尚不存在，danger 确认未把关刷机。
 		"danger_wired": false, "flash_execution_wired": false,

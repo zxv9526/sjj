@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 自适应图标前景：白色房子 + 聊天气泡点，主体落在中心 72dp 安全区内 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 屋顶 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,26 L82,50 L76,50 L76,80 L62,80 L62,64 L46,64 L46,80 L32,80 L32,50 L26,50 Z"/>
+    <!-- 聊天气泡圆点（门洞上方三点，背景绿透出） -->
+    <path
+        android:fillColor="#07C160"
+        android:pathData="M45,55 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0"/>
+    <path
+        android:fillColor="#07C160"
+        android:pathData="M54,55 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0"/>
+    <path
+        android:fillColor="#07C160"
+        android:pathData="M63,55 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0"/>
+</vector>
