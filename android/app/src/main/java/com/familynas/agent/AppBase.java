@@ -88,6 +88,9 @@ abstract class AppBase extends Activity {
     protected static final String KEY_SERVER_LAN = "chat_server_lan";
     protected static final String KEY_SERVER_TAILNET = "chat_server_tailnet";
     protected static final String KEY_SERVER_HOSTNAME = "chat_server_hostname";
+    // 小主机身份公钥指纹（SHA256 hex）：双地址同机验证以验签为准，
+    // hostname 只是展示名，仿冒同名机器没有私钥签不出 nonce。
+    protected static final String KEY_SERVER_IDENTITY = "chat_server_identity";
     protected static final String KEY_NAME = "chat_name";
     protected static final String KEY_FAMILY_TOKEN = "family_token";
     protected static final String KEY_AGENT_TOKEN = "agent_token";
@@ -544,15 +547,82 @@ abstract class AppBase extends Activity {
      * （那种情况走 saveServerAddress 直接设为生效地址）。
      * 返回是否已保存（或本来就已保存）。
      */
+    /** 随机 nonce（身份验签挑战），每次验证现生成防重放。 */
+    protected static String identityNonce() {
+        byte[] b = new byte[16];
+        new java.security.SecureRandom().nextBytes(b);
+        StringBuilder sb = new StringBuilder();
+        for (byte v : b) sb.append(String.format("%02x", v));
+        return sb.toString();
+    }
+
+    /**
+     * 验 /api/discover?nonce= 回复的身份签名（ECDSA P-256）：
+     * 公钥指纹与回复自报一致、且签名对
+     * "family-nas-identity-v1\n<nonce>\n<hostname>" 验证通过，
+     * 才返回指纹；任一不符返回空串（fail-closed，不认同一台）。
+     */
+    protected static String verifyIdentity(JSONObject o, String nonce) {
+        try {
+            String host = o.optString("hostname").trim();
+            String pubB64 = o.optString("identity_pubkey").trim();
+            String fp = o.optString("identity_fingerprint").trim();
+            String sigB64 = o.optString("identity_sig").trim();
+            if (host.isEmpty() || pubB64.isEmpty() || fp.isEmpty()
+                    || sigB64.isEmpty() || nonce == null || nonce.isEmpty()) return "";
+            byte[] pub = android.util.Base64.decode(pubB64, android.util.Base64.DEFAULT);
+            if (pub.length != 65 || pub[0] != 4) return "";
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(pub);
+            StringBuilder hex = new StringBuilder();
+            for (byte v : digest) hex.append(String.format("%02x", v));
+            if (!hex.toString().equals(fp)) return "";
+            java.math.BigInteger x = new java.math.BigInteger(1,
+                    java.util.Arrays.copyOfRange(pub, 1, 33));
+            java.math.BigInteger y = new java.math.BigInteger(1,
+                    java.util.Arrays.copyOfRange(pub, 33, 65));
+            java.security.AlgorithmParameters params =
+                    java.security.AlgorithmParameters.getInstance("EC");
+            params.init(new java.security.spec.ECGenParameterSpec("secp256r1"));
+            java.security.spec.ECParameterSpec ecSpec =
+                    params.getParameterSpec(java.security.spec.ECParameterSpec.class);
+            java.security.PublicKey key = java.security.KeyFactory.getInstance("EC")
+                    .generatePublic(new java.security.spec.ECPublicKeySpec(
+                            new java.security.spec.ECPoint(x, y), ecSpec));
+            java.security.Signature sig = java.security.Signature.getInstance("SHA256withECDSA");
+            sig.initVerify(key);
+            sig.update(("family-nas-identity-v1\n" + nonce + "\n" + host)
+                    .getBytes(StandardCharsets.UTF_8));
+            return sig.verify(android.util.Base64.decode(sigB64,
+                    android.util.Base64.DEFAULT)) ? fp : "";
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     protected boolean rememberAlternateAddress(String raw, String verifiedHostname) {
+        return rememberAlternateAddress(raw, verifiedHostname, "");
+    }
+
+    /**
+     * 带身份指纹的备用地址保存：已保存指纹时必须一致（hostname
+     * 相同但指纹不同 = 仿冒/换机，拒绝）；尚无指纹（旧版本升级）
+     * 时只接受带验签指纹的地址并学习指纹，无指纹一律不存备用。
+     */
+    protected boolean rememberAlternateAddress(String raw, String verifiedHostname,
+                                               String verifiedFingerprint) {
         String addr = normalizeServerAddr(raw);
         String host = verifiedHostname == null ? "" : verifiedHostname.trim();
         if (addr.isEmpty() || host.isEmpty() || serverBase().isEmpty()) return false;
         String known = storedAddr(KEY_SERVER_HOSTNAME);
         if (!host.equals(known)) return false;
+        String fp = verifiedFingerprint == null ? "" : verifiedFingerprint.trim();
+        String knownFp = storedAddr(KEY_SERVER_IDENTITY);
+        if (fp.isEmpty()) return false; // 无验签指纹不存备用（防仿冒 hostname）
+        if (!knownFp.isEmpty() && !fp.equals(knownFp)) return false;
         String slot = isTailnetAddr(addr) ? KEY_SERVER_TAILNET : KEY_SERVER_LAN;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putString(slot, addr).apply();
+                .putString(slot, addr)
+                .putString(KEY_SERVER_IDENTITY, fp).apply();
         handler.post(this::updateDualAddrView);
         return true;
     }
@@ -619,6 +689,11 @@ abstract class AppBase extends Activity {
      * 返回是否清除了旧令牌（需重新加入家庭）。
      */
     protected boolean saveServerAddress(String raw, String verifiedHostname) {
+        return saveServerAddress(raw, verifiedHostname, "");
+    }
+
+    protected boolean saveServerAddress(String raw, String verifiedHostname,
+                                        String verifiedFingerprint) {
         String next = normalizeServerAddr(raw);
         String vhost = verifiedHostname == null ? "" : verifiedHostname.trim();
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -627,7 +702,15 @@ abstract class AppBase extends Activity {
         String tail = storedAddr(KEY_SERVER_TAILNET);
         String knownHost = storedAddr(KEY_SERVER_HOSTNAME);
         boolean changed = !next.equals(prev);
-        boolean sameHost = !next.isEmpty() && (!changed || prev.isEmpty()
+        String vfp = verifiedFingerprint == null ? "" : verifiedFingerprint.trim();
+        String knownFp = storedAddr(KEY_SERVER_IDENTITY);
+        // 身份指纹已保存时，hostname 相同但指纹不同不算同一台
+        // （仿冒同名/换机），走换机清令牌路径；无指纹的手动保存
+        // 保持旧行为（用户显式操作），但不覆盖已保存指纹。
+        boolean identityMismatch = !vfp.isEmpty() && !knownFp.isEmpty()
+                && !vfp.equals(knownFp);
+        boolean sameHost = !identityMismatch && !next.isEmpty()
+                && (!changed || prev.isEmpty()
                 || next.equals(lan) || next.equals(tail)
                 || (!vhost.isEmpty() && vhost.equals(knownHost)));
         SharedPreferences.Editor e = p.edit().putString(KEY_SERVER, next);
@@ -638,7 +721,7 @@ abstract class AppBase extends Activity {
             e.remove(KEY_FAMILY_TOKEN).remove(KEY_AGENT_TOKEN);
             // 旧主机的备用地址与 hostname 一并作废，防止日后回退到旧机器
             e.remove(KEY_SERVER_LAN).remove(KEY_SERVER_TAILNET)
-                    .remove(KEY_SERVER_HOSTNAME);
+                    .remove(KEY_SERVER_HOSTNAME).remove(KEY_SERVER_IDENTITY);
             lan = tail = "";
         }
         if (!next.isEmpty()) {
@@ -653,6 +736,7 @@ abstract class AppBase extends Activity {
             // 之后它的另一地址（局域网/组网）验证一致即可作备用
             e.putString(KEY_SERVER_HOSTNAME, vhost);
         }
+        if (!vfp.isEmpty()) e.putString(KEY_SERVER_IDENTITY, vfp);
         e.apply();
         if (!vhost.isEmpty()) autoPickTriedAddr = "";
         if (changed && !sameHost) {
