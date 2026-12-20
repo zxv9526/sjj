@@ -232,8 +232,8 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
-      # x86_64 是模拟器架构；真机 arm64 已在上一步构建。
-      # 缺 x86_64 的 .so 时，模拟器上打开 App 会闪退或服务起不来。
+      # x86_64 模拟器需要 .so 才能跑；用 NDK clang 以 cgo 构建，
+      # 否则模拟器装 APK 后服务起不来（真机 arm64 不受影响）。
       - name: Build android agent x86_64 (emulator)
         working-directory: agent
         env: {TS_AUTHKEY: '${{ secrets.TS_AUTHKEY }}'}
@@ -243,9 +243,9 @@ jobs:
           GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=$BUILD_SHA -X main.buildAuthKey=$TS_AUTHKEY" -o ../android/app/src/main/jniLibs/x86_64/libnasagent.so .
       - uses: gradle/actions/setup-gradle@v4
         with: {gradle-version: '8.7'}
-      # release 签名：四个 Secret 齐全才签 release；全缺则产出 debug 测试包；
+      # release 签名：四个 Secret 齐全才签 release；全缺则产出 debug 测试包并明确标注；
       # 只配一部分直接失败，避免悄悄产出未签名/调试签名的“正式包”。
-      # 签名机密只经 env 进入；keystore 解码后 chmod 600，落在 runner 临时目录。
+      # 机密只经 env 进入；keystore 解码后 chmod 600 落 runner 临时目录。
       - name: Prepare release keystore (if configured)
         id: keystore
         env:
@@ -272,9 +272,9 @@ jobs:
             echo "::error::Android 签名 Secret 只配了 $count/4（需 ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROID_KEY_ALIAS、ANDROID_KEY_PASSWORD 齐全），已中止。"
             exit 1
           fi
-      # versionCode 经 env VERSION_CODE 传给 gradle（android 工程读取该 env）；
+      # versionCode 必须随每次构建递增，覆盖安装才不会被降级拦截：
+      # 用 run_number 做 versionCode（经 env 传给 gradle，见 android 工程），
       # 构建后用 aapt 核对，注入没生效就失败，不出写死 versionCode 的包。
-      # 签名密码经 env 传给 Gradle（build.gradle.kts 读取），不进命令行。
       - name: Build APK
         working-directory: android
         env:
