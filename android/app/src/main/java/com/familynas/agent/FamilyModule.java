@@ -302,10 +302,40 @@ abstract class FamilyModule extends ChatModule {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(14), 0, 0, 0);
-        col.addView(text(name + (name.equals(pref(KEY_NAME)) ? "（我）" : ""), 17, cText, true));
+        col.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        boolean me = name.equals(pref(KEY_NAME));
+        col.addView(text(name + (me ? "（我）" : ""), 17, cText, true));
         col.addView(text(desc, 14, cSub, false));
         row.addView(col);
+        // 语音/视频入口（自己不显示）：WebRTC 未接入，明确标注即将推出
+        if (!me) {
+            row.addView(callEntryBtn("📞 语音", name, false));
+            row.addView(callEntryBtn("📹 视频", name, true));
+        }
         return row;
+    }
+
+    /** 家人卡片通话入口按钮；点击只提示即将推出，不假装能拨通。 */
+    protected TextView callEntryBtn(String label, String name, boolean video) {
+        TextView b = text(label, SP_SUB + 1, GREEN, true);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(roundBg(cNavSel, 20));
+        b.setMinHeight(dp(touchDp(TOUCH_MIN)));
+        b.setPadding(dp(14), dp(10), dp(14), dp(10));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(8);
+        b.setLayoutParams(lp);
+        b.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle((video ? "视频" : "语音") + "通话即将推出")
+                .setMessage("和" + name + "的" + (video ? "视频" : "语音")
+                        + "通话功能正在开发（WebRTC 接入后开通），"
+                        + "现在还不能拨打。先在聊天页发消息或语音条吧。")
+                .setPositiveButton("知道了", null)
+                .show());
+        return b;
     }
 
 }
