@@ -84,7 +84,7 @@ abstract class ChatModule extends CallModule {
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         titleRow.addView(title);
         TextView voiceCallBtn = text("📞\n开发中", 20, GREEN, true);
-        voiceCallBtn.setTextSize(scaledSp(12)); // 图标下加小字标注开发中
+        voiceCallBtn.setTextSize(12); // 图标下加小字标注开发中
         voiceCallBtn.setMinHeight(dp(TOUCH_MIN));
         voiceCallBtn.setGravity(Gravity.CENTER);
         voiceCallBtn.setPadding(dp(10), dp(12), dp(2), dp(12));
@@ -92,7 +92,7 @@ abstract class ChatModule extends CallModule {
         voiceCallBtn.setOnClickListener(v -> showCallPlaceholder(false));
         titleRow.addView(voiceCallBtn);
         TextView videoCallBtn = text("📹\n开发中", 20, GREEN, true);
-        videoCallBtn.setTextSize(scaledSp(12));
+        videoCallBtn.setTextSize(12);
         videoCallBtn.setMinHeight(dp(TOUCH_MIN));
         videoCallBtn.setGravity(Gravity.CENTER);
         videoCallBtn.setPadding(dp(8), dp(12), dp(2), dp(12));
@@ -119,7 +119,7 @@ abstract class ChatModule extends CallModule {
         cclp.leftMargin = dp(16); cclp.rightMargin = dp(16);
         cclp.bottomMargin = dp(12);
         connCard.setLayoutParams(cclp);
-        connCard.setMinimumHeight(dp(touchDp(64)));
+        connCard.setMinimumHeight(dp(64));
         connDot = text("●", 18, 0xFFE65100, true);
         connDot.setGravity(Gravity.CENTER);
         connCard.addView(connDot);
@@ -137,6 +137,40 @@ abstract class ChatModule extends CallModule {
         connCard.addView(connArrow);
         connCard.setOnClickListener(v -> showPage(4));
         header.addView(connCard);
+        // 未连接时的两个出口：再试一次 / 找客服帮忙（连上自动隐藏）
+        connActionRow = new LinearLayout(this);
+        connActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams arlp = matchWrap(0);
+        arlp.leftMargin = dp(16); arlp.rightMargin = dp(16);
+        arlp.bottomMargin = dp(12);
+        connActionRow.setLayoutParams(arlp);
+        Button connRetryBtn = button("再试一次", GREEN, Color.WHITE);
+        connRetryBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                0, dp(52), 1f));
+        connRetryBtn.setOnClickListener(v -> checkChatConnection());
+        connActionRow.addView(connRetryBtn);
+        Button connHelpBtn = button("找客服帮忙", cCard, GREEN);
+        LinearLayout.LayoutParams chlp = new LinearLayout.LayoutParams(
+                0, dp(52), 1f);
+        chlp.leftMargin = dp(12);
+        connHelpBtn.setLayoutParams(chlp);
+        connHelpBtn.setOnClickListener(v -> showFailureHelp(
+                "连接小主机", connLabel, this::checkChatConnection));
+        connActionRow.addView(connHelpBtn);
+        header.addView(connActionRow);
+        // 常用大按钮：一点直达，不埋在文件页/设置里；通话诚实标开发中
+        LinearLayout quickRow = new LinearLayout(this);
+        quickRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams qrlp = matchWrap(0);
+        qrlp.leftMargin = dp(16); qrlp.rightMargin = dp(16);
+        qrlp.bottomMargin = dp(12);
+        quickRow.setLayoutParams(qrlp);
+        quickRow.addView(quickBtn("🖼", "发照片", v -> pickMedia(true)));
+        quickRow.addView(quickBtn("👀", "看照片", v -> openPhotos()));
+        quickRow.addView(quickBtn("📹", "视频通话\n开发中",
+                v -> showCallPlaceholder(true)));
+        quickRow.addView(quickBtn("💾", "备份", v -> openBackup()));
+        header.addView(quickRow);
         setChatConn(false, "未连接家庭服务器"); // 初始离线橙态，连上后变绿
         searchBar = new LinearLayout(this);
         searchBar.setOrientation(LinearLayout.HORIZONTAL);
@@ -191,7 +225,7 @@ abstract class ChatModule extends CallModule {
         plusBtn.setTextSize(22);
         plusBtn.setTextColor(cText);
         plusBtn.setBackground(roundBg(cBg, 8));
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(touchDp(52)), dp(touchDp(48)));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(52), dp(48));
         plp.rightMargin = dp(8);
         plusBtn.setLayoutParams(plp);
         plusBtn.setOnClickListener(v -> showAttachMenu());
@@ -252,7 +286,7 @@ abstract class ChatModule extends CallModule {
         sendBtn.setTextColor(Color.WHITE);
         sendBtn.setBackground(roundBg(GREEN, 8));
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                dp(touchDp(76)), dp(touchDp(48)));
+                dp(76), dp(48));
         slp.leftMargin = dp(10);
         sendBtn.setLayoutParams(slp);
         sendBtn.setOnClickListener(v -> sendMessage());
@@ -278,6 +312,23 @@ abstract class ChatModule extends CallModule {
         page.addView(quoteBar);
         page.addView(inputRow);
         return page;
+    }
+
+    /** 常用大按钮：图标+粗字，等宽四格，整格可点。 */
+    protected TextView quickBtn(String icon, String label,
+                                View.OnClickListener click) {
+        TextView b = text(icon + "\n" + label, SP_HEAD, cText, true);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(roundBg(cBg, RADIUS_CARD));
+        b.setMinHeight(dp(72));
+        b.setPadding(dp(4), dp(10), dp(4), dp(10));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.leftMargin = dp(4); lp.rightMargin = dp(4);
+        b.setLayoutParams(lp);
+        b.setContentDescription(label.replace("\n", "，"));
+        b.setOnClickListener(click);
+        return b;
     }
 
     protected void addSystemMsg(String s) {
@@ -632,16 +683,22 @@ abstract class ChatModule extends CallModule {
             if (connTitle != null) {
                 // 401/403 是小主机在线但没通过验证，标题不能写“未连接”
                 // 误导用户去查开机/WiFi；label 前缀由 connErrorLabel 固定
-                String title = ok ? "小主机在线"
+                // 状态大卡只说一句话下一步，细节在副标题 label 里
+                String title = ok ? "已连接，可以发照片了"
                         : label.startsWith("身份验证没通过")
                                 || label.startsWith("还没加入家庭")
-                                ? "小主机在线，但没通过验证"
+                                ? "小主机在线，还没通过验证"
                         : label.startsWith("小主机拒绝了请求")
                                 ? "小主机拒绝了连接"
-                        : "小主机未连接";
+                        : serverBase().isEmpty()
+                                ? "还没连接小主机，点这里去设置"
+                        : "连不上小主机，请检查电源和 WiFi";
                 connTitle.setText(title);
                 connTitle.setTextColor(accent);
             }
+        }
+        if (connActionRow != null) {
+            connActionRow.setVisibility(ok ? View.GONE : View.VISIBLE);
         }
         // 顶部断线横幅只在非聊天页显示：聊天页已有状态卡，不重复提示
         updateConnBanner();
