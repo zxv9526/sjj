@@ -75,7 +75,7 @@ abstract class AiModule extends SettingsModule {
         page.addView(header);
         refreshAiStatus();
 
-        // 快捷提问（横向滚动，大字简洁下也塞得下、不挤压变形）
+        // 快捷提问（横向滚动，不挤压变形）
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
         chips.setPadding(dp(12), dp(10), dp(12), dp(2));
