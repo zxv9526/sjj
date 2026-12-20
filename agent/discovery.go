@@ -231,6 +231,10 @@ type discoveryInfo struct {
 	NeedActivation bool     `json:"need_activation"`
 	LANIPs         []string `json:"-"`
 	Nonce          string   `json:"nonce,omitempty"`
+	// 身份公钥/指纹/签名：手机验签认同一台，不只看 hostname。
+	IdentityPubkey      string `json:"identity_pubkey,omitempty"`
+	IdentityFingerprint string `json:"identity_fingerprint,omitempty"`
+	IdentitySig         string `json:"identity_sig,omitempty"`
 }
 
 func setActualChatPort(p int) {
@@ -268,17 +272,20 @@ func currentDiscoveryPort() int {
 func buildDiscoveryInfo(nonce string) discoveryInfo {
 	configured := agentConfigured()
 	return discoveryInfo{
-		Service:        discoveryServiceName,
-		Version:        displayVersion(),
-		Hostname:       discoveryHostname(),
-		OS:             runtime.GOOS,
-		Arch:           runtime.GOARCH,
-		ChatPort:       currentChatPort(),
-		DiscoveryPort:  currentDiscoveryPort(),
-		Configured:     configured,
-		NeedActivation: !configured,
-		LANIPs:         cachedLANIPs(),
-		Nonce:          nonce,
+		Service:             discoveryServiceName,
+		Version:             displayVersion(),
+		Hostname:            discoveryHostname(),
+		OS:                  runtime.GOOS,
+		Arch:                runtime.GOARCH,
+		ChatPort:            currentChatPort(),
+		DiscoveryPort:       currentDiscoveryPort(),
+		Configured:          configured,
+		NeedActivation:      !configured,
+		LANIPs:              cachedLANIPs(),
+		Nonce:               nonce,
+		IdentityPubkey:      identityPublicKeyB64(),
+		IdentityFingerprint: identityFingerprint(),
+		IdentitySig:         signIdentityNonce(nonce, discoveryHostname()),
 	}
 }
 
