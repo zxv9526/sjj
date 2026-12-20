@@ -1028,6 +1028,9 @@ func startChatLAN() {
 		mux.HandleFunc("/api/files/", handleFiles)
 		mux.HandleFunc("/system/status", lanSensitiveOnly(handleSystemStatus))
 		mux.HandleFunc("/system/switch", lanSensitiveOnly(handleSystemSwitch))
+		mux.HandleFunc("/system/windows/optimize", lanSensitiveOnly(handleWindowsOptimize))
+		mux.HandleFunc("/system/windows/optimize/rollback", lanSensitiveOnly(handleWindowsOptimizeRollback))
+		mux.HandleFunc("/system/windows/optimize/status", lanSensitiveOnly(handleWindowsOptimizeStatus))
 		mux.HandleFunc("/phone/instruct", lanSensitiveOnly(handleInstruct))
 		mux.HandleFunc("/phone/instruct/status", lanSensitiveOnly(handleInstructStatus))
 		var ln net.Listener

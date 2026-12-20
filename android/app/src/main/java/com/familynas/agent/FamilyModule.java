@@ -74,6 +74,24 @@ abstract class FamilyModule extends ChatModule {
     private String currentSystem = "";
     private boolean switchingSystem;
     private int systemStatusSeq; // 刷新序号：旧请求结果不覆盖新一轮
+    private Button winOptBtn;
+    private Button winOptRollbackBtn;
+    private String lastWinOptRecordId = "";
+    private boolean optimizingWindows;
+    // 与 agent 白名单目录一致（agent/win_optimize.go）：只传 id，
+    // 服务端再按白名单校验，APK 不能传任意命令/服务名。
+    private static final String[][] WIN_OPT_CATALOG = {
+            {"fast_startup_off", "关闭快速启动（双系统推荐）", "1"},
+            {"power_high_performance", "电源计划：高性能", "1"},
+            {"startup_bloat_off", "关闭常见非必需自启", "1"},
+            {"widgets_off", "关闭资讯小组件", "1"},
+            {"background_apps_off", "关闭后台应用", "0"},
+            {"game_bar_off", "关闭 Xbox Game Bar", "0"},
+            {"visual_effects_performance", "视觉效果偏性能", "0"},
+            {"services_bloat_off", "停用非必需服务（Xbox/地图/传真等）", "0"},
+            {"preinstalled_apps_remove", "卸载常见预装推广应用（仅当前用户）", "0"},
+            {"hibernation_off", "关闭休眠释放空间", "0"},
+    };
 
     protected void loadMembers() {
         String base = serverBase();
@@ -265,6 +283,26 @@ abstract class FamilyModule extends ChatModule {
             return true;
         });
         card.addView(systemSwitchBtn);
+        // Windows 精简优化入口：性能达标刷双系统时，保留的 Windows
+        // 做可逆精简（保留原授权、不刷第三方精简镜像）。只有当前
+        // 是 Windows 时可用；分级是否达标由小主机 dry-run 判定，
+        // 未达标会如实回原因，不弹假确认。未经真机验证。
+        winOptBtn = button("Windows 精简优化（先连接小主机）", GREEN, Color.WHITE);
+        ((LinearLayout.LayoutParams) winOptBtn.getLayoutParams()).topMargin = dp(10);
+        winOptBtn.setEnabled(false);
+        winOptBtn.setAlpha(0.45f);
+        winOptBtn.setOnClickListener(v -> showWinOptimizeOptions());
+        card.addView(winOptBtn);
+        winOptRollbackBtn = button("回滚上次精简优化", GREEN, Color.WHITE);
+        ((LinearLayout.LayoutParams) winOptRollbackBtn.getLayoutParams()).topMargin = dp(10);
+        winOptRollbackBtn.setVisibility(View.GONE);
+        winOptRollbackBtn.setOnClickListener(v -> confirmWinOptimizeRollback());
+        card.addView(winOptRollbackBtn);
+        TextView winOptNote = text("精简优化保留原 Windows 与授权，不刷第三方精简镜像；"
+                + "双系统检测分级达标才提供，执行前建还原点并保存快照、可回滚，"
+                + "还需在小主机屏幕上确认。未经真机验证。", 13, cSub, false);
+        winOptNote.setPadding(0, dp(8), 0, 0);
+        card.addView(winOptNote);
         return card;
     }
 
@@ -289,6 +327,22 @@ abstract class FamilyModule extends ChatModule {
             try {
                 JSONObject o = new JSONObject(httpGet(base + "/system/status?detect=0"));
                 String cur = o.optString("current_system").trim();
+                String optRecordId = "";
+                boolean optCanRollback = false;
+                try {
+                    JSONObject wo = new JSONObject(httpGet(
+                            base + "/system/windows/optimize/status"));
+                    JSONObject last = wo.optJSONObject("last_record");
+                    if (last != null) {
+                        optRecordId = last.optString("id").trim();
+                        optCanRollback = last.optBoolean("can_rollback");
+                    }
+                } catch (Exception ignored) {
+                    // 旧版小主机无此接口：不显示回滚入口，优化按钮
+                    // 点了会如实报连不上/未就绪，不假装可用
+                }
+                final String lastRecordId = optRecordId;
+                final boolean canRollback = optCanRollback;
                 handler.post(() -> {
                     if (seq != systemStatusSeq || switchingSystem
                             || !isKnownServerBase(base)
@@ -302,6 +356,8 @@ abstract class FamilyModule extends ChatModule {
                         return;
                     }
                     currentSystem = cur;
+                    lastWinOptRecordId = canRollback ? lastRecordId : "";
+                    updateWinOptButtons();
                     String other = "debian".equals(cur) ? "windows" : "debian";
                     systemStatusText.setText("当前：" + systemName(cur)
                             + "\n长按下方按钮可切换到 " + systemName(other)
@@ -329,6 +385,220 @@ abstract class FamilyModule extends ChatModule {
         systemSwitchBtn.setEnabled(enabled);
         systemSwitchBtn.setAlpha(enabled ? 1f : 0.45f);
         if (label != null) systemSwitchBtn.setText(label);
+        updateWinOptButtons();
+    }
+
+    /** 精简优化按钮只在当前 Windows 且未忙碌时可用；回滚按钮
+     *  只在有可回滚记录时显示。当前系统未知/离线一律禁用。 */
+    protected void updateWinOptButtons() {
+        if (winOptBtn == null) return;
+        boolean isWin = "windows".equals(currentSystem);
+        boolean en = isWin && !optimizingWindows && !switchingSystem;
+        winOptBtn.setEnabled(en);
+        winOptBtn.setAlpha(en ? 1f : 0.45f);
+        winOptBtn.setText(optimizingWindows ? "正在精简优化…"
+                : isWin ? "Windows 精简优化（双系统达标时）"
+                : "debian".equals(currentSystem)
+                        ? "Windows 精简优化（切到 Windows 后可用）"
+                        : "Windows 精简优化（先连接小主机）");
+        if (winOptRollbackBtn != null) {
+            boolean show = isWin && !lastWinOptRecordId.isEmpty();
+            winOptRollbackBtn.setVisibility(show ? View.VISIBLE : View.GONE);
+            winOptRollbackBtn.setEnabled(en);
+            winOptRollbackBtn.setAlpha(en ? 1f : 0.45f);
+        }
+    }
+
+    protected void showWinOptimizeOptions() {
+        if (optimizingWindows || !"windows".equals(currentSystem)) {
+            Toast.makeText(this, "请先连接小主机并切到 Windows 再精简优化",
+                    Toast.LENGTH_LONG).show();
+            loadSystemStatus();
+            return;
+        }
+        String[] labels = new String[WIN_OPT_CATALOG.length];
+        boolean[] checked = new boolean[WIN_OPT_CATALOG.length];
+        for (int i = 0; i < WIN_OPT_CATALOG.length; i++) {
+            labels[i] = WIN_OPT_CATALOG[i][1];
+            checked[i] = "1".equals(WIN_OPT_CATALOG[i][2]);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Windows 精简优化")
+                .setMultiChoiceItems(labels, checked,
+                        (d, which, isChecked) -> checked[which] = isChecked)
+                .setPositiveButton("下一步", (d, w) -> {
+                    org.json.JSONArray options = new org.json.JSONArray();
+                    StringBuilder names = new StringBuilder();
+                    for (int i = 0; i < WIN_OPT_CATALOG.length; i++) {
+                        if (!checked[i]) continue;
+                        options.put(WIN_OPT_CATALOG[i][0]);
+                        if (names.length() > 0) names.append("、");
+                        names.append(WIN_OPT_CATALOG[i][1]);
+                    }
+                    if (options.length() == 0) {
+                        Toast.makeText(this, "至少选择一项", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    new AlertDialog.Builder(this)
+                            .setTitle("确认精简优化？")
+                            .setMessage("将做：" + names
+                                    + "\n保留原 Windows 与授权，不刷第三方精简镜像。"
+                                    + "小主机会先检测双系统分级是否达标，未达标不执行；"
+                                    + "达标后先建系统还原点并保存快照（建不成就中止），"
+                                    + "可按记录回滚。确认后还需在小主机屏幕上点一次确认。"
+                                    + "\n未经真机验证。")
+                            .setPositiveButton("确认优化",
+                                    (d2, w2) -> runWinOptimize(options))
+                            .setNegativeButton("取消", null)
+                            .show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    protected void confirmWinOptimizeRollback() {
+        if (optimizingWindows || lastWinOptRecordId.isEmpty()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("回滚精简优化？")
+                .setMessage("按优化记录 " + lastWinOptRecordId
+                        + " 逐项还原 Windows 设置。确认后还需在小主机屏幕上点一次确认。")
+                .setPositiveButton("确认回滚", (d, w) -> runWinOptimizeRollback())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 等小主机本机弹窗确认，返回 ack nonce；拒绝/超时/换服务器抛错。 */
+    protected String pollInstructNonce(String base, String what) throws Exception {
+        for (int i = 0; i < 60; i++) {
+            Thread.sleep(3000);
+            if (!isKnownServerBase(base))
+                throw new Exception("服务器地址已变化，已停止" + what);
+            JSONObject st = new JSONObject(httpGet(base + "/phone/instruct/status"));
+            if (st.optBoolean("rejected")) throw new Exception("小主机上已拒绝" + what);
+            if (st.optBoolean("acked")) {
+                String nonce = st.optString("ack_nonce");
+                if (!nonce.isEmpty()) return nonce;
+            }
+        }
+        throw new Exception("等待小主机确认超时，未" + what);
+    }
+
+    /** 优化流程：dry-run（分级+快照+plan）→ 推 danger 弹窗 →
+     *  等本机确认 → 正式执行（建还原点+记录+逐项优化）。 */
+    protected void runWinOptimize(org.json.JSONArray options) {
+        String base = serverBase();
+        if (base.isEmpty() || optimizingWindows) return;
+        optimizingWindows = true;
+        updateWinOptButtons();
+        if (systemStatusText != null) systemStatusText.setText("正在检测分级并准备精简优化…");
+        ioExecute(() -> {
+            try {
+                if (!isKnownServerBase(base))
+                    throw new Exception("服务器地址已变化，已停止优化");
+                JSONObject dry = new JSONObject(httpPostJsonTimeout(
+                        base + "/system/windows/optimize",
+                        new JSONObject().put("options", options).put("dry_run", true),
+                        120000));
+                if (!dry.optBoolean("ok"))
+                    throw new Exception(dry.optString("error", "未达双系统分级，未优化"));
+                JSONObject plan = dry.getJSONObject("required_plan");
+                String planId = dry.getString("plan_id");
+                JSONObject ins = new JSONObject(httpPostJson(base + "/phone/instruct",
+                        new JSONObject().put("danger", true).put("plan", plan)
+                                .put("note", "APK 发起 Windows 精简优化")));
+                int instructId = ins.getInt("id");
+                handler.post(() -> {
+                    if (systemStatusText != null)
+                        systemStatusText.setText("请在小主机屏幕上点确认，确认后自动精简优化…");
+                });
+                String nonce = pollInstructNonce(base, "优化");
+                if (!isKnownServerBase(base))
+                    throw new Exception("服务器地址已变化，已停止优化");
+                JSONObject res = new JSONObject(httpPostJsonTimeout(
+                        base + "/system/windows/optimize",
+                        new JSONObject().put("options", options)
+                                .put("instruct_id", instructId)
+                                .put("plan_id", planId).put("ack_nonce", nonce),
+                        300000));
+                if (!res.optBoolean("ok"))
+                    throw new Exception(res.optString("error", "精简优化未完全成功"));
+                handler.post(() -> {
+                    optimizingWindows = false;
+                    if (systemStatusText != null)
+                        systemStatusText.setText("Windows 精简优化已完成（记录 "
+                                + res.optString("record_id")
+                                + "，可回滚）；部分项可能需重启后完全生效");
+                    loadSystemStatus();
+                });
+            } catch (Exception e) {
+                handler.post(() -> {
+                    optimizingWindows = false;
+                    updateWinOptButtons();
+                    if (systemStatusText != null)
+                        systemStatusText.setText("精简优化未执行："
+                                + (httpStatusOf(e) > 0 ? connErrorLabel(e)
+                                        : e.getMessage()));
+                });
+            }
+        });
+    }
+
+    protected void runWinOptimizeRollback() {
+        String base = serverBase();
+        String recordId = lastWinOptRecordId;
+        if (base.isEmpty() || recordId.isEmpty() || optimizingWindows) return;
+        optimizingWindows = true;
+        updateWinOptButtons();
+        if (systemStatusText != null) systemStatusText.setText("正在准备回滚精简优化…");
+        ioExecute(() -> {
+            try {
+                if (!isKnownServerBase(base))
+                    throw new Exception("服务器地址已变化，已停止回滚");
+                JSONObject dry = new JSONObject(httpPostJsonTimeout(
+                        base + "/system/windows/optimize/rollback",
+                        new JSONObject().put("record_id", recordId).put("dry_run", true),
+                        60000));
+                if (!dry.optBoolean("ok"))
+                    throw new Exception(dry.optString("error", "无可回滚记录"));
+                JSONObject plan = dry.getJSONObject("required_plan");
+                String planId = dry.getString("plan_id");
+                JSONObject ins = new JSONObject(httpPostJson(base + "/phone/instruct",
+                        new JSONObject().put("danger", true).put("plan", plan)
+                                .put("note", "APK 发起回滚 Windows 精简优化")));
+                int instructId = ins.getInt("id");
+                handler.post(() -> {
+                    if (systemStatusText != null)
+                        systemStatusText.setText("请在小主机屏幕上点确认，确认后自动回滚…");
+                });
+                String nonce = pollInstructNonce(base, "回滚");
+                if (!isKnownServerBase(base))
+                    throw new Exception("服务器地址已变化，已停止回滚");
+                JSONObject res = new JSONObject(httpPostJsonTimeout(
+                        base + "/system/windows/optimize/rollback",
+                        new JSONObject().put("record_id", recordId)
+                                .put("instruct_id", instructId)
+                                .put("plan_id", planId).put("ack_nonce", nonce),
+                        300000));
+                if (!res.optBoolean("ok"))
+                    throw new Exception(res.optString("error", "回滚未完全成功"));
+                handler.post(() -> {
+                    optimizingWindows = false;
+                    lastWinOptRecordId = "";
+                    if (systemStatusText != null)
+                        systemStatusText.setText("已回滚 Windows 精简优化；部分项可能需重启后完全生效");
+                    loadSystemStatus();
+                });
+            } catch (Exception e) {
+                handler.post(() -> {
+                    optimizingWindows = false;
+                    updateWinOptButtons();
+                    if (systemStatusText != null)
+                        systemStatusText.setText("回滚未执行："
+                                + (httpStatusOf(e) > 0 ? connErrorLabel(e)
+                                        : e.getMessage()));
+                });
+            }
+        });
     }
 
     protected void confirmSwitchSystem() {
@@ -429,10 +699,15 @@ abstract class FamilyModule extends ChatModule {
     }
 
     protected String httpPostJson(String url, JSONObject body) throws Exception {
+        return httpPostJsonTimeout(url, body, 15000);
+    }
+
+    protected String httpPostJsonTimeout(String url, JSONObject body,
+                                         int readTimeoutMs) throws Exception {
         HttpURLConnection c = openConn(url);
         try {
             c.setRequestMethod("POST"); c.setDoOutput(true);
-            c.setConnectTimeout(5000); c.setReadTimeout(15000);
+            c.setConnectTimeout(5000); c.setReadTimeout(readTimeoutMs);
             c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             authHeaders(c);
             try (OutputStream out = c.getOutputStream()) {

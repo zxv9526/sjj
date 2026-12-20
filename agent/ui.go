@@ -285,6 +285,9 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 <p><input id="controlUrl" placeholder="控制面地址（可留空）https://..." style="width:100%;padding:12px;border-radius:10px;box-sizing:border-box;font-size:15px"></p>
 <p><button onclick="saveAdmin(this)">保存组网配置</button></p>
 <p class="tip" id="adminState"></p>
+<p style="font-weight:bold">Windows 精简优化（双系统达标时）</p>
+<p class="tip">小主机性能达标刷双系统时，保留的 Windows 可以做精简优化：关快速启动/非必需自启/后台应用/小组件、电源高性能、停用非必需服务、卸载预装推广应用等。保留原 Windows 与授权，不刷第三方精简镜像；执行前先建系统还原点并保存快照，可按记录回滚，还原点建不成就中止。需客服或手机 APK 发起、并在本机弹窗确认后才执行；暂停远程控制时不能执行。未经真机验证。</p>
+<p class="tip" id="winOptState"></p>
 <p style="font-weight:bold">客服远程协助</p>
 <p class="tip">开启后，客服凭配对码经组网远程检测硬件、弹窗让你确认、协助安装；关闭后客服无法远程操作（聊天和文件不受影响）。危险操作仍需你在弹窗里勾选确认。随时可关。</p>
 <p><button id="assistBtn" onclick="toggleAssist()">关闭远程协助</button></p>
@@ -425,6 +428,14 @@ async function poll(){
       db.innerText='';
     }
   }
+  const wo=document.getElementById('winOptState');
+  if(wo && s.windows_optimize){
+    const w=s.windows_optimize;
+    if(w.paused) wo.innerText='当前已暂停远程控制，精简优化不能执行。';
+    else if(!w.available) wo.innerText='当前不是 Windows 系统，精简优化只作用于保留的 Windows。';
+    else if(w.last_record) wo.innerText='最近一次优化记录：'+w.last_record.id+'（'+w.last_record.status+'）'+(w.last_record.can_rollback?'，可由客服/APK 发起回滚（需本机确认）':'');
+    else wo.innerText='尚无优化记录。双系统检测分级达标后，客服/APK 可发起，执行前会在本机弹窗让你确认。';
+  }
   if(wasActivation && !s.need_activation){ location.reload(); return; }
   const d=await (await fetch('/instruct')).json();
   if((d.expired || d.rejected || d.acked) && d.id===shownId){ document.getElementById('mask').style.display='none'; }
@@ -475,7 +486,7 @@ poll();
 	mux.HandleFunc("/uistatus", func(w http.ResponseWriter, r *http.Request) {
 		go refreshPeers()
 		snap := snapshotUI()
-		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "token": snap.Token, "remote_enabled": remoteIsEnabled(), "remote_busy": isRemoteBusy(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning, "download": downloadStatus(), "debian": getDebianState(), "version": displayVersion(), "admin": adminStatus(), "peers": func() any { p, self := getPeers(); return map[string]any{"list": p, "self_ips": self} }()})
+		writeJSON(w, map[string]any{"status": snap.Status, "need_activation": snap.NeedActivation, "hostname": snap.Hostname, "token": snap.Token, "remote_enabled": remoteIsEnabled(), "remote_busy": isRemoteBusy(), "ops": recentOps(), "failed": snap.Failed, "admin_warning": snap.AdminWarning, "download": downloadStatus(), "debian": getDebianState(), "version": displayVersion(), "admin": adminStatus(), "windows_optimize": winOptimizeStatusSummary(nil, !remoteIsEnabled()), "peers": func() any { p, self := getPeers(); return map[string]any{"list": p, "self_ips": self} }()})
 	})
 	mux.HandleFunc("/reconnect", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

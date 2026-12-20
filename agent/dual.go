@@ -495,6 +495,7 @@ func handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	paused := !remoteIsEnabled()
 	resp["paused"] = paused
 	if paused {
+		resp["windows_optimize"] = winOptimizeStatusSummary(nil, true)
 		resp["default_system"] = "unknown"
 		resp["default_system_confirmed"] = false
 		resp["default_system_note"] = "远程控制已暂停，未回读确认固件默认启动系统"
@@ -519,7 +520,11 @@ func handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			resp["detect_error"] = err.Error()
 		}
-		resp["advice"] = classifyDual(parseDetectReport(report))
+		advice := classifyDual(parseDetectReport(report))
+		resp["advice"] = advice
+		resp["windows_optimize"] = winOptimizeStatusSummary(&advice, false)
+	} else {
+		resp["windows_optimize"] = winOptimizeStatusSummary(nil, false)
 	}
 	writeJSON(w, resp)
 }

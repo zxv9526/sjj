@@ -91,6 +91,12 @@ func (p *DangerPlan) validate() error {
 	if p.BootEntry != "" && !bootEntryRe.MatchString(p.BootEntry) {
 		return fmt.Errorf("plan boot_entry must be a {GUID} or 4-hex EFI boot number")
 	}
+	if (p.Op == "windows_optimize" || p.Op == "windows_optimize_rollback") &&
+		(p.BindingSHA256 == "" || p.EraseScope == "" || p.StageNote == "" || !p.Reversible) {
+		// 精简优化/回滚 plan 必须绑定所选项+快照哈希、明说范围与
+		// 还原点/回滚说明且可逆：无绑定的 plan（旧版/伪造）拒绝。
+		return fmt.Errorf("windows_optimize plan requires binding_sha256/erase_scope/stage_note and reversible=true")
+	}
 	if p.Op == "system_switch" && (p.BootEntry == "" || p.BindingSHA256 == "") {
 		// 切换 plan 必须绑定实测引导项与参数哈希：无引导项的
 		// plan（旧版/伪造）一律拒绝推送与执行，fail-closed。

@@ -161,6 +161,8 @@ func proxyPathAllowed(path string) bool {
 	case "/health", "/api/discover", "/api/messages", "/api/members",
 		"/api/media", "/api/files",
 		"/system/status", "/system/switch",
+		"/system/windows/optimize", "/system/windows/optimize/rollback",
+		"/system/windows/optimize/status",
 		"/phone/instruct", "/phone/instruct/status":
 		return true
 	}
@@ -208,7 +210,9 @@ func proxyRequestAllowed(r *http.Request) (int, string) {
 		r.Method != http.MethodGet && r.Method != http.MethodHead
 	// 切换与推 danger 确认是远程控制写操作：暂停时无论带什么
 	// 令牌都不转发（对端 guardRemote 还会再拦一层）。
-	switchWrite := (r.URL.Path == "/system/switch" || r.URL.Path == "/phone/instruct") &&
+	switchWrite := (r.URL.Path == "/system/switch" || r.URL.Path == "/phone/instruct" ||
+		r.URL.Path == "/system/windows/optimize" ||
+		r.URL.Path == "/system/windows/optimize/rollback") &&
 		r.Method != http.MethodGet && r.Method != http.MethodHead
 	if memberWrite || switchWrite {
 		return http.StatusForbidden, "remote control paused by customer"

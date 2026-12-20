@@ -75,6 +75,21 @@ python operator.py --host 客户组网地址100.x debian-check
    只在确有必要时用，客户界面会留操作记录（审计只记命令
    哈希），暂停远程控制后拒绝执行。
 
+## Windows 精简优化（双系统达标时）
+
+性能达标刷双系统时，保留的 Windows 可做精简优化（保留原授权，
+不刷第三方精简镜像；未经真机验证）。接口（带配对令牌）：
+`POST /system/windows/optimize`、`POST /system/windows/optimize/rollback`、
+`GET /system/windows/optimize/status?detect=1`。
+流程：先 `{options:[白名单id...], dry_run:true}` 拿分级判定+
+预览+`required_plan`（未达标直接回原因、不给 plan）；原样推
+`{danger:true, plan:required_plan}` 等客户本机确认；带
+`instruct_id/plan_id/ack_nonce` 正式执行。执行前先建系统还原点
+并把逐项快照落盘为记录（状态目录 `windows-optimize/`），
+还原点建不成就中止、一样都不改。回滚用记录 id 同样
+dry-run→确认→执行。暂停远程控制时一律拒绝；不要用 `exec`
+手工改注册表/服务绕过这条链（无快照记录、无法回滚）。
+
 ## Debian 刷好后接管流程
 
 前提说清：当前版本只到 `staged`，ESP/BCD 引导写入与重启未实现，
