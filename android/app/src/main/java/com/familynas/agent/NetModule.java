@@ -193,14 +193,22 @@ abstract class NetModule extends FilesModule {
         if (!candidates.contains(ip)) candidates.add(ip);
         ioExecute(() -> {
             String chosen = null;
+            String chosenFp = "";
             for (String cand : candidates) {
-                JSONObject probe = fetchDiscover(cand, port, 2000);
+                String nonce = identityNonce();
+                JSONObject probe = fetchDiscover(cand, port, 2000, nonce);
+                // hostname 对上还不够：必须验身份签名（防同名仿冒），
+                // 旧 agent 无身份字段时指纹为空，仍允许用户确认后保存
+                // （手动确认路径），但不学习指纹、备用地址不会自动存。
+                String fp = probe == null ? "" : verifyIdentity(probe, nonce);
                 if (probe != null && (host.isEmpty()
                         || host.equals(probe.optString("hostname").trim()))) {
                     chosen = cand;
+                    chosenFp = fp;
                     break;
                 }
             }
+            String verifiedFp = chosenFp;
             boolean verified = chosen != null;
             String addr = "http://" + (verified ? chosen : ip) + ":" + port;
             handler.post(() -> {
@@ -217,7 +225,7 @@ abstract class NetModule extends FilesModule {
                     return;
                 }
                 serverInput.setText(addr);
-                boolean clearedTokens = saveServerAddress(addr, host);
+                boolean clearedTokens = saveServerAddress(addr, host, verifiedFp);
                 String msg = "已找到小主机" + (host.isEmpty() ? "" : "（" + host + "）")
                         + "，已填入并保存：" + addr;
                 if (clearedTokens) {
@@ -364,10 +372,17 @@ abstract class NetModule extends FilesModule {
 
     /** 裸连 GET /api/discover（不带任何令牌头，避免把令牌发给局域网里每台设备）。 */
     protected JSONObject fetchDiscover(String ip, int port, int timeoutMs) {
+        return fetchDiscover(ip, port, timeoutMs, "");
+    }
+
+    protected JSONObject fetchDiscover(String ip, int port, int timeoutMs,
+                                       String nonce) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(
-                    "http://" + ip + ":" + port + "/api/discover").openConnection();
+                    "http://" + ip + ":" + port + "/api/discover"
+                            + (nonce == null || nonce.isEmpty() ? ""
+                                    : "?nonce=" + nonce)).openConnection();
             c.setConnectTimeout(timeoutMs);
             c.setReadTimeout(timeoutMs + 200);
             if (c.getResponseCode() != 200) return null;

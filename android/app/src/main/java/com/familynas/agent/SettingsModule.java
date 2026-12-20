@@ -593,10 +593,13 @@ abstract class SettingsModule extends NetModule {
                 autoPickTriedAddr = addr;
                 ioExecute(() -> {
                     String verifiedHost = "";
+                    String verifiedFp = "";
+                    String nonce = identityNonce();
                     HttpURLConnection c = null;
                     try {
-                        // 裸连验证（openConn 对组网地址走本机代理），不带令牌
-                        c = openConn(addr + "/api/discover");
+                        // 裸连验证（openConn 对组网地址走本机代理），不带令牌；
+                        // 带 nonce 验身份签名，不只看 hostname（防仿冒）。
+                        c = openConn(addr + "/api/discover?nonce=" + nonce);
                         c.setConnectTimeout(4000);
                         c.setReadTimeout(4000);
                         if (c.getResponseCode() == 200) {
@@ -605,6 +608,7 @@ abstract class SettingsModule extends NetModule {
                                     StandardCharsets.UTF_8));
                             if ("family-nas".equals(o.optString("service"))) {
                                 verifiedHost = o.optString("hostname").trim();
+                                verifiedFp = verifyIdentity(o, nonce);
                             }
                         }
                     } catch (Exception ignored) {
@@ -613,8 +617,9 @@ abstract class SettingsModule extends NetModule {
                         if (c != null) c.disconnect();
                     }
                     String vh = verifiedHost;
+                    String vfp = verifiedFp;
                     handler.post(() -> {
-                        if (vh.isEmpty()
+                        if (vh.isEmpty() || vfp.isEmpty()
                                 || (!peerHost.isEmpty() && !peerHost.equals(vh))) {
                             // 验证失败不保存、不清令牌；允许下轮状态轮询重试
                             autoPickTriedAddr = "";
@@ -622,13 +627,13 @@ abstract class SettingsModule extends NetModule {
                         }
                         if (serverBase().isEmpty()) {
                             serverInput.setText(addr);
-                            boolean clearedTokens = saveServerAddress(addr, vh);
+                            boolean clearedTokens = saveServerAddress(addr, vh, vfp);
                             Toast.makeText(this, "已自动连接小主机 "
                                     + vh + "（" + addr + "）"
                                     + (clearedTokens ? "，请重新加入家庭" : ""),
                                     Toast.LENGTH_LONG).show();
                             checkChatConnection();
-                        } else if (rememberAlternateAddress(addr, vh)) {
+                        } else if (rememberAlternateAddress(addr, vh, vfp)) {
                             Toast.makeText(this,
                                     "已保存组网备用地址，离家后会自动切换连接",
                                     Toast.LENGTH_SHORT).show();
