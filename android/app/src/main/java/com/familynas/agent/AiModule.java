@@ -142,9 +142,52 @@ abstract class AiModule extends SettingsModule {
 
     protected void refreshAiStatus() {
         if (aiStatusView == null) return;
-        aiStatusView.setText(pref(KEY_AI_URL).isEmpty()
-                ? "离线模式 · 本地回答，不联网"
-                : "在线模式 · 已配置接口，失败自动离线回答");
+        String url = pref(KEY_AI_URL);
+        if (url.isEmpty()) {
+            aiStatusView.setText("离线模式 · 本地回答，不联网");
+        } else if (isInsecurePublicHttp(url) && !pref(KEY_AI_KEY).isEmpty()) {
+            aiStatusView.setText("在线接口是 http 明文且填了 Key，已拒绝发送 Key；"
+                    + "请改 https 地址（当前用离线回答）");
+        } else {
+            aiStatusView.setText("在线模式 · 已配置接口，失败自动离线回答");
+        }
+    }
+
+    /**
+     * 是否 http 明文且目标不是局域网/本机/组网地址。
+     * 这种地址发 API Key 等于明文广播 Key，必须拒绝；
+     * 局域网/本机/tailnet 的 http（如自建本地模型）允许。
+     */
+    protected boolean isInsecurePublicHttp(String rawUrl) {
+        try {
+            String raw = rawUrl.trim();
+            // 没写 scheme 的地址按 http 明文看待，保存时提示改 https
+            if (!raw.contains("://")) raw = "http://" + raw;
+            URL u = new URL(raw);
+            if (!"http".equalsIgnoreCase(u.getProtocol())) return false;
+            String host = u.getHost() == null ? ""
+                    : u.getHost().toLowerCase(Locale.ROOT);
+            if (host.isEmpty()) return true;
+            if (host.equals("localhost") || host.endsWith(".local")
+                    || host.endsWith(".ts.net") || !host.contains(".")
+                    || host.equals("::1") || host.startsWith("fd7a:115c:a1e0:")) {
+                return false;
+            }
+            String[] parts = host.split("\\.");
+            if (parts.length == 4 && host.matches("[0-9.]+")) {
+                int a = Integer.parseInt(parts[0]);
+                int b = Integer.parseInt(parts[1]);
+                boolean priv = a == 10 || a == 127
+                        || (a == 172 && b >= 16 && b <= 31)
+                        || (a == 192 && b == 168)
+                        || (a == 100 && b >= 64 && b <= 127)   // tailnet
+                        || (a == 169 && b == 254);
+                return !priv;
+            }
+            return true; // 公网域名 + http
+        } catch (Exception e) {
+            return false; // 地址本身不合法时由请求失败回退离线，不在此误判
+        }
     }
 
     protected void addAiBubble(String body, boolean mine) {
@@ -196,6 +239,9 @@ abstract class AiModule extends SettingsModule {
             String answer;
             try {
                 answer = onlineAnswer(url, question);
+            } catch (IllegalArgumentException e) {
+                // http 明文发 Key 被拒等明确原因，如实告诉用户
+                answer = offlineAnswer(question) + "\n\n（" + e.getMessage() + "）";
             } catch (Exception e) {
                 answer = offlineAnswer(question) + "\n\n（在线接口没连上，已用离线回答）";
             }
@@ -213,6 +259,12 @@ abstract class AiModule extends SettingsModule {
     /** OpenAI 兼容接口：POST {url}/chat/completions。 */
     protected String onlineAnswer(String baseUrl, String question) throws Exception {
         String url = baseUrl.trim();
+        // 发送前最后一道闸：http 明文 + 非局域网地址绝不带 Key 发出
+        if (isInsecurePublicHttp(url) && !pref(KEY_AI_KEY).isEmpty()) {
+            throw new IllegalArgumentException(
+                    "在线接口是 http 明文地址，为防 API Key 泄露已拒绝发送，"
+                            + "请在 AI 设置改成 https 地址，已用离线回答");
+        }
         while (url.endsWith("/")) url = url.substring(0, url.length() - 1);
         if (!url.endsWith("/chat/completions")) url = url + "/chat/completions";
         JSONObject body = new JSONObject();
@@ -257,6 +309,8 @@ abstract class AiModule extends SettingsModule {
         box.setPadding(dp(20), dp(8), dp(20), 0);
         box.addView(text("不填就是离线模式。填了走在线接口（OpenAI 兼容），"
                 + "Key 只存在这台手机上。", 14, cSub, false));
+        box.addView(text("接口地址请用 https；http 明文的公网地址不会发送 API Key"
+                + "（局域网/本机自建接口可用 http）。", 13, cSub, false));
         EditText urlIn = aiConfigInput(box, "接口地址，如 https://api.example.com/v1",
                 pref(KEY_AI_URL), false);
         EditText keyIn = aiConfigInput(box, "API Key（可空）", pref(KEY_AI_KEY), true);
@@ -266,14 +320,35 @@ abstract class AiModule extends SettingsModule {
                 .setTitle("AI 设置")
                 .setView(box)
                 .setPositiveButton("保存", (d, w) -> {
-                    SharedPreferences.Editor e =
-                            getSharedPreferences(PREFS, MODE_PRIVATE).edit();
-                    e.putString(KEY_AI_URL, urlIn.getText().toString().trim());
-                    putSecret(e, KEY_AI_KEY, keyIn.getText().toString().trim());
-                    e.putString(KEY_AI_MODEL, modelIn.getText().toString().trim());
-                    e.apply();
-                    refreshAiStatus();
-                    Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
+                    String url = urlIn.getText().toString().trim();
+                    String key = keyIn.getText().toString().trim();
+                    String model = modelIn.getText().toString().trim();
+                    if (!url.isEmpty() && isInsecurePublicHttp(url)
+                            && !key.isEmpty()) {
+                        // 拒绝保存这种组合，避免 Key 被明文发到公网
+                        new AlertDialog.Builder(this)
+                                .setTitle("不能这样保存")
+                                .setMessage("接口地址是 http 明文的公网地址，"
+                                        + "填了 API Key 会明文泄露。\n\n"
+                                        + "请改成 https 地址再保存；"
+                                        + "或清空 Key（问题内容仍会明文发送）。"
+                                        + "\n\n本次没有保存。")
+                                .setPositiveButton("知道了", null)
+                                .show();
+                        return;
+                    }
+                    if (!url.isEmpty() && isInsecurePublicHttp(url)) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("http 明文接口")
+                                .setMessage("这个地址是 http 明文，提问内容会"
+                                        + "明文发送（未填 Key）。确定保存吗？")
+                                .setNegativeButton("取消", null)
+                                .setPositiveButton("仍要保存",
+                                        (d2, w2) -> saveAiConfig(url, key, model))
+                                .show();
+                        return;
+                    }
+                    saveAiConfig(url, key, model);
                 })
                 .setNeutralButton("清除（离线）", (d, w) -> {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -284,6 +359,17 @@ abstract class AiModule extends SettingsModule {
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    protected void saveAiConfig(String url, String key, String model) {
+        SharedPreferences.Editor e =
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+        e.putString(KEY_AI_URL, url);
+        putSecret(e, KEY_AI_KEY, key);
+        e.putString(KEY_AI_MODEL, model);
+        e.apply();
+        refreshAiStatus();
+        Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
     }
 
     protected EditText aiConfigInput(LinearLayout box, String hint,

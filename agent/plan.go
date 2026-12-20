@@ -27,6 +27,21 @@ type DangerPlan struct {
 	ImageSHA   string `json:"image_sha256"`
 	EraseScope string `json:"erase_scope"` // 擦除范围
 	Reversible bool   `json:"reversible"`  // 是否可逆
+	// 以下为结构化磁盘身份（Debian 整盘安装必填）：文案由服务端
+	// 模板从这些字段生成，客服自由文案（note）只能作补充说明，
+	// 不能替代或改写型号/序列号/容量/擦除范围。执行端会按实测
+	// 身份重算 canonical plan 并比对 plan_id，客服填错/伪造即失效。
+	DiskModel     string `json:"disk_model,omitempty"`
+	DiskSerial    string `json:"disk_serial,omitempty"`
+	DiskSizeBytes int64  `json:"disk_size_bytes,omitempty"`
+	BusType       string `json:"bus_type,omitempty"`
+	LinuxDevice   string `json:"linux_device,omitempty"`
+	// BindingSHA256 绑定全部执行参数（下载 URL/内容哈希/carry_over/
+	// 工作目录/preseed 打码哈希等）的哈希，只进哈希不进明文。
+	BindingSHA256 string `json:"binding_sha256,omitempty"`
+	// StageNote 当前阶段的系统说明（如 ESP/BCD 未实现未真机验证、
+	// 本次仅 staged），由系统生成并展示给客户。
+	StageNote string `json:"stage_note,omitempty"`
 }
 
 var planSHARe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
@@ -41,15 +56,43 @@ func (p *DangerPlan) validate() error {
 	p.ImageName = strings.TrimSpace(p.ImageName)
 	p.ImageSHA = strings.ToLower(strings.TrimSpace(p.ImageSHA))
 	p.EraseScope = strings.TrimSpace(p.EraseScope)
+	p.DiskModel = strings.Join(strings.Fields(p.DiskModel), " ")
+	p.DiskSerial = strings.TrimSpace(p.DiskSerial)
+	p.BusType = strings.TrimSpace(p.BusType)
+	p.LinuxDevice = strings.TrimSpace(p.LinuxDevice)
+	p.BindingSHA256 = strings.ToLower(strings.TrimSpace(p.BindingSHA256))
+	p.StageNote = strings.TrimSpace(p.StageNote)
 	if p.Op == "" || p.Device == "" {
 		return fmt.Errorf("plan op/device required")
 	}
 	if p.ImageSHA != "" && !planSHARe.MatchString(p.ImageSHA) {
 		return fmt.Errorf("plan image_sha256 must be 64 hex")
 	}
-	for _, s := range []string{p.Op, p.Device, p.Partition, p.ImageName, p.EraseScope} {
-		if len([]rune(s)) > 200 || strings.ContainsAny(s, "\r\n") {
+	for _, s := range []string{p.Op, p.Device, p.Partition, p.ImageName, p.EraseScope,
+		p.DiskModel, p.DiskSerial, p.BusType, p.LinuxDevice, p.StageNote} {
+		if len([]rune(s)) > 300 || strings.ContainsAny(s, "\r\n") {
 			return fmt.Errorf("plan field too long or newline")
+		}
+	}
+	if p.DiskSizeBytes < 0 {
+		return fmt.Errorf("plan disk_size_bytes must be >= 0")
+	}
+	if p.BindingSHA256 != "" && !planSHARe.MatchString(p.BindingSHA256) {
+		return fmt.Errorf("plan binding_sha256 must be 64 hex")
+	}
+	if p.LinuxDevice != "" && !strings.HasPrefix(p.LinuxDevice, "/dev/") {
+		return fmt.Errorf("plan linux_device must be a /dev path")
+	}
+	// Debian 整盘安装：身份字段缺一不可，缺失即拒绝推送/执行
+	// （fail-closed），不允许只靠 /dev 名或自由文案确认。
+	if p.Op == "debian_install" {
+		if p.DiskModel == "" || p.DiskSerial == "" || p.DiskSizeBytes <= 0 ||
+			p.BusType == "" || p.LinuxDevice == "" || p.EraseScope == "" ||
+			p.BindingSHA256 == "" || p.StageNote == "" {
+			return fmt.Errorf("debian_install plan requires disk_model/disk_serial/disk_size_bytes/bus_type/linux_device/erase_scope/binding_sha256/stage_note")
+		}
+		if p.Reversible {
+			return fmt.Errorf("debian_install plan must be irreversible")
 		}
 	}
 	return nil
@@ -70,7 +113,14 @@ func renderPlanText(p *DangerPlan, note string) (title, body, confirm string) {
 	}
 	title = "危险操作确认：" + p.Op
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "客服请求执行以下操作，请逐项核对：\n操作：%s\n目标设备：%s\n", p.Op, p.Device)
+	fmt.Fprintf(&sb, "客服请求执行以下操作，请逐项核对：\n操作：%s\n", p.Op)
+	if p.DiskSerial != "" || p.DiskModel != "" {
+		// 磁盘身份由系统模板逐项展示，不展示内部 identity key 原文。
+		fmt.Fprintf(&sb, "目标磁盘型号：%s\n目标磁盘序列号：%s\n目标磁盘容量：%s（%d 字节）\n目标磁盘总线：%s\nLinux 设备名：%s\n",
+			p.DiskModel, p.DiskSerial, formatDiskCapacity(p.DiskSizeBytes), p.DiskSizeBytes, p.BusType, p.LinuxDevice)
+	} else {
+		fmt.Fprintf(&sb, "目标设备：%s\n", p.Device)
+	}
 	if p.Partition != "" {
 		fmt.Fprintf(&sb, "分区：%s\n", p.Partition)
 	}
@@ -80,8 +130,13 @@ func renderPlanText(p *DangerPlan, note string) (title, body, confirm string) {
 	if p.EraseScope != "" {
 		fmt.Fprintf(&sb, "擦除范围：%s\n", p.EraseScope)
 	}
+	if p.StageNote != "" {
+		fmt.Fprintf(&sb, "当前阶段说明：%s\n", p.StageNote)
+	}
 	fmt.Fprintf(&sb, "可逆性：%s\n计划编号：%s", rev, p.planID()[:16])
-	if note = strings.TrimSpace(note); note != "" {
+	// 客服补充说明压成一行，杜绝用换行伪造“目标磁盘：…”等系统字段行。
+	note = strings.Join(strings.Fields(note), " ")
+	if note != "" {
 		if len([]rune(note)) > 500 {
 			note = string([]rune(note)[:500])
 		}
@@ -141,13 +196,58 @@ func auditDanger(event, planID, result string) {
 func consumePlanConfirmation(planID, nonce, device string) bool {
 	instructMu.Lock()
 	defer instructMu.Unlock()
-	now := time.Now()
-	ok := instructPlan != nil && instructDanger && !instructRejected && !instructConsumed &&
+	ok := planConfirmationValidLocked(0, planID, nonce, device, time.Now())
+	if !ok {
+		auditDangerLocked("consume", planID, "rejected")
+		return false
+	}
+	instructConsumed = true
+	auditDangerLocked("consume", planID, "ok")
+	return true
+}
+
+// formatDiskCapacity 容量人读格式（十进制 GB/TB，与厂商标注一致），
+// 精确字节数在文案中同时展示，避免只看约数认错盘。
+func formatDiskCapacity(sizeBytes int64) string {
+	if sizeBytes <= 0 {
+		return "未知"
+	}
+	const gb = 1000 * 1000 * 1000
+	if sizeBytes >= 1000*gb {
+		return fmt.Sprintf("%.2f TB", float64(sizeBytes)/float64(1000*gb))
+	}
+	return fmt.Sprintf("%.1f GB", float64(sizeBytes)/float64(gb))
+}
+
+// planConfirmationValidLocked 调用方须持有 instructMu。
+func planConfirmationValidLocked(wantInstructID int, planID, nonce, device string, now time.Time) bool {
+	if wantInstructID > 0 && wantInstructID != instructIDCurrent() {
+		return false
+	}
+	return instructPlan != nil && instructDanger && !instructRejected && !instructConsumed &&
 		planID != "" && planID == instructPlanID &&
 		nonce != "" && nonce == instructAckNonce &&
 		device != "" && device == instructPlan.Device &&
 		instructAcked && now.Before(instructAckedAt.Add(planAckTTL))
-	if !ok {
+}
+
+// peekPlanConfirmation 只校验不消费：dry-run 用它确认客户已对同一
+// 结构化 plan 点过确认，但不烧掉正式执行的一次性确认；正式执行
+// 仍须在 ack 后 planAckTTL 内用 consumePlanConfirmation 消费。
+func peekPlanConfirmation(wantInstructID int, planID, nonce, device string) bool {
+	instructMu.Lock()
+	defer instructMu.Unlock()
+	ok := planConfirmationValidLocked(wantInstructID, planID, nonce, device, time.Now())
+	auditDangerLocked("peek", planID, map[bool]string{true: "ok", false: "rejected"}[ok])
+	return ok
+}
+
+// consumePlanConfirmationForInstruct 与 consumePlanConfirmation 相同，
+// 但额外绑定弹窗 instruct_id，防止拿旧弹窗的 nonce 配新弹窗执行。
+func consumePlanConfirmationForInstruct(wantInstructID int, planID, nonce, device string) bool {
+	instructMu.Lock()
+	defer instructMu.Unlock()
+	if wantInstructID <= 0 || !planConfirmationValidLocked(wantInstructID, planID, nonce, device, time.Now()) {
 		auditDangerLocked("consume", planID, "rejected")
 		return false
 	}

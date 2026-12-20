@@ -16,10 +16,14 @@ import (
 	"time"
 )
 
-// 客户自配组网：我们不提供 Tailscale 账号/网络。客户自己注册
-// Tailscale（或自建 Headscale），在管理员选项里填自己的 auth key
-// （机密）和可选控制面地址，保存在本机状态目录 tailscale.json（0600），
-// 不上传、不回显明文。
+// 组网配置保存：管理员选项里填的 auth key（机密）和可选控制面地址
+// 保存在本机状态目录 tailscale.json（0600），不上传、不回显明文。
+// 注意现行交付保留构建注入（buildAuthKey 写死）：注入存在时启动与
+// 重连都以注入机密为准，保存配置不会覆盖它（见 main.go）；无注入
+// 的构建才以这里保存的客户自配机密为准。文案/状态须按
+// effectiveConfigSource 如实区分，不得一概宣称客户自配生效。
+// currentConfig 只返回保存配置、不混入注入机密：否则暂停开关等
+// 保存路径会把注入机密写进 tailscale.json 落盘。
 type tailscaleConfig struct {
 	AuthKey      string `json:"auth_key,omitempty"`
 	ControlURL   string `json:"control_url,omitempty"`
@@ -280,7 +284,26 @@ func currentConfig() tailscaleConfig {
 	return cfgCurrent
 }
 
-// validateAuthKey 接受客户自己的 Tailscale auth key（tskey-auth-...）
+// configSourceOf 生效组网机密来源（纯函数）：构建注入优先于保存配置，
+// 与 main 启动/重连的现行优先级一致（命令行/环境变量启动指定除外，
+// UI 层无从得知，不在此宣称）。
+func configSourceOf(buildKey, savedKey string) string {
+	if buildKey != "" {
+		return "build"
+	}
+	if savedKey != "" {
+		return "saved"
+	}
+	return "none"
+}
+
+// effectiveConfigSource 当前生效来源："build"=构建内置机密，
+// "saved"=管理员保存的机密，"none"=尚未配置。
+func effectiveConfigSource() string {
+	return configSourceOf(buildAuthKey, currentConfig().AuthKey)
+}
+
+// validateAuthKey 接受 Tailscale auth key（tskey-auth-...）
 // 或旧 HC2 激活码（兼容已发客户）。不接受空/明显乱填。
 func validateAuthKey(k string) bool {
 	k = strings.Join(strings.Fields(strings.TrimSpace(k)), "")

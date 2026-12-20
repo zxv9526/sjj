@@ -116,6 +116,8 @@ func validSerial(serial string) bool {
 }
 
 // parseDeviceList 解析 adb/fastboot devices 输出，过滤 daemon 提示行（* 开头）。
+// 宽松版只供展示/提示；任何放行判定必须用 parseDeviceListStrict，
+// 宽松版会把解析不了的行当不存在，可能把第二台手机藏掉。
 func parseDeviceList(out string) []map[string]string {
 	list := []map[string]string{}
 	for _, line := range strings.Split(out, "\n") {
@@ -126,6 +128,57 @@ func parseDeviceList(out string) []map[string]string {
 		list = append(list, map[string]string{"serial": f[0], "state": f[1]})
 	}
 	return list
+}
+
+var adbDeviceStates = map[string]bool{
+	"device": true, "unauthorized": true, "offline": true,
+	"recovery": true, "sideload": true, "bootloader": true,
+	"host": true, "rescue": true, "authorizing": true,
+	"connecting": true, "detached": true,
+}
+
+// parseDeviceListStrict 严格解析 devices 输出：工具报错/超时由调用方
+// 以 err 传入判定，这里再兜解析层——输出截断、adb 缺表头、任一行
+// 序列号非法/状态未知/同序列号重复都返回 error。调用方必须把
+// error 当“设备数未知”拒绝继续，绝不能当 0 台（fail closed）：
+// 解析不了的那行很可能正是第二台手机。
+func parseDeviceListStrict(out, kind string) ([]map[string]string, error) {
+	if strings.Contains(out, "(output truncated)") {
+		return nil, fmt.Errorf("%s devices output truncated: device count unknown", kind)
+	}
+	list := []map[string]string{}
+	seen := map[string]bool{}
+	headerSeen := kind != "adb"
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "* daemon") {
+			continue
+		}
+		if kind == "adb" && line == "List of devices attached" {
+			headerSeen = true
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) < 2 || !validSerial(f[0]) {
+			return nil, fmt.Errorf("%s devices output unparseable line %q: device count unknown", kind, line)
+		}
+		state := strings.ToLower(f[1])
+		if kind == "adb" && !adbDeviceStates[state] {
+			return nil, fmt.Errorf("adb devices unknown state %q for %s: device count unknown", f[1], f[0])
+		}
+		if kind == "fastboot" && state != "fastboot" && state != "fastbootd" {
+			return nil, fmt.Errorf("fastboot devices unknown state %q for %s: device count unknown", f[1], f[0])
+		}
+		if seen[f[0]] {
+			return nil, fmt.Errorf("%s devices duplicate serial %s: device count unknown", kind, f[0])
+		}
+		seen[f[0]] = true
+		list = append(list, map[string]string{"serial": f[0], "state": state})
+	}
+	if !headerSeen {
+		return nil, fmt.Errorf("adb devices output missing header: device count unknown")
+	}
+	return list, nil
 }
 
 // parseGetvar 从 fastboot getvar 输出提取值：兼容 "(bootloader) key: value"、
@@ -157,9 +210,66 @@ type detectSnapshot struct {
 	Device       string
 	Fingerprint  string
 	Model        string
+	Version      string // incremental/display/release 任一可读版本串
+	Slot         string // "a"/"b"（A/B 机型当前槽）或 "none"（明确非 A/B）
+	SlotKnown    bool   // false=槽位读不到/读不懂，备份绑定拒绝
+	ABUpdate     bool
 	Battery      int
 	BatteryKnown bool
 	At           time.Time
+}
+
+// slotFromProps 由 ro.build.slot_suffix + ro.build.ab_update 判定槽位。
+// slot_suffix=_a/_b 是 A/B 当前槽；ab_update 明确 false 是非 A/B；
+// 两者都读不到或值不认识一律 unknown（调用方 fail closed），
+// 不能猜当前槽——猜错会把 a 槽备份当 b 槽的救援镜像。
+func slotFromProps(props map[string]string) (slot string, known, ab bool) {
+	switch strings.ToLower(strings.TrimSpace(props["ro.build.slot_suffix"])) {
+	case "_a", "a":
+		return "a", true, true
+	case "_b", "b":
+		return "b", true, true
+	case "":
+		// 继续看 ab_update
+	default:
+		return "", false, false
+	}
+	switch strings.ToLower(strings.TrimSpace(props["ro.build.ab_update"])) {
+	case "true", "1":
+		// 是 A/B 却读不到当前槽：同样 unknown。
+		return "", false, true
+	case "false", "0":
+		return "none", true, false
+	}
+	return "", false, false
+}
+
+// detectBindingError 备份绑定要求 detect 快照字段齐全：序列号/机型
+// 代号/机型名/fingerprint/槽位任一缺失都拒绝（fail closed），
+// 传参不能替代。Version 与 fingerprint 二选一已有 fingerprint
+// 兜底，Version 读到则一并绑定复核（见 checkManifestAgainst）。
+func detectBindingError(snap detectSnapshot) error {
+	var missing []string
+	if snap.Serial == "" {
+		missing = append(missing, "serial")
+	}
+	if snap.Device == "" {
+		missing = append(missing, "device")
+	}
+	if snap.Model == "" {
+		missing = append(missing, "model")
+	}
+	if snap.Fingerprint == "" {
+		missing = append(missing, "fingerprint")
+	}
+	if !snap.SlotKnown || snap.Slot == "" {
+		missing = append(missing, "slot")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("detect incomplete (%s unreadable): run /phone/detect first and ensure model/serial/fingerprint/slot are readable",
+			strings.Join(missing, "/"))
+	}
+	return nil
 }
 
 func getDetectSnapshot() detectSnapshot {
@@ -217,19 +327,45 @@ func parseFastbootBattery(out string) (int, bool) {
 type deviceLists struct {
 	ADB, Fastboot           []map[string]string
 	ADBFound, FastbootFound bool
+	// ADBErr/FastbootErr 非空表示该工具超时/报错/输出解析失败：
+	// 设备数未知，绝不等于 0 台。旧实现吞掉错误把超时当空列表，
+	// adb 超时+fastboot 一台时合计恰好 1 台会误放行。
+	ADBErr, FastbootErr error
+	ADBRaw, FastbootRaw string
+}
+
+// err 任一工具枚举失败即整体未知（fail closed）。
+func (l deviceLists) err() error {
+	if l.ADBErr != nil {
+		return l.ADBErr
+	}
+	return l.FastbootErr
 }
 
 // listDevicesFn 枚举 adb+fastboot 设备；变量形式便于测试注入，
-// 生产实现跑真实工具。工具缺失时 Found=false，门禁按读不到拒绝。
+// 生产实现跑真实工具。工具缺失时 Found=false，门禁按读不到拒绝；
+// 工具超时/报错/解析失败记 Err，门禁同样拒绝且不报 0 台。
 var listDevicesFn = func(ctx context.Context) deviceLists {
 	adb, fb := findTool("adb"), findTool("fastboot")
 	lists := deviceLists{ADBFound: adb != "", FastbootFound: fb != "",
 		ADB: []map[string]string{}, Fastboot: []map[string]string{}}
 	if adb != "" {
-		lists.ADB = parseDeviceList(runToolCtx(ctx, 15*time.Second, adb, "devices"))
+		out, err := runToolErr(ctx, 15*time.Second, adb, "devices")
+		lists.ADBRaw = out
+		if err != nil {
+			lists.ADBErr = fmt.Errorf("adb devices failed (%v): device count unknown, refusing to continue", err)
+		} else if lists.ADB, err = parseDeviceListStrict(out, "adb"); err != nil {
+			lists.ADBErr = err
+		}
 	}
 	if fb != "" {
-		lists.Fastboot = parseDeviceList(runToolCtx(ctx, 15*time.Second, fb, "devices"))
+		out, err := runToolErr(ctx, 15*time.Second, fb, "devices")
+		lists.FastbootRaw = out
+		if err != nil {
+			lists.FastbootErr = fmt.Errorf("fastboot devices failed (%v): device count unknown, refusing to continue", err)
+		} else if lists.Fastboot, err = parseDeviceListStrict(out, "fastboot"); err != nil {
+			lists.FastbootErr = err
+		}
 	}
 	return lists
 }
@@ -242,6 +378,10 @@ func checkSingleDevice(ctx context.Context, wantSerial string, allowFastboot boo
 	lists := listDevicesFn(ctx)
 	if !lists.ADBFound || !lists.FastbootFound {
 		return "", fmt.Errorf("adb/fastboot tool missing: cannot confirm single device")
+	}
+	if err := lists.err(); err != nil {
+		// 超时/解析失败不等于 0 台：另一台可能就藏在没读到的列表里。
+		return "", err
 	}
 	total := len(lists.ADB) + len(lists.Fastboot)
 	if total != 1 {
@@ -286,9 +426,21 @@ func handlePhoneStatus(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(rctx, 60*time.Second)
 	defer cancel()
 	adb, fb := findTool("adb"), findTool("fastboot")
-	adbOut := runToolCtx(ctx, 15*time.Second, adb, "devices")
-	fbOut := runToolCtx(ctx, 15*time.Second, fb, "devices")
-	adbList, fbList := parseDeviceList(adbOut), parseDeviceList(fbOut)
+	lists := listDevicesFn(ctx)
+	adbOut, fbOut := lists.ADBRaw, lists.FastbootRaw
+	adbList, fbList := lists.ADB, lists.Fastboot
+	if adbList == nil {
+		adbList = []map[string]string{}
+	}
+	if fbList == nil {
+		fbList = []map[string]string{}
+	}
+	// 枚举超时/解析失败：设备数未知，single_device 必须报 false，
+	// total_devices 只作已解析到的下限并带 device_list_error 说明。
+	listErr := lists.err()
+	if (!lists.ADBFound || !lists.FastbootFound) && listErr == nil {
+		listErr = fmt.Errorf("adb/fastboot tool missing: device count unknown")
+	}
 	ready := 0
 	adbState := "none"
 	for _, dev := range adbList {
@@ -305,17 +457,25 @@ func handlePhoneStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	totalDevices := len(adbList) + len(fbList)
 	resp := map[string]any{
-		"adb_found": adb != "", "fastboot_found": fb != "",
+		"adb_found": lists.ADBFound, "fastboot_found": lists.FastbootFound,
 		"adb_state": adbState, "fastboot_state": "none",
 		"adb_devices": adbOut, "adb_device_list": adbList,
 		"fastboot_devices": fbOut, "fastboot_device_list": fbList,
-		"total_devices": totalDevices, "single_device": totalDevices == 1,
+		"total_devices": totalDevices,
+		"single_device": listErr == nil && totalDevices == 1,
 		"battery_level": nil, "battery_ok": false,
 		"battery_min_percent": minBatteryPercent,
 		"version":             version,
 	}
-	// 恰好一台且在系统内时读电量，客服提前知道要不要先充电。
-	if totalDevices == 1 && ready == 1 && adb != "" {
+	if listErr != nil {
+		resp["device_list_error"] = listErr.Error()
+		resp["device_count_unknown"] = true
+		if adbState == "none" && lists.ADBErr != nil {
+			resp["adb_state"] = "unknown"
+		}
+	}
+	// 恰好一台且枚举可信、在系统内时读电量，客服提前知道要不要先充电。
+	if listErr == nil && totalDevices == 1 && ready == 1 && adb != "" {
 		serial := ""
 		for _, dev := range adbList {
 			if dev["state"] == "device" {
@@ -329,11 +489,14 @@ func handlePhoneStatus(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	// 手机在 fastboot 模式时补关键信息，刷机前核对型号/解锁/槽位
-	if len(fbList) > 1 {
+	// 手机在 fastboot 模式时补关键信息，刷机前核对型号/解锁/槽位。
+	// fastboot 枚举本身失败时状态报 unknown，不报 single/none。
+	if lists.FastbootErr != nil {
+		resp["fastboot_state"] = "unknown"
+	} else if len(fbList) > 1 {
 		// 多台 fastboot 设备：拒绝盲操作，让客服确认只留一台
 		resp["fastboot_state"] = "multiple"
-	} else if fb != "" && len(fbList) == 1 {
+	} else if fb != "" && len(fbList) == 1 && listErr == nil {
 		resp["fastboot_state"] = "single"
 		resp["fastboot_serial"] = fbList[0]["serial"]
 		info := map[string]string{}
@@ -379,14 +542,35 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 	defer rcancel()
 	ctx, cancel := context.WithTimeout(rctx, 90*time.Second)
 	defer cancel()
-	adb := findTool("adb")
-	if adb == "" {
-		updateFlashStage("detect", "blocked", "电脑缺少 adb 工具")
-		writeJSON(w, map[string]any{"error": "adb not found", "adb_found": false, "fastboot_found": findTool("fastboot") != ""})
+	adb, fb := findTool("adb"), findTool("fastboot")
+	if adb == "" || fb == "" {
+		// 缺任一工具就无法确认合计台数，detect 不写快照（fail closed）。
+		updateFlashStage("detect", "blocked", "电脑缺少 adb/fastboot 工具，无法确认只连接了一台手机")
+		writeJSON(w, map[string]any{"error": "adb/fastboot not found: cannot confirm single device",
+			"adb_found": adb != "", "fastboot_found": fb != "", "single_device": false,
+			"device_count_unknown": true, "props": map[string]string{}})
 		return
 	}
-	devices := runToolCtx(ctx, 15*time.Second, adb, "devices")
-	list := parseDeviceList(devices)
+	lists := listDevicesFn(ctx)
+	devices, list := lists.ADBRaw, lists.ADB
+	fbOut, fbList := lists.FastbootRaw, lists.Fastboot
+	if list == nil {
+		list = []map[string]string{}
+	}
+	if fbList == nil {
+		fbList = []map[string]string{}
+	}
+	if err := lists.err(); err != nil {
+		// 工具超时/解析失败不等于 0 台：不写 detect 快照、不报
+		// single_device，拒绝继续（第二台可能藏在没读到的列表里）。
+		updateFlashStage("detect", "blocked", "手机枚举失败（工具超时或输出无法解析），无法确认只连接了一台，请重新插拔后重试")
+		writeJSON(w, map[string]any{"adb_state": "unknown", "error": err.Error(),
+			"device_count_unknown": true, "single_device": false,
+			"adb_devices": devices, "adb_device_list": list,
+			"fastboot_devices": fbOut, "fastboot_device_list": fbList,
+			"props": map[string]string{}})
+		return
+	}
 	var ready []string
 	state := "none"
 	for _, dev := range list {
@@ -396,56 +580,38 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 			state = dev["state"] // unauthorized / offline
 		}
 	}
-	if len(ready) > 1 || (len(ready) == 1 && len(list) > 1) {
-		// 多台手机同时连接（含第二台 unauthorized/offline）：不猜，
-		// 返回列表让客服确认只留一台，防备份/刷机串到另一台。
+	if len(list)+len(fbList) > 1 {
+		// 多台手机同时连接（含第二台 unauthorized/offline、或一台
+		// adb 一台 fastboot）：不猜，防备份/刷机串到另一台。
 		updateFlashStage("detect", "blocked", "检测到多台设备，请只留一台手机")
 		writeJSON(w, map[string]any{"adb_state": "multiple", "adb_devices": devices, "adb_device_list": list,
-			"total_devices": len(list), "single_device": false, "props": map[string]string{}})
+			"fastboot_devices": fbOut, "fastboot_device_list": fbList,
+			"total_devices": len(list) + len(fbList), "single_device": false, "props": map[string]string{}})
 		return
-	}
-	if len(ready) == 1 {
-		// adb 一台 + fastboot 还有一台同样是多台：单设备锁定合计计数。
-		if fb := findTool("fastboot"); fb != "" {
-			fbOut := runToolCtx(ctx, 10*time.Second, fb, "devices")
-			if fbList := parseDeviceList(fbOut); len(fbList) > 0 {
-				updateFlashStage("detect", "blocked", "检测到多台设备（adb+fastboot），请只留一台手机")
-				writeJSON(w, map[string]any{"adb_state": "multiple", "adb_devices": devices, "adb_device_list": list,
-					"fastboot_devices": fbOut, "fastboot_device_list": fbList,
-					"total_devices": len(list) + len(fbList), "single_device": false, "props": map[string]string{}})
-				return
-			}
-		}
 	}
 	if len(ready) == 0 {
 		// adb 无可用设备时看一眼 fastboot：手机可能已经在 fastboot 模式，
 		// 不能误报成“等 USB 调试授权”让客户白等。
-		if fb := findTool("fastboot"); fb != "" {
-			fbOut := runToolCtx(ctx, 10*time.Second, fb, "devices")
-			if fbList := parseDeviceList(fbOut); len(fbList) == 1 {
-				updateFlashStage("detect", "blocked", "手机已在 fastboot 模式，无法读取系统版本，请先重启进系统再检测")
-				resp := map[string]any{"adb_state": "fastboot", "serial": fbList[0]["serial"],
-					"adb_devices": devices, "adb_device_list": list,
-					"fastboot_devices": fbOut, "fastboot_device_list": fbList,
-					"total_devices": 1, "single_device": true,
-					"battery_level": nil, "battery_ok": false, "props": map[string]string{}}
-				// fastboot 下能读到电量就带上（读不到保持 nil，门禁拒绝放行）。
-				battOut := runToolCtx(ctx, 8*time.Second, fb, "-s", fbList[0]["serial"], "getvar", "battery-level")
-				if level, ok := parseFastbootBattery(battOut); ok {
-					resp["battery_level"] = level
-					resp["battery_ok"] = level >= minBatteryPercent
-				}
-				writeJSON(w, resp)
-				return
-			} else if len(fbList) > 1 {
-				updateFlashStage("detect", "blocked", "检测到多台 fastboot 设备，请只留一台手机")
-				writeJSON(w, map[string]any{"adb_state": "multiple", "adb_devices": devices, "adb_device_list": list,
-					"fastboot_devices": fbOut, "fastboot_device_list": fbList, "props": map[string]string{}})
-				return
+		if len(fbList) == 1 {
+			updateFlashStage("detect", "blocked", "手机已在 fastboot 模式，无法读取系统版本，请先重启进系统再检测")
+			resp := map[string]any{"adb_state": "fastboot", "serial": fbList[0]["serial"],
+				"adb_devices": devices, "adb_device_list": list,
+				"fastboot_devices": fbOut, "fastboot_device_list": fbList,
+				"total_devices": 1, "single_device": true,
+				"battery_level": nil, "battery_ok": false, "props": map[string]string{}}
+			// fastboot 下能读到电量就带上（读不到保持 nil，门禁拒绝放行）。
+			battOut := runToolCtx(ctx, 8*time.Second, fb, "-s", fbList[0]["serial"], "getvar", "battery-level")
+			if level, ok := parseFastbootBattery(battOut); ok {
+				resp["battery_level"] = level
+				resp["battery_ok"] = level >= minBatteryPercent
 			}
+			writeJSON(w, resp)
+			return
 		}
 		updateFlashStage("detect", "blocked", "等待连接手机或授权 USB 调试（"+state+"）")
-		writeJSON(w, map[string]any{"adb_state": state, "adb_devices": devices, "adb_device_list": list, "props": map[string]string{}})
+		writeJSON(w, map[string]any{"adb_state": state, "adb_devices": devices, "adb_device_list": list,
+			"fastboot_devices": fbOut, "fastboot_device_list": fbList,
+			"total_devices": len(list) + len(fbList), "single_device": false, "props": map[string]string{}})
 		return
 	}
 	serial := ready[0]
@@ -482,6 +648,15 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 	}
 	device := strings.TrimSpace(props["ro.product.device"])
 	fingerprint := strings.TrimSpace(props["ro.build.fingerprint"])
+	model := strings.TrimSpace(props["ro.product.model"])
+	version := strings.TrimSpace(props["ro.build.version.incremental"])
+	if version == "" {
+		version = strings.TrimSpace(props["ro.build.display.id"])
+	}
+	if version == "" {
+		version = strings.TrimSpace(props["ro.build.version.release"])
+	}
+	slot, slotKnown, abUpdate := slotFromProps(props)
 	// 电量：dumpsys battery 读不到就标记未知，备份校验/刷机门禁拒绝。
 	battery, batteryKnown := 0, false
 	if out, err := runToolErr(ctx, 8*time.Second, adb, "-s", serial, "shell", "dumpsys", "battery"); err == nil {
@@ -493,16 +668,20 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 	backupBindMu.Lock()
 	serialChanged := lastDetect.Serial != "" && lastDetect.Serial != serial
 	bindMismatch := backupBind != nil && (backupBind.Serial != serial ||
-		(backupBind.Device != "" && device != "" && !strings.EqualFold(backupBind.Device, device)) ||
-		(backupBind.Fingerprint != "" && backupBind.Fingerprint != fingerprint))
+		backupBind.Device == "" || !strings.EqualFold(backupBind.Device, device) ||
+		backupBind.Fingerprint == "" || backupBind.Fingerprint != fingerprint ||
+		backupBind.Model == "" || backupBind.Model != model ||
+		backupBind.Slot == "" || !slotKnown || backupBind.Slot != slot ||
+		(backupBind.Version != "" && backupBind.Version != version))
 	if serialChanged || bindMismatch {
 		backupBind = nil
 	}
-	// device/fingerprint 读不到就置空：不能留上一台的值凑数，备份校验
-	// 要求本次 detect 的 serial/device/fingerprint 都非空。
+	// device/fingerprint/model/slot 读不到就置空/标未知：不能留上一台
+	// 的值凑数，备份校验要求本次 detect 字段齐全（detectBindingError）。
 	lastDetect = detectSnapshot{
 		Serial: serial, Device: device, Fingerprint: fingerprint,
-		Model:   strings.TrimSpace(props["ro.product.model"]),
+		Model: model, Version: version,
+		Slot: slot, SlotKnown: slotKnown, ABUpdate: abUpdate,
 		Battery: battery, BatteryKnown: batteryKnown, At: time.Now(),
 	}
 	backupBindMu.Unlock()
@@ -512,8 +691,8 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		flashMu.Unlock()
 	}
 	switch {
-	case device == "" && fingerprint == "":
-		updateFlashStage("detect", "blocked", "手机属性读取失败，请重新插拔并授权 USB 调试")
+	case device == "" || fingerprint == "" || model == "" || !slotKnown:
+		updateFlashStage("detect", "blocked", "手机机型/版本/槽位读取不全，备份校验将被拒绝，请重新插拔并授权 USB 调试后重试")
 	case !batteryKnown:
 		updateFlashStage("detect", "blocked", "读不到手机电量，备份校验/刷机将被拒绝，请检查连接后重新检测")
 	case battery < minBatteryPercent:
@@ -526,6 +705,8 @@ func handlePhoneDetect(w http.ResponseWriter, r *http.Request) {
 		batteryLevel = battery
 	}
 	writeJSON(w, map[string]any{"adb_state": "device", "serial": serial, "device": device,
+		"model": model, "version": version, "slot": slot, "slot_known": slotKnown,
+		"ab_update":   abUpdate,
 		"fingerprint": fingerprint, "props": props, "adb_devices": devices, "adb_device_list": list,
 		"total_devices": 1, "single_device": true,
 		"battery_level": batteryLevel, "battery_ok": batteryKnown && battery >= minBatteryPercent,
@@ -615,12 +796,19 @@ func handleInstruct(w http.ResponseWriter, r *http.Request) {
 	instructTitle, instructBody, instructConfirm, instructDanger = req.Title, req.Body, req.Confirm, req.Danger
 	instructAcked = false
 	instructConsumed = false
+	instructRejectedID = 0
+	instructRejectedAt = time.Time{}
 	instructCreatedAt = time.Now()
 	instructAckedAt = time.Time{}
 	id := instructID
 	planID := instructPlanID
+	expiresAt := instructExpiresAtLocked()
 	instructMu.Unlock()
-	writeJSON(w, map[string]any{"ok": true, "id": id, "plan_id": planID, "deprecated": deprecated})
+	// danger_wired=false：确认尚未接入任何真实刷机接口（真刷未开放，
+	// 只有 /phone/flash/plan dry-run），不得假装确认已把关刷机。
+	writeJSON(w, map[string]any{"ok": true, "id": id, "plan_id": planID,
+		"deprecated": deprecated, "expires_at": expiresAt,
+		"danger_wired": false, "flash_execution_wired": false})
 }
 
 func handleInstructStatus(w http.ResponseWriter, r *http.Request) {
@@ -677,11 +865,14 @@ func instructAckedLocked(now time.Time) bool {
 	return instructAcked && !instructConsumed && !instructExpiredLocked(now)
 }
 
-// ackInstruct 本地 UI 点击确认时调用；danger 过期/已消费则拒绝。
+// ackInstruct 本地 UI 点击确认时调用；已拒绝/过期/已消费则拒绝。
+// 拒绝检查放在核心层（不只靠 UI 入口）：客户点过拒绝后，任何
+// 路径都不能再把同一弹窗确认回来。
 func ackInstruct(id int) (string, bool) {
 	instructMu.Lock()
 	defer instructMu.Unlock()
-	if id <= 0 || id != instructID || instructExpiredLocked(time.Now()) {
+	if id <= 0 || id != instructID || instructRejectedLocked() ||
+		instructConsumed || instructExpiredLocked(time.Now()) {
 		return instructTitle, false
 	}
 	if !instructAcked {
@@ -700,21 +891,40 @@ func consumeDangerConfirmation(id int) bool {
 	instructMu.Lock()
 	defer instructMu.Unlock()
 	now := time.Now()
-	if id <= 0 || id != instructID || !instructDanger || !instructAckedLocked(now) {
+	if id <= 0 || id != instructID || !instructDanger ||
+		instructRejectedLocked() || !instructAckedLocked(now) {
 		return false
 	}
 	instructConsumed = true
 	return true
 }
 
+// instructExpiresAtLocked 当前弹窗的过期时刻（RFC3339，空=无弹窗/
+// 非 danger 不设过期）。未确认按推送后 dangerAckWindow，已确认按
+// 确认后 dangerConfirmWindow，与 instructExpiredLocked 同口径。
+func instructExpiresAtLocked() string {
+	if !instructDanger || instructID == 0 {
+		return ""
+	}
+	if instructAcked && !instructAckedAt.IsZero() {
+		return instructAckedAt.Add(dangerConfirmWindow).Format(time.RFC3339)
+	}
+	if !instructCreatedAt.IsZero() {
+		return instructCreatedAt.Add(dangerAckWindow).Format(time.RFC3339)
+	}
+	return ""
+}
+
 func instructStatusFields() map[string]any {
 	instructMu.Lock()
 	defer instructMu.Unlock()
 	now := time.Now()
+	rejected := instructRejectedLocked()
 	return map[string]any{
-		"id": instructID, "acked": instructAckedLocked(now),
+		"id": instructID, "acked": instructAckedLocked(now) && !rejected,
 		"danger": instructDanger, "consumed": instructConsumed,
-		"expired": instructExpiredLocked(now),
+		"expired": instructExpiredLocked(now), "rejected": rejected,
+		"expires_at": instructExpiresAtLocked(),
 	}
 }
 
@@ -762,12 +972,26 @@ func computePhoneHint() string {
 	if adb == "" && fb == "" {
 		return "缺少刷机工具，请把配对码发给客服"
 	}
+	// 枚举超时/解析失败时提示“未知”而不是“未检测到”：把超时当
+	// 0 台会让客户误以为没插好、或掩盖第二台手机。
 	var fbList, adbList []map[string]string
 	if fb != "" {
-		fbList = parseDeviceList(runToolTimeout(3*time.Second, fb, "devices"))
+		out, err := runToolErr(context.Background(), 3*time.Second, fb, "devices")
+		if err != nil {
+			return "手机连接状态未知（检测超时），请保持数据线连接并把配对码发给客服"
+		}
+		if fbList, err = parseDeviceListStrict(out, "fastboot"); err != nil {
+			return "手机连接状态未知（检测结果无法解析），请把配对码发给客服"
+		}
 	}
 	if adb != "" {
-		adbList = parseDeviceList(runToolTimeout(3*time.Second, adb, "devices"))
+		out, err := runToolErr(context.Background(), 3*time.Second, adb, "devices")
+		if err != nil {
+			return "手机连接状态未知（检测超时），请保持数据线连接并把配对码发给客服"
+		}
+		if adbList, err = parseDeviceListStrict(out, "adb"); err != nil {
+			return "手机连接状态未知（检测结果无法解析），请把配对码发给客服"
+		}
 	}
 	return hintFromLists(fbList, adbList)
 }
@@ -909,15 +1133,18 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "partitions": partitions})
 		return
 	}
-	// 校验前必须先成功 detect：serial/device/fingerprint 任一为空、
-	// 快照过期、电量读不到或低于 50% 都拒绝，传参不能替代 detect
-	// （防没连手机/旧版本/低电量就拿旧备份目录绑定放行）。
+	// 校验前必须先成功 detect：序列号/机型代号/机型名/fingerprint/
+	// 槽位任一读不到、快照过期、电量读不到或低于 50% 都拒绝，
+	// 传参不能替代 detect（防没连手机/旧版本/低电量/槽位不明就拿
+	// 旧备份目录绑定放行）。
 	snap := getDetectSnapshot()
-	if snap.Serial == "" || snap.Device == "" || snap.Fingerprint == "" {
+	if err := detectBindingError(snap); err != nil {
 		markBackupVerified(false, "请先检测手机再校验备份")
 		writeJSON(w, map[string]any{"ok": false,
-			"error":           "detect required before backup verify: run /phone/detect first (serial/device/fingerprint must be readable)",
-			"detected_serial": snap.Serial, "detected_device": snap.Device, "detected_fingerprint": snap.Fingerprint})
+			"error":           "detect required before backup verify: " + err.Error(),
+			"detected_serial": snap.Serial, "detected_device": snap.Device,
+			"detected_model": snap.Model, "detected_fingerprint": snap.Fingerprint,
+			"detected_slot": snap.Slot, "detected_version": snap.Version})
 		return
 	}
 	if snap.At.IsZero() || time.Since(snap.At) > detectFreshWindow {
@@ -971,6 +1198,12 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	base := dir
+	if err := rejectSymlink(base); err != nil {
+		markBackupVerified(false, "备份目录是符号链接，已拒绝")
+		writeJSON(w, map[string]any{"ok": false, "dir": base,
+			"error": "backup base dir is a symlink, refusing: " + err.Error(), "missing": partitions})
+		return
+	}
 	entries, err := os.ReadDir(base)
 	if err != nil {
 		markBackupVerified(false, "备份目录不存在")
@@ -1011,10 +1244,19 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := filepath.Join(base, matches[0])
-	scan := scanBackupDir(rctx, target, partitions)
+	if err := rejectSymlink(target); err != nil {
+		// 备份目录本身是符号链接：可能指向别的手机/任意位置，拒绝。
+		markBackupVerified(false, "备份目录是符号链接，已拒绝")
+		writeJSON(w, map[string]any{"ok": false, "dir": target,
+			"error": "backup dir is a symlink, refusing: " + err.Error(),
+			"files": map[string]any{}, "missing": partitions})
+		return
+	}
+	scan := scanBackupDir(rctx, target, partitions, snap.Slot)
 	resp := map[string]any{
 		"ok": false, "dir": target, "base_dir": base,
 		"device": device, "serial": serial, "fingerprint": snap.Fingerprint,
+		"model": snap.Model, "version": snap.Version, "slot": snap.Slot,
 		"battery_level": snap.Battery, "partitions": partitions,
 		"scanned_partitions": scan.Names, "files": scan.Files,
 		"missing": scan.Missing, "missing_optional": scan.MissingOptional,
@@ -1060,6 +1302,7 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 	// vendor_boot），并刷新缺失可选/槽位记录。
 	manifest.Device, manifest.Serial = device, serial
 	manifest.Fingerprint, manifest.Model = snap.Fingerprint, snap.Model
+	manifest.VersionStr, manifest.Slot = snap.Version, snap.Slot
 	manifest.UpdatedAt = time.Now().Format(time.RFC3339)
 	if manifest.Partitions == nil {
 		manifest.Partitions = map[string]manifestPartition{}
@@ -1106,6 +1349,7 @@ func handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	backupBindMu.Lock()
 	backupBind = &backupBinding{Device: device, Serial: serial, Fingerprint: snap.Fingerprint,
+		Model: snap.Model, Version: snap.Version, Slot: snap.Slot,
 		Dir: target, CopyDir: copyDir, Partitions: append([]string{}, scan.Names...),
 		Hashes: hashes, Sizes: sizes, Files: files, VerifiedAt: time.Now()}
 	backupBindMu.Unlock()
@@ -1154,15 +1398,44 @@ type backupScan struct {
 	Invalid         []string
 }
 
+// rejectSymlink 路径存在且是符号链接则拒绝（不存在不算错，调用方
+// 按缺失处理）。备份镜像/manifest/journal/第二副本都走这条：
+// 符号链接可指向别的手机的备份或任意文件，哈希再对也不是这台
+// 手机目录里的实文件，fail closed 不跟随。
+func rejectSymlink(path string) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symlink", filepath.Base(path))
+	}
+	return nil
+}
+
 // scanBackupDir 只扫描目标目录一层（不递归，防串到其他手机子目录），
 // 双槽都校验；无槽位与带槽位文件同时存在视为歧义不放行。
-func scanBackupDir(ctx context.Context, target string, requested []string) backupScan {
+// slot 是 detect 到的当前槽（a/b/none）：带槽位镜像必须覆盖当前槽，
+// 只有另一槽的镜像对当前系统没有救援价值，按缺失/无效拒绝；
+// 非 A/B（none）出现 _a/_b 镜像视为串包歧义拒绝。另一槽缺失仍
+// 记 missing_slots 放行（当前槽可救援），但绑定记录槽位，换槽后
+// detect 会作废绑定。符号链接/目录冒充镜像一律 invalid。
+func scanBackupDir(ctx context.Context, target string, requested []string, slot string) backupScan {
 	scan := backupScan{Found: map[string]scannedImage{}, Files: map[string]any{},
 		Names: []string{}, Missing: []string{}, MissingOptional: []string{},
 		MissingSlots: []string{}, Invalid: []string{}}
 	want := map[string]bool{}
 	for _, p := range requested {
 		want[p] = true
+	}
+	if slot != "a" && slot != "b" && slot != "none" {
+		// 槽位未知不扫描放行（正常路径已被 detectBindingError 拦下）。
+		scan.Missing = append(scan.Missing, requested...)
+		scan.Invalid = append(scan.Invalid, "slot_unknown")
+		return scan
 	}
 	bases := map[string]bool{}
 	for _, p := range requested {
@@ -1171,43 +1444,82 @@ func scanBackupDir(ctx context.Context, target string, requested []string) backu
 	for _, p := range optionalBackupPartitions {
 		bases[p] = true
 	}
-	entries, _ := os.ReadDir(target)
-	byName := map[string][]string{} // 小写无后缀名 -> 实际路径
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		scan.Missing = append(scan.Missing, requested...)
+		scan.Invalid = append(scan.Invalid, "backup_dir_unreadable")
+		scan.Files["dir"] = map[string]any{"valid": false, "error": "backup dir unreadable: " + err.Error()}
+		return scan
+	}
+	type candFile struct {
+		path    string
+		badKind string // 非空=符号链接/目录等非普通文件，拒绝原因
+	}
+	byName := map[string][]candFile{} // 小写无后缀名 -> 实际路径
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".img") {
+		if !strings.HasSuffix(strings.ToLower(e.Name()), ".img") {
 			continue
 		}
 		name := strings.TrimSuffix(strings.ToLower(e.Name()), ".img")
-		byName[name] = append(byName[name], filepath.Join(target, e.Name()))
+		cf := candFile{path: filepath.Join(target, e.Name())}
+		switch {
+		case e.Type()&os.ModeSymlink != 0:
+			cf.badKind = "symlink image refused"
+		case e.IsDir():
+			cf.badKind = "directory masquerading as image"
+		case !e.Type().IsRegular():
+			cf.badKind = "not a regular file"
+		}
+		byName[name] = append(byName[name], cf)
 	}
 	for _, base := range backupScanOrder {
 		if !bases[base] {
 			continue
 		}
 		exact, slotA, slotB := byName[base], byName[base+"_a"], byName[base+"_b"]
-		type cand struct{ name, path string }
+		type cand struct {
+			name string
+			file candFile
+		}
 		var cands []cand
+		invalid := func(reason string) {
+			scan.Invalid = append(scan.Invalid, base)
+			scan.Files[base] = map[string]any{"valid": false, "error": reason}
+		}
 		switch {
 		case len(exact) > 1 || len(slotA) > 1 || len(slotB) > 1:
-			scan.Invalid = append(scan.Invalid, base)
-			scan.Files[base] = map[string]any{"valid": false, "error": "duplicate partition images (case variants)"}
+			invalid("duplicate partition images (case variants)")
 			continue
 		case len(exact) == 1 && (len(slotA) == 1 || len(slotB) == 1):
-			scan.Invalid = append(scan.Invalid, base)
-			scan.Files[base] = map[string]any{"valid": false, "error": "ambiguous: unslotted and slotted images both present"}
+			invalid("ambiguous: unslotted and slotted images both present")
 			continue
 		case len(exact) == 1:
 			cands = []cand{{base, exact[0]}}
 		case len(slotA) == 1 || len(slotB) == 1:
-			if len(slotA) == 1 {
-				cands = append(cands, cand{base + "_a", slotA[0]})
-			} else {
-				scan.MissingSlots = append(scan.MissingSlots, base+"_a")
+			if slot == "none" {
+				invalid("slotted images present but device is not A/B (slot=none)")
+				continue
 			}
-			if len(slotB) == 1 {
-				cands = append(cands, cand{base + "_b", slotB[0]})
+			cur, other := slotA, slotB
+			curName, otherName := base+"_a", base+"_b"
+			if slot == "b" {
+				cur, other = slotB, slotA
+				curName, otherName = base+"_b", base+"_a"
+			}
+			if len(cur) == 0 {
+				// 只有另一槽：当前槽必需分区缺失，fail closed。
+				scan.MissingSlots = append(scan.MissingSlots, curName)
+				if want[base] {
+					scan.Missing = append(scan.Missing, curName)
+				}
+				invalid("only other-slot image present, current slot " + slot + " image missing")
+				continue
+			}
+			cands = append(cands, cand{curName, cur[0]})
+			if len(other) == 1 {
+				cands = append(cands, cand{otherName, other[0]})
 			} else {
-				scan.MissingSlots = append(scan.MissingSlots, base+"_b")
+				scan.MissingSlots = append(scan.MissingSlots, otherName)
 			}
 		default:
 			if want[base] {
@@ -1218,14 +1530,19 @@ func scanBackupDir(ctx context.Context, target string, requested []string) backu
 			continue
 		}
 		for _, c := range cands {
-			entry := verifyPartitionImageCtx(ctx, c.name, c.path)
+			if c.file.badKind != "" {
+				scan.Files[c.name] = map[string]any{"path": c.file.path, "valid": false, "error": c.file.badKind}
+				scan.Invalid = append(scan.Invalid, c.name)
+				continue
+			}
+			entry := verifyPartitionImageCtx(ctx, c.name, c.file.path)
 			scan.Files[c.name] = entry
 			if entry["valid"] != true {
 				scan.Invalid = append(scan.Invalid, c.name)
 				continue
 			}
 			size, _ := entry["size"].(int64)
-			scan.Found[c.name] = scannedImage{Name: c.name, Base: base, Path: c.path,
+			scan.Found[c.name] = scannedImage{Name: c.name, Base: base, Path: c.file.path,
 				SHA256: entry["sha256"].(string), Size: size}
 			scan.Names = append(scan.Names, c.name)
 		}
@@ -1245,6 +1562,8 @@ type backupManifest struct {
 	Serial          string                       `json:"serial"`
 	Fingerprint     string                       `json:"fingerprint"`
 	Model           string                       `json:"model,omitempty"`
+	VersionStr      string                       `json:"firmware_version,omitempty"`
+	Slot            string                       `json:"slot,omitempty"`
 	CreatedAt       string                       `json:"created_at"`
 	UpdatedAt       string                       `json:"updated_at"`
 	Partitions      map[string]manifestPartition `json:"partitions"`
@@ -1252,13 +1571,37 @@ type backupManifest struct {
 	MissingSlots    []string                     `json:"missing_slots"`
 }
 
+// readJSONFileCapped 读 manifest/journal：符号链接拒绝、大小封顶，
+// 防链接逃逸到目录外与超大文件拖垮解析。文件不存在返回 IsNotExist。
+func readJSONFileCapped(path string) ([]byte, error) {
+	if err := rejectSymlink(path); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	if st.Size() > 1<<20 {
+		return nil, fmt.Errorf("%s too large", filepath.Base(path))
+	}
+	return io.ReadAll(io.LimitReader(f, (1<<20)+1))
+}
+
 func loadBackupManifest(dir string) (*backupManifest, bool, error) {
-	data, err := os.ReadFile(filepath.Join(dir, backupManifestName))
+	data, err := readJSONFileCapped(filepath.Join(dir, backupManifestName))
 	if os.IsNotExist(err) {
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, true, err
 	}
 	var m backupManifest
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -1267,21 +1610,73 @@ func loadBackupManifest(dir string) (*backupManifest, bool, error) {
 	if m.Version != 1 || len(m.Partitions) == 0 {
 		return nil, true, fmt.Errorf("unsupported or empty manifest")
 	}
+	// 条目本身先验格式：未知分区、文件名带路径/与条目名对不上、
+	// 哈希非 64 hex、大小非正都算损坏，拒绝而不是合并盖章。
+	for name, part := range m.Partitions {
+		base := partitionBase(name)
+		if !knownBackupPartitions[base] ||
+			(name != base && name != base+"_a" && name != base+"_b") {
+			return nil, true, fmt.Errorf("manifest unknown partition %q", name)
+		}
+		if part.File != filepath.Base(part.File) ||
+			!strings.EqualFold(part.File, name+".img") {
+			return nil, true, fmt.Errorf("manifest partition %q bad file %q", name, part.File)
+		}
+		if !planSHARe.MatchString(part.SHA256) || part.Size <= 0 {
+			return nil, true, fmt.Errorf("manifest partition %q bad hash/size", name)
+		}
+	}
 	return &m, true, nil
 }
 
+// manifestCoversRequired manifest 必须覆盖全部必需分区且覆盖当前槽：
+// 无槽位条目算覆盖，带槽位条目必须是当前槽（或双槽齐全含当前槽）。
+// 只有另一槽条目的 manifest 不能放行。
+func manifestCoversRequired(m *backupManifest, slot string) error {
+	for _, req := range requiredBackupPartitions {
+		if _, ok := m.Partitions[req]; ok {
+			continue
+		}
+		if slot == "a" || slot == "b" {
+			if _, ok := m.Partitions[req+"_"+slot]; ok {
+				continue
+			}
+		}
+		return fmt.Errorf("manifest missing required partition %q for slot %q", req, slot)
+	}
+	return nil
+}
+
 // checkManifestAgainst manifest 与当前 detect + 本次扫描逐项复核：
-// 机型/序列号/fingerprint 任一不一致、记录的分区缺失或哈希/大小
-// 对不上都拒绝。本次新扫到的分区不在 manifest 内允许（合并追加）。
+// 机型代号/机型名/序列号/fingerprint/版本/槽位任一不一致、必需
+// 分区覆盖缺失、记录的分区缺失或哈希/大小对不上都拒绝。
+// 旧版 manifest 没有 model/slot/firmware_version 字段时，只有在
+// device/serial/fingerprint 与全部分区哈希都已精确对上的前提下
+// 才允许本次校验把新字段补写（兼容迁移）；字段一旦存在就必须
+// 与当前 detect 一致，不能靠删字段绕过。本次新扫到的分区不在
+// manifest 内允许（合并追加），但必需分区覆盖先查 manifest 本身，
+// 防只有 boot 的残缺 manifest 被合并盖章成完整备份。
 func checkManifestAgainst(m *backupManifest, snap detectSnapshot, scan backupScan) error {
-	if !strings.EqualFold(m.Device, snap.Device) {
+	if m.Device == "" || !strings.EqualFold(m.Device, snap.Device) {
 		return fmt.Errorf("manifest device %q != detected %q", m.Device, snap.Device)
 	}
-	if m.Serial != snap.Serial {
+	if m.Serial == "" || m.Serial != snap.Serial {
 		return fmt.Errorf("manifest serial %q != detected %q", m.Serial, snap.Serial)
 	}
 	if m.Fingerprint == "" || m.Fingerprint != snap.Fingerprint {
 		return fmt.Errorf("manifest fingerprint %q != detected %q (firmware version mismatch, do not flash)", m.Fingerprint, snap.Fingerprint)
+	}
+	if m.Model != "" && m.Model != snap.Model {
+		return fmt.Errorf("manifest model %q != detected %q", m.Model, snap.Model)
+	}
+	if m.Slot != "" && m.Slot != snap.Slot {
+		return fmt.Errorf("manifest slot %q != detected slot %q", m.Slot, snap.Slot)
+	}
+	if m.VersionStr != "" && m.VersionStr != snap.Version {
+		return fmt.Errorf("manifest firmware_version %q != detected %q", m.VersionStr, snap.Version)
+	}
+	if err := manifestCoversRequired(m, snap.Slot); err != nil {
+		return err
 	}
 	for name, want := range m.Partitions {
 		got, ok := scan.Found[name]
@@ -1299,12 +1694,23 @@ func checkManifestAgainst(m *backupManifest, snap detectSnapshot, scan backupSca
 }
 
 // writeJSONAtomic 先写临时文件+fsync 再改名，断电不留半截 JSON。
+// 目标/临时文件/父目录任一是符号链接都拒绝：预埋 tmp 链接会让
+// O_TRUNC 跟随到目录外任意文件，父目录链接则整目录逃逸。
 func writeJSONAtomic(path string, v any) error {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
+	if err := rejectSymlink(filepath.Dir(path)); err != nil {
+		return err
+	}
+	if err := rejectSymlink(path); err != nil {
+		return err
+	}
 	tmp := path + ".tmp"
+	if err := rejectSymlink(tmp); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
@@ -1326,7 +1732,17 @@ func writeJSONAtomic(path string, v any) error {
 // ensureSecondCopy 把已校验镜像+manifest 复制到第二副本目录并复核
 // 哈希；副本已一致则跳过复制，副本损坏则从主副本重拷再复核。
 func ensureSecondCopy(ctx context.Context, target, copyDir string, scan backupScan, manifest *backupManifest) error {
+	// 第二副本目录预埋成符号链接会把副本写到目录外，拒绝跟随。
+	if err := rejectSymlink(target); err != nil {
+		return err
+	}
+	if err := rejectSymlink(copyDir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(copyDir, 0o755); err != nil {
+		return err
+	}
+	if err := rejectSymlink(copyDir); err != nil {
 		return err
 	}
 	for _, name := range scan.Names {
@@ -1346,6 +1762,16 @@ func ensureSecondCopy(ctx context.Context, target, copyDir string, scan backupSc
 }
 
 func ensureCopyFile(ctx context.Context, src, dst, wantSHA256 string) error {
+	// 源/目标/临时文件是符号链接一律拒绝，不跟随、不借 rename 洗白。
+	if err := rejectSymlink(src); err != nil {
+		return err
+	}
+	if err := rejectSymlink(dst); err != nil {
+		return err
+	}
+	if err := rejectSymlink(dst + ".tmp"); err != nil {
+		return err
+	}
 	if hash, err := hashFileCtx(ctx, dst); err == nil && hash == wantSHA256 {
 		return nil
 	}
@@ -1406,6 +1832,9 @@ func ensureCopyFile(ctx context.Context, src, dst, wantSHA256 string) error {
 }
 
 func hashFileCtx(ctx context.Context, path string) (string, error) {
+	if err := rejectSymlink(path); err != nil {
+		return "", err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -1453,6 +1882,9 @@ type flashJournal struct {
 	Device         string        `json:"device"`
 	Serial         string        `json:"serial"`
 	Fingerprint    string        `json:"fingerprint"`
+	Model          string        `json:"model,omitempty"`
+	VersionStr     string        `json:"firmware_version,omitempty"`
+	Slot           string        `json:"slot,omitempty"`
 	BackupDir      string        `json:"backup_dir"`
 	CopyDir        string        `json:"copy_dir"`
 	CreatedAt      string        `json:"created_at"`
@@ -1518,13 +1950,16 @@ func writeFlashJournal(target, copyDir string, snap detectSnapshot, manifest *ba
 	now := time.Now().Format(time.RFC3339)
 	journal := &flashJournal{
 		Version: 1, Device: snap.Device, Serial: snap.Serial, Fingerprint: snap.Fingerprint,
+		Model: snap.Model, VersionStr: snap.Version, Slot: snap.Slot,
 		BackupDir: target, CopyDir: copyDir, CreatedAt: now, UpdatedAt: now,
 		ExecutionWired: false,
 		Note:           "结构化刷机执行接口未接入：本 journal 只记录计划与手工步骤状态，不自动刷入、不自动回滚；失败按 rescue_plan 手工刷回，半刷绝不重启",
 		RescuePlan:     buildRollbackPlan(manifest, target),
 	}
 	if old, err := loadFlashJournal(target); err == nil && old.Serial == snap.Serial &&
-		old.Fingerprint == snap.Fingerprint {
+		old.Fingerprint == snap.Fingerprint &&
+		(old.Slot == "" || old.Slot == snap.Slot) &&
+		(old.Model == "" || old.Model == snap.Model) {
 		journal.CreatedAt = old.CreatedAt
 		oldSteps := map[string]journalStep{}
 		for _, s := range old.Steps {
@@ -1558,7 +1993,10 @@ func writeFlashJournal(target, copyDir string, snap detectSnapshot, manifest *ba
 }
 
 func loadFlashJournal(dir string) (*flashJournal, error) {
-	data, err := os.ReadFile(filepath.Join(dir, flashJournalName))
+	if err := rejectSymlink(dir); err != nil {
+		return nil, err
+	}
+	data, err := readJSONFileCapped(filepath.Join(dir, flashJournalName))
 	if err != nil {
 		return nil, err
 	}
@@ -1724,6 +2162,8 @@ func dirHasImage(dir string) bool {
 		return false
 	}
 	for _, e := range entries {
+		// 符号链接镜像也算“有镜像”让目录成为候选，再由扫描明确
+		// 报 invalid，而不是当没镜像悄悄跳过。
 		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".img") {
 			return true
 		}
@@ -1740,6 +2180,10 @@ func verifyPartitionImage(part, path string) map[string]any {
 
 func verifyPartitionImageCtx(ctx context.Context, part, path string) map[string]any {
 	entry := map[string]any{"path": path, "valid": false}
+	if err := rejectSymlink(path); err != nil {
+		entry["error"] = "symlink image refused: " + err.Error()
+		return entry
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		entry["error"] = err.Error()
@@ -1867,6 +2311,9 @@ type backupBinding struct {
 	Device      string
 	Serial      string
 	Fingerprint string
+	Model       string
+	Version     string
+	Slot        string
 	Dir         string
 	CopyDir     string
 	Partitions  []string // 条目名，含 boot_a 等槽位
@@ -1944,10 +2391,28 @@ func recheckBackupBindingHashes(ctx context.Context) bool {
 	if bind == nil || time.Since(bind.VerifiedAt) >= 2*time.Hour {
 		return false
 	}
+	if bind.Model == "" || bind.Slot == "" || bind.Serial == "" ||
+		bind.Device == "" || bind.Fingerprint == "" {
+		clearBackupBinding()
+		return false
+	}
+	if err := rejectSymlink(bind.Dir); err != nil {
+		clearBackupBinding()
+		return false
+	}
+	if bind.CopyDir != "" {
+		if err := rejectSymlink(bind.CopyDir); err != nil {
+			clearBackupBinding()
+			return false
+		}
+	}
 	manifest, exists, err := loadBackupManifest(bind.Dir)
 	if err != nil || !exists || manifest.Serial != bind.Serial ||
 		!strings.EqualFold(manifest.Device, bind.Device) ||
-		manifest.Fingerprint != bind.Fingerprint {
+		manifest.Fingerprint != bind.Fingerprint ||
+		manifest.Model != bind.Model || manifest.Slot != bind.Slot ||
+		(bind.Version != "" && manifest.VersionStr != bind.Version) ||
+		manifestCoversRequired(manifest, bind.Slot) != nil {
 		clearBackupBinding()
 		return false
 	}
@@ -1997,7 +2462,7 @@ func findPartitionFile(dir, part string) string {
 	}
 	var exact, slotted []string
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !e.Type().IsRegular() {
 			continue
 		}
 		name := strings.TrimSuffix(strings.ToLower(e.Name()), ".img")

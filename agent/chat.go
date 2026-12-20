@@ -788,6 +788,31 @@ func handleDiscover(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, buildDiscoveryInfo(""))
 }
 
+// handleLANHealth 局域网 :8766/:8768 探活，指纹最小化：未鉴权只回
+// APK 发现/认机器需要的 service/hostname/chat_port/configured/
+// need_activation（与 /api/discover 一致）；version/os/arch/
+// discovery_port 只给带正确配对令牌的请求（tokenOK 在局域网口另有
+// 私有来源限制）。firstboot/health-check 脚本只看状态码，不受影响。
+func handleLANHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	info := buildDiscoveryInfo("")
+	out := map[string]any{
+		"ok": true, "service": info.Service, "hostname": info.Hostname,
+		"chat_port": info.ChatPort, "configured": info.Configured,
+		"need_activation": info.NeedActivation,
+	}
+	if tokenOK(r) {
+		out["version"] = info.Version
+		out["os"] = info.OS
+		out["arch"] = info.Arch
+		out["discovery_port"] = info.DiscoveryPort
+	}
+	writeJSON(w, out)
+}
+
 // adminConfigMu 串行化下发配置：无令牌首次配置的“查窗口+保存”必须原子，
 // 否则两个并发请求可能都通过检查、后者覆盖前者。
 var adminConfigMu sync.Mutex
@@ -808,7 +833,7 @@ func logLANAdminReject(srcIP net.IP) {
 	log.Printf("lan admin config rejected: first-config window closed (from %s)", srcIP)
 }
 
-// handleLANAdminConfig 管理员经局域网下发客户自己的组网机密。
+// handleLANAdminConfig 管理员经局域网下发组网机密（构建内置机密存在时保存不覆盖内置，响应带 warning 如实说明）。
 // 鉴权：正确 X-Agent-Token 任意时可改；无令牌仅限首次配置窗口
 // （未配置 + 启动 2 小时内 + 私有 IP 来源，成功一次后关闭）。
 // 带了错误令牌直接拒绝，不降级到无令牌通道。来源 IP 只认 RemoteAddr，
@@ -870,7 +895,7 @@ func handleLANAdminConfig(w http.ResponseWriter, r *http.Request) {
 			(strings.HasPrefix(req.AuthKey, "tskey-") && len(req.AuthKey) >= 20) ||
 			(!strings.HasPrefix(req.AuthKey, "tskey-") && validateAuthKey(req.AuthKey))
 		if !validKey {
-			writeJSON(w, map[string]any{"ok": false, "error": "机密不正确，请粘贴你自己 Tailscale 后台生成的 auth key（tskey-auth- 开头）或 HC2: 授权码（确认整串复制完整、未过期）"})
+			writeJSON(w, map[string]any{"ok": false, "error": "机密不正确，请粘贴 Tailscale 后台生成的 auth key（tskey-auth- 开头）或 HC2: 授权码（确认整串复制完整、未过期）"})
 			return
 		}
 		if !validateControlURL(req.ControlURL) {
@@ -890,12 +915,17 @@ func handleLANAdminConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf("lan admin config saved via %s (from %s)", mode, srcIP)
 		addOp("管理员通过局域网下发了组网配置（" + mode + "，来源 " + srcIP.String() + "）")
-		writeJSON(w, map[string]any{
+		resp := map[string]any{
 			"ok": true, "hostname": discoveryHostname(),
 			"configured": true, "need_activation": false,
 			"first_config": !viaToken, "restart_required": needRestart,
 			"admin": adminStatus(),
-		})
+		}
+		if buildAuthKey != "" {
+			// 如实告知：保存成功不等于生效，内置机密仍优先（现行行为）。
+			resp["warning"] = buildInjectedWarning
+		}
+		writeJSON(w, resp)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
@@ -910,15 +940,7 @@ var chatLANOnce sync.Once
 func startChatLAN() {
 	chatLANOnce.Do(func() {
 		mux := http.NewServeMux()
-		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-			info := buildDiscoveryInfo("")
-			writeJSON(w, map[string]any{
-				"ok": true, "service": info.Service, "hostname": info.Hostname,
-				"version": info.Version, "os": info.OS, "arch": info.Arch,
-				"chat_port": info.ChatPort, "discovery_port": info.DiscoveryPort,
-				"configured": info.Configured, "need_activation": info.NeedActivation,
-			})
-		})
+		mux.HandleFunc("/health", handleLANHealth)
 		mux.HandleFunc("/api/discover", handleDiscover)
 		mux.HandleFunc("/api/admin/config", handleLANAdminConfig)
 		mux.HandleFunc("/api/messages", handleChatMessages)

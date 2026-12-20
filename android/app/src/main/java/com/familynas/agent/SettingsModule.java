@@ -88,6 +88,10 @@ abstract class SettingsModule extends NetModule {
         serverInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         serverInput.setText(serverBase());
         root.addView(serverInput);
+        dualAddrView = text("", 13, cSub, false);
+        dualAddrView.setPadding(dp(4), dp(8), dp(4), 0);
+        root.addView(dualAddrView);
+        updateDualAddrView();
 
         discoverBtn = button("自动查找小主机", cCard, GREEN);
         discoverBtn.setOnClickListener(v -> discoverHosts());
@@ -404,6 +408,7 @@ abstract class SettingsModule extends NetModule {
 
     protected void saveServer() {
         if (serverInput == null) return;
+        autoPickTriedAddr = ""; // 地址手动变更后允许重新自动识别组网对端
         String s = normalizeServerUrl(serverInput.getText().toString());
         if (!s.isEmpty()) serverInput.setText(s);
         boolean clearedTokens = saveServerAddress(s);
@@ -451,6 +456,7 @@ abstract class SettingsModule extends NetModule {
     }
 
     protected void refreshButtons() {
+        updateDualAddrView();
         if (startStopBtn == null || statusView == null) return;
         boolean running = AgentService.isRunning();
         startStopBtn.setText(running ? "停止本机组网服务" : "启动本机组网服务");
@@ -556,9 +562,17 @@ abstract class SettingsModule extends NetModule {
         }
     }
 
-    /** 组网成功后自动选在线对端作家庭服务器（地址为空时），免手动填 100.x。 */
+    /**
+     * 组网成功后处理在线对端（小主机的组网地址）：
+     * - 还没有家庭服务器地址：先经组网代理验证对端 /api/discover 的
+     *   hostname 与对端名单一致，验证通过才保存为生效地址；
+     *   验证失败不保存、不清令牌（与局域网发现同一原则）。
+     * - 已有地址（多为局域网）：hostname 与已保存小主机一致时，把组网
+     *   地址记为备用双地址（不切换、不清令牌），离家后自动回退；
+     *   hostname 对不上/未知则不记，避免把令牌发给别的对端。
+     */
     protected void maybeAutoPickPeer(JSONObject status) {
-        if (!serverBase().isEmpty() || serverInput == null) return;
+        if (serverInput == null) return;
         try {
             org.json.JSONArray list = status.optJSONObject("peers") == null ? null
                     : status.optJSONObject("peers").optJSONArray("list");
@@ -568,14 +582,60 @@ abstract class SettingsModule extends NetModule {
                 if (peer == null || !peer.optBoolean("online")) continue;
                 org.json.JSONArray ips = peer.optJSONArray("ips");
                 if (ips == null || ips.length() == 0) continue;
-                String addr = "http://" + ips.optString(0) + ":8765";
-                serverInput.setText(addr);
-                boolean clearedTokens = saveServerAddress(addr);
-                Toast.makeText(this, "已自动连接小主机 "
-                        + peer.optString("hostname") + "（" + addr + "）"
-                        + (clearedTokens ? "，请重新加入家庭" : ""),
-                        Toast.LENGTH_LONG).show();
-                checkChatConnection();
+                String ip = ips.optString(0).trim();
+                if (ip.isEmpty()) continue;
+                String addr = "http://" + ip + ":8765";
+                String peerHost = peer.optString("hostname").trim();
+                if (addr.equals(serverBase())
+                        || addr.equals(autoPickTriedAddr)) return;
+                // 已是保存的备用地址就不用再验证
+                if (isKnownServerBase(addr)) return;
+                autoPickTriedAddr = addr;
+                ioExecute(() -> {
+                    String verifiedHost = "";
+                    HttpURLConnection c = null;
+                    try {
+                        // 裸连验证（openConn 对组网地址走本机代理），不带令牌
+                        c = openConn(addr + "/api/discover");
+                        c.setConnectTimeout(4000);
+                        c.setReadTimeout(4000);
+                        if (c.getResponseCode() == 200) {
+                            JSONObject o = new JSONObject(new String(
+                                    readAllBytesCompat(c.getInputStream()),
+                                    StandardCharsets.UTF_8));
+                            if ("family-nas".equals(o.optString("service"))) {
+                                verifiedHost = o.optString("hostname").trim();
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        // 验证失败：下面不保存任何东西
+                    } finally {
+                        if (c != null) c.disconnect();
+                    }
+                    String vh = verifiedHost;
+                    handler.post(() -> {
+                        if (vh.isEmpty()
+                                || (!peerHost.isEmpty() && !peerHost.equals(vh))) {
+                            // 验证失败不保存、不清令牌；允许下轮状态轮询重试
+                            autoPickTriedAddr = "";
+                            return;
+                        }
+                        if (serverBase().isEmpty()) {
+                            serverInput.setText(addr);
+                            boolean clearedTokens = saveServerAddress(addr, vh);
+                            Toast.makeText(this, "已自动连接小主机 "
+                                    + vh + "（" + addr + "）"
+                                    + (clearedTokens ? "，请重新加入家庭" : ""),
+                                    Toast.LENGTH_LONG).show();
+                            checkChatConnection();
+                        } else if (rememberAlternateAddress(addr, vh)) {
+                            Toast.makeText(this,
+                                    "已保存组网备用地址，离家后会自动切换连接",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                        // hostname 与当前小主机对不上：不记备用地址，静默跳过
+                    });
+                });
                 return;
             }
         } catch (Exception ignored) { }

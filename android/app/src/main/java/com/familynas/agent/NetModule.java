@@ -201,19 +201,27 @@ abstract class NetModule extends FilesModule {
                     break;
                 }
             }
-            String useIp = chosen != null ? chosen : ip;
             boolean verified = chosen != null;
-            String addr = "http://" + useIp + ":" + port;
+            String addr = "http://" + (verified ? chosen : ip) + ":" + port;
             handler.post(() -> {
+                if (!verified) {
+                    // 验证失败（连不上或 hostname 对不上）：不保存地址、
+                    // 不清令牌、不动现有连接，避免一次误发现就把已加入的
+                    // 家庭配置冲掉。用户确认小主机在线后可重新自动查找，
+                    // 或手动填地址保存。
+                    Toast.makeText(this, "验证没通过：刚没连上选中的小主机"
+                            + (host.isEmpty() ? "" : "（" + host + "）")
+                            + "，或连到的不是它。已保留原地址和加入状态，"
+                            + "请确认小主机在线、手机连同一 WiFi 后重新自动查找",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
                 serverInput.setText(addr);
-                boolean clearedTokens = saveServerAddress(addr);
+                boolean clearedTokens = saveServerAddress(addr, host);
                 String msg = "已找到小主机" + (host.isEmpty() ? "" : "（" + host + "）")
                         + "，已填入并保存：" + addr;
                 if (clearedTokens) {
                     msg += "。服务器已更换，请在设置页重新加入家庭";
-                }
-                if (!verified) {
-                    msg += "。但刚验证没连上，请确认小主机在线后点“测试连接”重试";
                 }
                 if (!o.optBoolean("configured") || o.optBoolean("need_activation")) {
                     msg += "。它尚未配置组网，管理员可在下方粘贴机密或 HC2: 授权码后点“下发组网配置到小主机”";

@@ -2,7 +2,7 @@
 
 把闲置小主机刷成 Debian，作家庭 NAS 和家庭聊天服务器。客户不需要敲命令行，客服远程完成检测、安装和部署。
 
-> **当前状态（2026-12-19，开发/测试中，未真机验收）**：组网、远程检测、弹窗确认、家庭聊天/文件、APK 界面已在云端与同机 Termux 后端测试；**Debian 引导写入（ESP/BCD）与重启尚未实现**，安装流程目前只到 staged（准备好 preseed/镜像校验），**还不能真正刷入 Debian**；Debian 首次开机自动回连的代码已写好但**未经真机验证**；语音/视频通话为**界面占位（开发中，WebRTC 未接入，还不能通话）**；APK 为 debug 签名测试包，正式分发前需 release 签名。真机验收（Windows 小主机刷 Debian、真手机刷 root）完成前，不要当成可售卖的刷机服务。进度以 `PLAN.md` 为准。
+> **当前状态（2026-12-20，开发/测试中，未真机验收）**：组网、远程检测、弹窗确认、家庭聊天/文件、APK 界面已在云端与同机 Termux 后端测试；**Debian 引导写入（ESP/BCD）与重启尚未实现**，安装流程目前只到 staged（准备好 preseed/镜像校验），**还不能真正刷入 Debian**；Debian 首次开机自动回连的代码已写好但**未经真机验证**；语音/视频通话为**界面占位（开发中，WebRTC 未接入，还不能通话）**；APK 默认 debug 签名测试包（配齐 release 签名 Secret 后 CI 自动改出 release 签名包并验签，未配时产物明确标注 debug）；组网令牌按用户决定先保留构建注入写死。真机验收（Windows 小主机刷 Debian、真手机刷 root）完成前，不要当成可售卖的刷机服务。进度以 `PLAN.md` 为准。
 
 ## 客户使用说明
 
@@ -14,7 +14,7 @@
 > **整盘清空警告**：安装 Debian 会清空小主机整块硬盘，原 Windows 和里面的文件都会没了。没备份不要点确认。
 
 ### NAS 版（`family-nas-agent.exe`）
-1. 组网机密已由客服构建 exe 时写死，客户不用注册 Tailscale、不用填任何机密，双击即自动加入客服组网（ACL 隔离：只有客服能连你的机器，客户之间互连不上）
+1. 组网令牌按用户决定先保留构建注入写死：客服构建 exe 时已写死，客户不用注册 Tailscale、不用填任何机密，双击即自动加入客服组网（ACL 隔离：只有客服能连你的机器，客户之间互连不上）
 2. 手机和小主机连**同一个 WiFi/同一个路由器**（小主机插网线、手机连该路由器 WiFi 也可以），手机端会自动查找局域网里的小主机；找不到先看下面“路由器 AP 隔离排查”
 3. 双击 exe，浏览器会自动打开首次配置窗口（SmartScreen 拦截时点“更多信息 → 仍要运行”）。窗口里有：当前状态、配对码、管理员选项、暂停/恢复远程控制按钮。打开后会自动连接组网
 4. 不用填机密（管理员选项仅客服调试/换网时用，客户不要改，改了会脱离客服组网、客服连不上）
@@ -53,7 +53,7 @@
 - 刷机中断或无法进入系统：开机按主板启动热键（`F12` / `F11` / `F8` / `ESC`）选回 Windows Boot Manager，或参考 `docs/DEBIAN_INSTALL_DESIGN.md` 用 U 盘引导救援
 
 ## Android 端路线说明
-- **APK 安装包（推荐，debug 测试包）**：工作流 `agent-apk` 产物已将 `libnasagent.so`（`arm64-v8a` 与 `x86_64`）打包进 `android/` 工程，内置前台服务 `AgentService` 与原生界面（聊天、家庭成员、文件、AI、设置、局域网自动发现小主机与下发组网配置）。语音/视频/多人视频通话目前只是界面占位（入口已标注“开发中”），还不能真正通话。
+- **APK 安装包（推荐；未配 release 签名 Secret 时为 debug 测试包，配齐后 CI 出 release 签名包）**：工作流 `agent-apk` 产物已将 `libnasagent.so`（`arm64-v8a` 与 `x86_64`）打包进 `android/` 工程，内置前台服务 `AgentService` 与原生界面（聊天、家庭成员、文件、AI、设置、局域网自动发现小主机与下发组网配置）。语音/视频/多人视频通话目前只是界面占位（入口已标注“开发中”），还不能真正通话。
 - **文件页**：连接小主机并加入家庭后，可浏览小主机文件（照片/视频/文档/音乐/下载/备份六个分类文件夹）、看存储容量、搜索、上传（单文件最大 2GB，同名自动改名不覆盖）、下载到手机「下载」目录、新建文件夹、重命名、删除。文件存在小主机 `/srv/nas`（与 Samba 共享同一目录，电脑共享里看到的是同一份）；刷机前/Termux 测试时存在 agent 状态目录 `files/`。程序/脚本类文件（exe 等）不允许上传，分类文件夹不能改名删除。
 - **Termux 二进制方案**：`agent-binaries` 中的 `family-nas-agent-android-arm64` 也可继续直接在 Termux 下运行（已在真机验证），适合不装 APK 的场景。
 
@@ -61,11 +61,11 @@
 - `agent/` NAS 版代理（Windows/安卓/Linux 同一份 Go 代码）
 - `phone-root/` 手机刷机版代理，独立 exe（说明见 `phone-root/README.md`）
 - `docs/DEBIAN_INSTALL_DESIGN.md` Windows → Debian 无人值守安装方案与 U 盘救援说明
-- `deploy/` Debian 上 NAS/聊天服务部署清单（`docker-compose.yml`、`init-nas-dirs.sh`、`check-env.sh`、`family-nas-agent.service`；`.env` 含明文密码，chmod 600 且不要提交）
+- `deploy/` Debian 上 NAS/聊天服务部署清单（`docker-compose.yml`、`init-nas-dirs.sh`、`check-env.sh`、`up.sh`、`backup.sh`/`restore.sh`、`family-nas-agent.service`；`.env` 含明文密码，chmod 600 且不要提交；端口默认只绑 127.0.0.1，局域网访问在 `.env` 设 `BIND_ADDR=小主机局域网IP`；备份/恢复说明见 `docs/BACKUP_RESTORE.md`）
 - `tools/operator.py` 客服备用操作工具（手册见 `docs/OPERATOR_MANUAL.md`）；`tools/make_customer_exe.py` 已下线
-- 组网机密构建时从仓库 Secret `TS_AUTHKEY` 注入 exe/APK（带 tag:customer，ACL 隔离），客户零输入
+- 组网令牌按用户决定先保留构建注入写死：构建时从仓库 Secret `TS_AUTHKEY` 注入 exe/APK（带 tag:customer，ACL 隔离），客户零输入
 - `PLAN.md` 完善清单
 - `REQUIREMENTS.txt` 项目既定决定
 - `MUSE_REVIEW.txt` 审查建议
 
-构建：推送 GitHub 后由 Actions 工作流构建 exe/APK（先过 check job），刷机版产物为含固定版本 platform-tools（r37.0.1，SHA256 校验）的 zip；产物附 `SHA256SUMS.txt`/`BUILD_INFO.txt`，exe 未签名、APK 为 debug 签名（见顶部状态说明）。
+构建：推送 GitHub 后由 Actions 工作流构建（先过 check job）。含注入令牌的 exe/APK 产物仅限 main 分支 push 与手动 workflow_dispatch；PR 与非 main push 只跑检查（含不注入机密、不上传产物的 APK 编译检查），拿不到机密。APK 的 versionCode 取 CI 运行号递增；配齐四个 Android 签名 Secret 时出 release 签名包并验签，未配时明确标注 debug 测试包。刷机版产物为含固定版本 platform-tools（r37.0.1，SHA256 校验）的 zip；产物附 `SHA256SUMS.txt`/`BUILD_INFO.txt`，exe 未签名（见顶部状态说明）。

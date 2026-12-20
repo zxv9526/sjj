@@ -87,12 +87,14 @@ abstract class ChatModule extends CallModule {
         voiceCallBtn.setMinHeight(dp(TOUCH_MIN));
         voiceCallBtn.setGravity(Gravity.CENTER);
         voiceCallBtn.setPadding(dp(10), dp(12), dp(2), dp(12));
+        voiceCallBtn.setContentDescription("语音通话（开发中）");
         voiceCallBtn.setOnClickListener(v -> showCallPlaceholder(false));
         titleRow.addView(voiceCallBtn);
         TextView videoCallBtn = text("📹", 20, GREEN, true);
         videoCallBtn.setMinHeight(dp(TOUCH_MIN));
         videoCallBtn.setGravity(Gravity.CENTER);
         videoCallBtn.setPadding(dp(8), dp(12), dp(2), dp(12));
+        videoCallBtn.setContentDescription("视频通话（开发中）");
         videoCallBtn.setOnClickListener(v -> showCallPlaceholder(true));
         titleRow.addView(videoCallBtn);
         TextView searchBtn = text("🔍 搜索", 15, GREEN, true);
@@ -526,7 +528,8 @@ abstract class ChatModule extends CallModule {
                 body = new String(readAllBytesCompat(in), StandardCharsets.UTF_8);
             }
             JSONObject root = new JSONObject(body);
-            if (!serverBase().equals(root.optString("server"))) return false;
+            // 缓存属于同一台小主机即可恢复：双地址（局域网/组网）任一都算
+            if (!isKnownServerBase(root.optString("server"))) return false;
             org.json.JSONArray arr = root.optJSONArray("entries");
             if (arr == null) return false;
             lastMsgId = Math.max(0, root.optLong("last_msg_id"));
@@ -644,7 +647,9 @@ abstract class ChatModule extends CallModule {
      */
     protected void pollMessages() {
         String base = serverBase();
-        if (base.isEmpty() || pollingMessages || !polling) return;
+        // 前台 3 秒轮询；后台（进程存活时）由 msgPollRunnable 降频到
+        // 30 秒继续轮询并发通知。polling 表示前台，不再作为轮询开关。
+        if (base.isEmpty() || pollingMessages || destroyed) return;
         pollingMessages = true;
         final long reqSince = lastMsgId;
         final String expectedBase = base;
@@ -655,7 +660,8 @@ abstract class ChatModule extends CallModule {
                 org.json.JSONArray arr = o.optJSONArray("messages");
                 handler.post(() -> {
                     pollingMessages = false;
-                    if (!expectedBase.equals(serverBase())) return;
+                    // 双地址回退可能已切换生效地址，同机结果仍有效
+                    if (!isKnownServerBase(expectedBase)) return;
                     // 服务端 last_id 比游标还小 = 小主机数据被重置/换了存储，
                     // id 从头编号；不清游标会永远跳过新消息
                     long serverLast = o.optLong("last_id", -1);
@@ -685,6 +691,9 @@ abstract class ChatModule extends CallModule {
                     }
                     setChatConn(true, "已连接家庭服务器");
                     boolean changed = false;
+                    int newIncoming = 0;
+                    String lastFrom = "";
+                    String lastText = "";
                     if (arr != null) {
                         String me = mySenderName();
                         for (int i = 0; i < arr.length(); i++) {
@@ -727,8 +736,13 @@ abstract class ChatModule extends CallModule {
                                 e.state = "sent";
                                 chatEntries.add(e);
                                 renderEntry(e, null);
-                                if (!mine && currentPage != 0) {
-                                    setUnread(unreadCount + 1);
+                                if (!mine) {
+                                    newIncoming++;
+                                    lastFrom = from;
+                                    lastText = txt;
+                                    if (currentPage != 0) {
+                                        setUnread(unreadCount + 1);
+                                    }
                                 }
                                 if (mine && e.statusView != null) {
                                     e.statusView.setText("已发送");
@@ -740,14 +754,18 @@ abstract class ChatModule extends CallModule {
                         trimChatEntries();
                         persistChatCache();
                     }
-                    if (o.optBoolean("has_more") && polling) {
+                    // 后台收到家人新消息发系统通知；前台靠未读角标
+                    if (!polling && newIncoming > 0) {
+                        notifyNewMessages(newIncoming, lastFrom, lastText);
+                    }
+                    if (o.optBoolean("has_more")) {
                         handler.postDelayed(this::pollMessages, 300);
                     }
                 });
             } catch (Exception e) {
                 handler.post(() -> {
                     pollingMessages = false;
-                    if (expectedBase.equals(serverBase())) {
+                    if (isKnownServerBase(expectedBase)) {
                         setChatConn(false, "未连接家庭服务器，请确认小主机已开机");
                     }
                 });
@@ -782,7 +800,7 @@ abstract class ChatModule extends CallModule {
             boolean ok = httpOk(base + "/health") || httpOk(base + "/api/messages");
             handler.post(() -> {
                 checkingConnection = false;
-                if (!base.equals(serverBase())) return;
+                if (!isKnownServerBase(base)) return;
                 setChatConn(ok, ok
                         ? "已连接家庭服务器"
                         : "连不上小主机（" + base + "），确认小主机在线、组网服务已启动");
@@ -844,7 +862,7 @@ abstract class ChatModule extends CallModule {
         ioExecute(() -> {
             long serverId = postMessage(base, e.serverText);
             handler.post(() -> {
-                if (!chatEntries.contains(e) || !base.equals(serverBase())) {
+                if (!chatEntries.contains(e) || !isKnownServerBase(base)) {
                     return; // 期间切换了服务器，条目已随旧状态清掉
                 }
                 if (serverId >= 0) {

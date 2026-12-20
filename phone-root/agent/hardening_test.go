@@ -251,7 +251,9 @@ func TestBackupVerifyBindsDetectedAndHashRecheck(t *testing.T) {
 	writeTestImage(t, filepath.Join(backupDir, "vbmeta.img"), "AVB0", 8192)
 	backupBindMu.Lock()
 	lastDetect = detectSnapshot{Serial: "SERIAL123", Device: "panther",
-		Fingerprint: testFingerprint, Battery: 90, BatteryKnown: true, At: time.Now()}
+		Fingerprint: testFingerprint, Model: "Pixel 7", Version: "1234567",
+		Slot: "a", SlotKnown: true, ABUpdate: true,
+		Battery: 90, BatteryKnown: true, At: time.Now()}
 	backupBindMu.Unlock()
 	oldList := listDevicesFn
 	listDevicesFn = func(ctx context.Context) deviceLists {

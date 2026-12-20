@@ -6,8 +6,8 @@ exe 不是只能 Muse 连。它在客户组网里开了一个标准 HTTP 接口�
 请求头带配对令牌 `X-Agent-Token`）。谁能进客户的组网、谁有配对令牌，
 谁就能操作。所以备用方案成立，但有两个前提，缺一不可：
 
-1. **操作者要在客服组网内**：exe/APK 构建时已注入带 tag:customer 的
-   组网机密，客户双击自动入网，客户无需注册/填写任何机密，也不要让客户
+1. **操作者要在客服组网内**：组网令牌按用户决定先保留构建注入写死，
+   exe/APK 构建时已注入带 tag:customer 的组网机密，客户双击自动入网，客户无需注册/填写任何机密，也不要让客户
    共享节点或生成 key（会破坏 ACL 隔离）。ACL 只允许管理员/operator
    连客户机 8765，客户之间互连不上。控制后端已部署在客服开发服务器，
    优先经后端操作；operator.py 直连为备用。
@@ -106,7 +106,13 @@ python operator.py --host 新100.x exec "uname -a; systemctl is-enabled family-n
 `health` 通 + `exec` 能跑 = 远程控制闭环接管成功。之后 NAS 服务
 （Docker/Samba/Immich）**不会自动部署**：preseed 只建了 `/srv/*` 目录，
 需客服经 `exec` 按 `deploy/` 手动装 Docker、`init-nas-dirs.sh`、
-填 `.env` 强密码再 `docker compose up -d`，不要跟客户说刷完即是 NAS。
+填 `.env` 强密码再 `sudo bash deploy/up.sh`（先过 check-env 门禁；直接
+`docker compose up` 也会被 compose 内 env-check 拦弱密码）。端口默认只绑
+127.0.0.1，家里设备要用 Samba/Immich 时在 `.env` 设 `BIND_ADDR=小主机局域网IP`
+再重启服务，不要在路由器做端口转发。不要跟客户说刷完即是 NAS。
+备份/恢复走 `deploy/backup.sh` / `deploy/restore.sh`（包内含密码与配对令牌，
+按机密保管），流程与演练清单见 `docs/BACKUP_RESTORE.md`；真机演练未做前
+不要对客户承诺可恢复。
 
 ### 健康检查 / 心跳
 
