@@ -30,6 +30,7 @@ type diskInfo struct {
 	PartitionStyle string `json:"partition_style"`
 	BusType        string `json:"bus_type"`
 	IsBoot         bool   `json:"is_boot"`
+	IsSystem       bool   `json:"is_system"`
 	Removable      bool   `json:"removable"`
 	Size           string `json:"size"`
 	Raw            string `json:"raw"`
@@ -418,6 +419,8 @@ func parseDiskInfos(parsed map[string]any) []diskInfo {
 				d.BusType = tok[len("Bus="):]
 			case strings.HasPrefix(low, "boot="):
 				d.IsBoot = strings.EqualFold(tok[len("Boot="):], "true")
+			case strings.HasPrefix(low, "system="):
+				d.IsSystem = strings.EqualFold(tok[len("System="):], "true")
 			case strings.HasPrefix(low, "removable="):
 				v := tok[len("Removable="):]
 				// 值不是明确的 false 一律按 removable 处理（fail-closed）：
@@ -625,7 +628,7 @@ try {
       number="$($_.Number)"; model=$model.Trim(); serial_number=$serial.Trim();
       serial_win32=$serialWin32.Trim(); size_bytes=[int64]$_.Size;
       bus_type="$($_.BusType)"; partition_style="$($_.PartitionStyle)";
-      is_boot=[bool]$_.IsBoot; media_type=$(if($dd){"$($dd.MediaType)"}else{""})
+      is_boot=[bool]$_.IsBoot; is_system=[bool]$_.IsSystem; media_type=$(if($dd){"$($dd.MediaType)"}else{""})
     }
   }
 } catch {}
@@ -641,6 +644,7 @@ type windowsDiskIdentityRow struct {
 	BusType        string `json:"bus_type"`
 	PartitionStyle string `json:"partition_style"`
 	IsBoot         bool   `json:"is_boot"`
+	IsSystem       bool   `json:"is_system"`
 	MediaType      string `json:"media_type"`
 }
 
@@ -749,6 +753,10 @@ func enrichDiskIdentities(ctx context.Context, disks []diskInfo) ([]diskInfo, st
 		if out[i].BusType == "" {
 			out[i].BusType = r.BusType
 		}
+		// 启动/系统盘标记两来源任一为真即按真处理（fail-closed）：
+		// detect 没输出 System= 时以身份查询为准，绝不因缺字段放行。
+		out[i].IsBoot = out[i].IsBoot || r.IsBoot
+		out[i].IsSystem = out[i].IsSystem || r.IsSystem
 	}
 	if len(byNumber) > 0 {
 		uncertain = true
@@ -868,7 +876,7 @@ func evaluateDebianPrecheck(ctx context.Context) debianPrecheckResult {
 	}
 	knownIdentity := 0
 	for _, d := range disks {
-		if validateDiskIdentity(d) == "" && !isRemovableOrUSB(d) {
+		if validateDiskIdentity(d) == "" && !isRemovableOrUSB(d) && !isBootOrSystemDisk(d) {
 			knownIdentity++
 		}
 	}
@@ -1024,6 +1032,11 @@ func isSafeTargetDisk(d string) bool {
 // isRemovableOrUSB 移动盘判定：detect 标记 Removable 或总线为 USB
 // 任一成立即视为移动盘，绝不作为 Debian 安装目标（防刷错 U 盘/
 // 移动硬盘）。显式指定 target_disk 也不能绕过。
+// isBootOrSystemDisk 启动盘（ESP/BCD 所在）或系统盘（Windows 所在）
+// 一律拒绝作为整盘擦除目标：引导写入/双系统 BootNext 未真机验证前，
+// 擦掉它等于客户进不去系统。显式 target_disk 也不能绕过，无 override。
+func isBootOrSystemDisk(d diskInfo) bool { return d.IsBoot || d.IsSystem }
+
 func isRemovableOrUSB(d diskInfo) bool {
 	return d.Removable || strings.EqualFold(strings.TrimSpace(d.BusType), "USB")
 }
@@ -1136,6 +1149,9 @@ func resolveTargetDiskWithIdentity(requested string, disks []diskInfo, expected 
 			return "", diskIdentity{}, "检测到多块硬盘，请在 target_disk 明确指定目标盘（如 /dev/nvme0n1 或 /dev/sda），并核对型号/序列号/容量"
 		}
 		d := disks[0]
+		if isBootOrSystemDisk(d) {
+			return "", diskIdentity{}, fmt.Sprintf("唯一检测到的磁盘为启动/系统盘（Disk %s IsBoot=%v IsSystem=%v），拒绝整盘擦除（fail-closed）；双系统/BootNext 未真机验证前不对系统盘启用 Debian 引导写入", d.Number, d.IsBoot, d.IsSystem)
+		}
 		if isRemovableOrUSB(d) {
 			return "", diskIdentity{}, fmt.Sprintf("唯一检测到的磁盘为 removable/USB 设备（Bus=%s Removable=%v），拒绝自动选中，也不能显式指定为目标盘；请拔掉移动设备后重试", d.BusType, d.Removable)
 		}
@@ -1169,6 +1185,9 @@ func resolveTargetDiskWithIdentity(requested string, disks []diskInfo, expected 
 				knownStr = "无（检测到的磁盘总线均不可映射）"
 			}
 			return "", diskIdentity{}, fmt.Sprintf("target_disk %s 不在检测到的磁盘列表中（检测到可映射设备: %s），拒绝安装（fail-closed）", targetDisk, knownStr)
+		}
+		if isBootOrSystemDisk(d) {
+			return "", diskIdentity{}, fmt.Sprintf("target_disk %s 对应启动/系统盘（Disk %s IsBoot=%v IsSystem=%v），拒绝整盘擦除（fail-closed）；请改选非系统数据盘，双系统方案真机验证前不擦系统盘", targetDisk, d.Number, d.IsBoot, d.IsSystem)
 		}
 		if isRemovableOrUSB(d) {
 			return "", diskIdentity{}, fmt.Sprintf("target_disk %s 对应 removable/USB 磁盘（Disk %s Bus=%s Removable=%v），拒绝安装；请改选内置盘", targetDisk, d.Number, d.BusType, d.Removable)
@@ -1387,7 +1406,34 @@ func maskPreseedPreview(preseed string, secrets ...string) string {
 	return longBase64Re.ReplaceAllString(out, "***")
 }
 
+// preseedSerialGate 安装器内序列号复核（early_command，partman 之前）：
+// Linux 设备名只是按 Windows Disk Number 推测的，枚举顺序不同就会擦错盘。
+// 门禁要求 /dev/disk/by-id 下存在含目标序列号的链接且 readlink -f 指向
+// targetDisk，否则无限等待（停在安装器、不进 partman、不擦任何盘，
+// Windows 仍可重启回去）。无序列号/序列号含非法字符同样停住（fail-closed）。
+// 注意：by-id 命名含型号_序列号，序列号中的空格在 udev 里变下划线，
+// 这里同时试原样与空格转下划线两种形态。
+func preseedSerialGate(targetDisk, serial string) string {
+	serial = strings.TrimSpace(serial)
+	safe := serial != ""
+	for _, r := range serial {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-' || r == ' ') {
+			safe = false
+		}
+	}
+	if !safe || !isSafeTargetDisk(targetDisk) {
+		return "echo 'family-nas: target disk serial unknown, halting before partitioning (fail-closed)'; while true; do sleep 3600; done"
+	}
+	alt := strings.ReplaceAll(serial, " ", "_")
+	return fmt.Sprintf("ok=0; for l in /dev/disk/by-id/*; do case \"$l\" in *%s*|*%s*) [ \"$(readlink -f \"$l\")\" = %s ] && ok=1;; esac; done; if [ \"$ok\" != 1 ]; then echo 'family-nas: by-id serial %s does not resolve to %s, halting before partitioning (fail-closed)'; while true; do sleep 3600; done; fi",
+		serial, alt, targetDisk, serial, targetDisk)
+}
+
 func buildDebianPreseed(mirrorHost, username, password, targetDisk string, agentOpts debianAgentOptions) string {
+	return buildDebianPreseedWithIdentity(mirrorHost, username, password, targetDisk, diskIdentity{LinuxDevice: targetDisk}, agentOpts)
+}
+
+func buildDebianPreseedWithIdentity(mirrorHost, username, password, targetDisk string, id diskIdentity, agentOpts debianAgentOptions) string {
 	// firstboot 脚本与 systemd 单元以 base64 嵌入 late_command，在目标
 	// 系统内解码落盘（目标系统 coreutils 必有 base64），避免 preseed
 	// 里的 shell 转义；整行长度为数 KB，d-i sh 可承受。脚本含机密
@@ -1433,6 +1479,8 @@ d-i passwd/username string %s
 d-i passwd/user-password password %s
 d-i passwd/user-password-again password %s
 d-i user-setup/allow-password-weak boolean true
+# target disk identity: model=%s serial=%s size_bytes=%d (by-id serial gate below must pass before partman)
+d-i preseed/early_command string %s
 d-i partman-auto/disk string %s
 d-i partman-auto/method string regular
 d-i partman-lvm/device_remove_lvm boolean true
@@ -1450,7 +1498,7 @@ d-i grub-installer/only_debian boolean true
 d-i grub-installer/bootdev string %s
 d-i preseed/late_command string %s
 d-i finish-install/reboot_in_progress note
-`, mirrorHost, username, password, password, targetDisk, targetDisk, lateCommand)
+`, mirrorHost, username, password, password, id.Model, id.SerialNumber, id.SizeBytes, preseedSerialGate(targetDisk, id.SerialNumber), targetDisk, targetDisk, lateCommand)
 }
 
 type debianProgressWriter struct {
@@ -1828,6 +1876,9 @@ func validateStagedArtifacts(workDir, kernelSHA, initrdSHA string, id diskIdenti
 		"d-i partman-auto/disk string " + id.LinuxDevice,
 		"d-i grub-installer/bootdev string " + id.LinuxDevice,
 		"WARNING: this preseed contains secrets",
+		"d-i preseed/early_command string ",
+		"serial=" + id.SerialNumber,
+		"halting before partitioning (fail-closed)",
 	} {
 		if !strings.Contains(content, want) {
 			return fmt.Errorf("staged preseed missing %q", want)
@@ -2019,6 +2070,14 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// staged 复用防线：已有 staged 且目标身份/plan 与本次不同，旧
+	// preseed 立即清理，绝不让旧确认/旧 preseed 被新请求复用；
+	// 本次仍须走完新 plan 确认（上方已消费）+ 下载后身份复查。
+	if prior := getDebianState(); prior.State == "staged" && prior.WorkDir != "" &&
+		(prior.TargetIdentity == nil || prior.TargetIdentity.identityKey() != targetIdentity.identityKey()) {
+		_ = cleanupStagedPreseed(prior.WorkDir, "superseded-by-new-identity")
+	}
+
 	username := "nas"
 	password, err := generatePassword()
 	if err != nil {
@@ -2045,7 +2104,7 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		Token:     token,
 		Config:    cfg,
 	}
-	preseed := buildDebianPreseed(req.MirrorHost, username, password, targetDisk, agentOpts)
+	preseed := buildDebianPreseedWithIdentity(req.MirrorHost, username, password, targetDisk, targetIdentity, agentOpts)
 	maskedPreseed := maskPreseedPreview(preseed, password, token, cfg.AuthKey)
 	// danger 绑定全部落盘面：目标盘/镜像/kernel+initrd+agent 下载
 	// URL 与内容哈希/carry_over/dry_run/工作目录/preseed 内容哈希。
@@ -2269,6 +2328,22 @@ func handleDebianInstall(w http.ResponseWriter, r *http.Request) {
 		setDebianState(debianInstallState{State: "cancelled", MirrorHost: req.MirrorHost, WorkDir: workDir, TargetDisk: targetDisk, TargetIdentity: &targetIdentity, PlanID: planID, Username: username, Message: "已由您暂停，安装文件已下载但未进入 staged，preseed 机密文件已清理"})
 		writeJSON(w, map[string]any{"ok": false, "state": "cancelled", "error": "remote control paused by customer"})
 		return
+	}
+	// staged 前身份复查（TOCTOU）：下载耗时期间可能拔插/换盘，
+	// 重新检测并按期望序列号解析，身份变了立即清理 preseed 拒绝
+	// staged，绝不沿用下载前的确认结论。复查本身失败也 fail-closed。
+	{
+		fresh := evaluateDebianPrecheck(rctx)
+		_, freshID, freshErr := resolveTargetDiskWithIdentity(targetDisk, fresh.Disks, expectedDiskIdentity{
+			Model: targetIdentity.Model, Serial: targetIdentity.SerialNumber, SizeBytes: targetIdentity.SizeBytes,
+		})
+		if freshErr != "" || freshID.identityKey() != targetIdentity.identityKey() {
+			_ = cleanupStagedPreseed(workDir, "identity-recheck-failed")
+			msg := "staged 前目标盘身份复查失败（可能已换盘/拔插），preseed 机密文件已清理，拒绝 staged（fail-closed）: " + freshErr
+			setDebianState(debianInstallState{State: "blocked", MirrorHost: req.MirrorHost, WorkDir: workDir, TargetDisk: targetDisk, TargetIdentity: &targetIdentity, PlanID: planID, Username: username, Message: msg})
+			writeJSON(w, map[string]any{"ok": false, "state": "blocked", "error": msg, "esp_bcd_status": espBCDStatus, "boot_write_enabled": false})
+			return
+		}
 	}
 	// staged 校验：文件哈希/preseed 目标盘/权限/未过期全过才算 staged。
 	if err := validateStagedArtifacts(workDir, req.KernelSHA256, req.InitrdSHA256, targetIdentity, time.Now()); err != nil {

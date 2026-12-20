@@ -108,9 +108,34 @@ abstract class ChatModule extends CallModule {
         });
         titleRow.addView(searchBtn);
         header.addView(titleRow);
-        chatConnView = text("未连接家庭服务器", 14, cSub, false);
-        chatConnView.setPadding(dp(20), 0, dp(20), dp(12));
-        header.addView(chatConnView);
+        // 连接状态大卡片：一眼看清在线/离线，整卡可点进设置处理
+        connCard = new LinearLayout(this);
+        connCard.setOrientation(LinearLayout.HORIZONTAL);
+        connCard.setGravity(Gravity.CENTER_VERTICAL);
+        connCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout.LayoutParams cclp = matchWrap(0);
+        cclp.leftMargin = dp(16); cclp.rightMargin = dp(16);
+        cclp.bottomMargin = dp(12);
+        connCard.setLayoutParams(cclp);
+        connCard.setMinimumHeight(dp(touchDp(64)));
+        connDot = text("●", 18, 0xFFE65100, true);
+        connDot.setGravity(Gravity.CENTER);
+        connCard.addView(connDot);
+        LinearLayout connCol = new LinearLayout(this);
+        connCol.setOrientation(LinearLayout.VERTICAL);
+        connCol.setPadding(dp(12), 0, 0, 0);
+        connCol.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        connTitle = text("小主机未连接", SP_HEAD, 0xFFE65100, true);
+        connCol.addView(connTitle);
+        chatConnView = text("未连接家庭服务器", SP_SUB, cSub, false);
+        connCol.addView(chatConnView);
+        connCard.addView(connCol);
+        TextView connArrow = text("设置 ›", SP_SUB, cSub, true);
+        connCard.addView(connArrow);
+        connCard.setOnClickListener(v -> showPage(4));
+        header.addView(connCard);
+        setChatConn(false, "未连接家庭服务器"); // 初始离线橙态，连上后变绿
         searchBar = new LinearLayout(this);
         searchBar.setOrientation(LinearLayout.HORIZONTAL);
         searchBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -161,7 +186,7 @@ abstract class ChatModule extends CallModule {
         plusBtn.setTextSize(22);
         plusBtn.setTextColor(cText);
         plusBtn.setBackground(roundBg(cBg, 8));
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(52), dp(48));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(touchDp(52)), dp(touchDp(48)));
         plp.rightMargin = dp(8);
         plusBtn.setLayoutParams(plp);
         plusBtn.setOnClickListener(v -> showAttachMenu());
@@ -222,7 +247,7 @@ abstract class ChatModule extends CallModule {
         sendBtn.setTextColor(Color.WHITE);
         sendBtn.setBackground(roundBg(GREEN, 8));
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                dp(76), dp(48));
+                dp(touchDp(76)), dp(touchDp(48)));
         slp.leftMargin = dp(10);
         sendBtn.setLayoutParams(slp);
         sendBtn.setOnClickListener(v -> sendMessage());
@@ -582,7 +607,18 @@ abstract class ChatModule extends CallModule {
         chatConnected = ok;
         if (chatConnView != null) {
             chatConnView.setText(label);
-            chatConnView.setTextColor(ok ? GREEN : cDanger);
+            chatConnView.setTextColor(cSub);
+        }
+        // 顶部大卡片：在绿/离线橙，标题先行、说明跟随 label
+        if (connCard != null) {
+            int accent = ok ? GREEN : (darkMode ? 0xFFFFAB73 : 0xFFE65100);
+            int bg = ok ? cNavSel : (darkMode ? 0xFF3D2408 : 0xFFFFF1E6);
+            connCard.setBackground(roundBg(bg, RADIUS_CARD));
+            if (connDot != null) connDot.setTextColor(accent);
+            if (connTitle != null) {
+                connTitle.setText(ok ? "小主机在线" : "小主机未连接");
+                connTitle.setTextColor(accent);
+            }
         }
         // 顶部断线横幅：未连接醒目提示（点击去设置），恢复自动消失
         if (connBanner != null) {

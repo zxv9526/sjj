@@ -166,7 +166,7 @@ public class MainActivity extends AiModule {
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             FrameLayout cell = new FrameLayout(this);
-            cell.setLayoutParams(new LinearLayout.LayoutParams(0, dp(56), 1f));
+            cell.setLayoutParams(new LinearLayout.LayoutParams(0, dp(touchDp(56)), 1f));
             TextView item = text(labels[i], SP_HEAD, cSub, false);
             item.setGravity(Gravity.CENTER);
             FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(

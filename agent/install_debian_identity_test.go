@@ -45,7 +45,7 @@ func resetInstructForTest(t *testing.T) {
 func TestParseDiskInfosExtendedIdentity(t *testing.T) {
 	modelB64 := base64.StdEncoding.EncodeToString([]byte("Samsung SSD 980 PRO"))
 	parsed := map[string]any{"DiskStyle": []string{
-		"0 GPT Bus=NVMe Boot=True Removable=False 512GB ModelB64=" + modelB64 + " Serial=S6B0NX0T123456 SizeBytes=512110190592",
+		"0 GPT Bus=NVMe Boot=False System=False Removable=False 512GB ModelB64=" + modelB64 + " Serial=S6B0NX0T123456 SizeBytes=512110190592",
 		"1 GPT Bus=SATA Boot=False Removable=False 1TB Model=WD-Blue SerialNumber=WD-WX123456 SizeBytes=1000204886016",
 	}}
 	disks := parseDiskInfos(parsed)
@@ -418,7 +418,7 @@ func TestValidateStagedArtifactsAndBootBlock(t *testing.T) {
 	kernelSHA, _, _ := fileSHA256(filepath.Join(workDir, "linux"))
 	initrdSHA, _, _ := fileSHA256(filepath.Join(workDir, "initrd.gz"))
 	id := testIdentity()
-	preseed := buildDebianPreseed("mirrors.example.com", "nas", "Password123456", id.LinuxDevice, debianAgentOptions{})
+	preseed := buildDebianPreseedWithIdentity("mirrors.example.com", "nas", "Password123456", id.LinuxDevice, id, debianAgentOptions{})
 	if _, err := writePreseedFile(workDir, preseed); err != nil {
 		t.Fatal(err)
 	}
@@ -520,5 +520,28 @@ func TestDebianInstallBootWriteRequestBlocked(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "not_implemented_not_verified") ||
 		!strings.Contains(rec.Body.String(), `"boot_write_enabled":false`) {
 		t.Errorf("boot write request must be explicitly blocked: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBootOrSystemDiskRejected(t *testing.T) {
+	for _, mut := range []func(*diskInfo){
+		func(d *diskInfo) { d.IsBoot = true },
+		func(d *diskInfo) { d.IsSystem = true },
+	} {
+		d := identDisk("0", "NVMe", "Samsung SSD 980", "S6B0NX0T123456", 512110190592)
+		mut(&d)
+		if _, _, errStr := resolveTargetDiskWithIdentity("/dev/nvme0n1", []diskInfo{d}, expectedDiskIdentity{}); errStr == "" {
+			t.Error("explicit boot/system disk must be rejected")
+		}
+		if _, _, errStr := resolveTargetDiskWithIdentity("", []diskInfo{d}, expectedDiskIdentity{}); errStr == "" {
+			t.Error("auto-selected boot/system disk must be rejected")
+		}
+	}
+	// preseed 无序列号时 by-id 门禁必须停住，不得放行擦除。
+	if g := preseedSerialGate("/dev/nvme0n1", ""); !strings.Contains(g, "halting before partitioning") {
+		t.Errorf("empty serial gate must halt: %s", g)
+	}
+	if g := preseedSerialGate("/dev/nvme0n1", "S6B0NX0T123456"); !strings.Contains(g, "/dev/disk/by-id") || !strings.Contains(g, "S6B0NX0T123456") {
+		t.Errorf("serial gate must check by-id: %s", g)
 	}
 }

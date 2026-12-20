@@ -29,17 +29,45 @@ fi
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
 
-staging="$(mktemp -d)"
+# staging 必须在备份目录同盘（不用 /tmp：/tmp 常是小 tmpfs，大备份会
+# 填满/假成功；同盘还能硬链接省空间）。空间先查：源总大小+10% 余量
+# 大于备份盘可用空间就中止，不边拷边失败留半包。
+staging="$(mktemp -d "$BACKUP_DIR/.staging.XXXXXX")"
 trap 'rm -rf "$staging"' EXIT
+src_bytes=0
+for d in "$NAS_DIR" "$IMMICH_LIBRARY_DIR" "$AGENT_STATE_DIR"; do
+  if [ -d "$d" ]; then
+    b="$(du -sb "$d" 2>/dev/null | awk '{print $1}')"; src_bytes=$((src_bytes + ${b:-0}))
+  fi
+done
+avail_bytes="$(df -B1 --output=avail "$BACKUP_DIR" 2>/dev/null | tail -1 | tr -d ' ')"
+if [ -n "$avail_bytes" ] && [ "$src_bytes" -gt 0 ]; then
+  need_bytes=$((src_bytes + src_bytes / 10 + 104857600))
+  # 硬链接同盘时实际占用远小于源大小，但 tar.gz 仍需一份空间，
+  # 按源大小估算偏保守，宁可提前中止也不填满磁盘。
+  if [ "$avail_bytes" -lt "$need_bytes" ]; then
+    echo "备份盘可用空间不足：可用 $avail_bytes 字节，源数据约 $src_bytes 字节（需含余量 $need_bytes），中止备份" >&2
+    exit 1
+  fi
+fi
 mkdir -p "$staging/nas" "$staging/immich-library" "$staging/agent-state"
 
-copy_tree() { # $1=源 $2=目标；源不存在只警告并在 manifest 标注
+missing_sources=0
+copy_tree() { # $1=源 $2=目标；源缺失默认报错中止（防假成功），
+  # 确实没装该组件时显式 ALLOW_MISSING_SOURCES=1 才跳过并标注。
   if [ -d "$1" ]; then
     cp -al "$1/." "$2/" 2>/dev/null || cp -a "$1/." "$2/"
     echo "已备份 $1"
+    echo "source_ok: $1 files=$(find "$2" -type f | wc -l) bytes=$(du -sb "$2" | awk '{print $1}')" >> "$staging/manifest.txt"
   else
-    echo "警告：$1 不存在，跳过（manifest 已标注）" >&2
+    missing_sources=$((missing_sources + 1))
     echo "missing: $1" >> "$staging/manifest.txt"
+    if [ "${ALLOW_MISSING_SOURCES:-}" = "1" ]; then
+      echo "警告：$1 不存在，ALLOW_MISSING_SOURCES=1 跳过（manifest 已标注）" >&2
+    else
+      echo "错误：备份源 $1 不存在，中止备份（不生成假成功包）；确认未装该组件时用 ALLOW_MISSING_SOURCES=1" >&2
+      exit 1
+    fi
   fi
 }
 
@@ -61,8 +89,18 @@ if [ -f "$DEPLOY_DIR/.env" ]; then
   install -m 600 "$DEPLOY_DIR/.env" "$staging/deploy.env"
   echo "已备份 deploy/.env（机密）"
 else
-  echo "警告：$DEPLOY_DIR/.env 不存在，跳过" >&2
   echo "missing: deploy/.env" >> "$staging/manifest.txt"
+  if [ "${ALLOW_MISSING_SOURCES:-}" = "1" ]; then
+    echo "警告：$DEPLOY_DIR/.env 不存在，ALLOW_MISSING_SOURCES=1 跳过" >&2
+  else
+    echo "错误：$DEPLOY_DIR/.env 不存在，中止备份（恢复时无密码配置等于假成功）；确认无 .env 时用 ALLOW_MISSING_SOURCES=1" >&2
+    exit 1
+  fi
+fi
+# agent 身份状态为空 = 包里没有配对令牌/组网配置，恢复后连不上，报错。
+if [ -z "$(find "$staging/agent-state" -type f -print -quit)" ] && [ "${ALLOW_MISSING_SOURCES:-}" != "1" ]; then
+  echo "错误：agent 状态目录为空（$AGENT_STATE_DIR 无文件），中止备份（防假成功）" >&2
+  exit 1
 fi
 
 db_status="skipped"
@@ -85,6 +123,17 @@ else
 fi
 echo "immich_db_dump: $db_status" >> "$staging/manifest.txt"
 
+# manifest 校验面：逐文件 SHA256 清单进包，恢复/演练可核对完整性；
+# 清单本身也记文件总数，生成后自检条数一致。
+(cd "$staging" && find . -type f ! -name manifest-files.txt -print0 | sort -z | xargs -0 sha256sum > manifest-files.txt)
+file_count="$(wc -l < "$staging/manifest-files.txt")"
+echo "files_total: $file_count" >> "$staging/manifest.txt"
+echo "missing_sources: $missing_sources" >> "$staging/manifest.txt"
+if [ "$file_count" -lt 2 ]; then
+  echo "错误：staging 几乎为空（$file_count 个文件），中止备份（防假成功）" >&2
+  exit 1
+fi
+
 stamp="$(date '+%Y%m%d-%H%M%S')"
 archive="$BACKUP_DIR/family-nas-backup-$stamp.tar.gz"
 tmp_archive="$BACKUP_DIR/.family-nas-backup-$stamp.tar.gz.tmp"
@@ -93,6 +142,16 @@ chmod 600 "$tmp_archive"
 mv -f "$tmp_archive" "$archive"
 (cd "$BACKUP_DIR" && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
 chmod 600 "$archive.sha256"
+# 成功前自检：归档可列、含 manifest 与逐文件清单、sha256 文件可验。
+# 任一失败删掉坏包并报错，绝不报“备份完成”。
+if ! tar -tzf "$archive" > "$staging/.tar-list" 2>/dev/null \
+  || ! grep -q 'manifest\.txt$' "$staging/.tar-list" \
+  || ! grep -q 'manifest-files\.txt$' "$staging/.tar-list" \
+  || ! (cd "$BACKUP_DIR" && sha256sum -c "$(basename "$archive").sha256" >/dev/null); then
+  echo "错误：备份包自检失败（tar 清单/manifest/sha256），删除坏包并中止" >&2
+  rm -f "$archive" "$archive.sha256"
+  exit 1
+fi
 
 echo "备份完成：$archive"
 echo "校验文件：$archive.sha256"

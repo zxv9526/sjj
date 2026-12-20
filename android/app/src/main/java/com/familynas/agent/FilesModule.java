@@ -84,6 +84,12 @@ abstract class FilesModule extends FamilyModule {
     protected LinearLayout filesBarFill;
     protected Button filesBackBtn;
     protected EditText filesSearchInput;
+    // 分类过滤：0 全部 / 1 照片 / 2 视频 / 3 文档（本地过滤已拉列表，不重复请求）
+    protected int filesFilter;
+    protected final TextView[] filesChips = new TextView[4];
+    protected org.json.JSONArray filesEntriesCache;
+    protected boolean filesTruncated;
+    protected String filesSearchQuery = "";
 
     protected LinearLayout buildFilesPage() {
         LinearLayout page = new LinearLayout(this);
@@ -165,6 +171,33 @@ abstract class FilesModule extends FamilyModule {
         headRow.addView(filesPathView);
         listCard.addView(headRow);
 
+        // 分类 chips：全部/照片/视频/文档，点选即过滤当前列表
+        LinearLayout chipRow = new LinearLayout(this);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        chipRow.setPadding(0, dp(12), 0, 0);
+        String[] chipLabels = {"全部", "照片", "视频", "文档"};
+        for (int i = 0; i < chipLabels.length; i++) {
+            final int idx = i;
+            TextView chip = text(chipLabels[i], SP_SUB + 1, cSub, true);
+            chip.setGravity(Gravity.CENTER);
+            chip.setMinHeight(dp(touchDp(40)));
+            chip.setPadding(dp(18), dp(8), dp(18), dp(8));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            if (i > 0) clp.leftMargin = dp(8);
+            chip.setLayoutParams(clp);
+            chip.setOnClickListener(v -> {
+                filesFilter = idx;
+                styleFilesChips();
+                renderFilteredFiles();
+            });
+            filesChips[i] = chip;
+            chipRow.addView(chip);
+        }
+        listCard.addView(chipRow);
+        styleFilesChips();
+
         LinearLayout actRow = new LinearLayout(this);
         actRow.setOrientation(LinearLayout.HORIZONTAL);
         actRow.setPadding(0, dp(10), 0, 0);
@@ -197,11 +230,12 @@ abstract class FilesModule extends FamilyModule {
     protected Button smallButton(String s) {
         Button b = new Button(this);
         b.setText(s);
-        b.setTextSize(SP_SUB+1);
+        b.setTextSize(scaledSp(SP_SUB + 1));
+        b.setTag("elder_scaled");
         b.setTextColor(cText);
         b.setBackground(roundBg(cInput, 8));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(TOUCH_MIN));
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(touchDp(TOUCH_MIN)));
         lp.leftMargin = dp(8);
         b.setLayoutParams(lp);
         return b;
@@ -309,21 +343,9 @@ abstract class FilesModule extends FamilyModule {
             setFilesBar(0);
         }
 
-        filesListView.removeAllViews();
-        org.json.JSONArray arr = o.optJSONArray("entries");
-        if (arr == null || arr.length() == 0) {
-            filesListView.addView(emptyState("这个文件夹是空的",
-                    "上传第一个文件进来，家人就能在这里看到。",
-                    "上传文件", () -> pickUploadFile()));
-        } else {
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject e = arr.optJSONObject(i);
-                if (e != null) filesListView.addView(entryRow(e));
-            }
-            if (o.optBoolean("truncated")) {
-                filesListView.addView(emptyRow("文件太多，只显示了前 1000 个。"));
-            }
-        }
+        filesEntriesCache = o.optJSONArray("entries");
+        filesTruncated = o.optBoolean("truncated");
+        renderFilteredFiles();
 
         if (filesPath.isEmpty()) {
             filesRecentCard.setVisibility(View.VISIBLE);
@@ -377,21 +399,80 @@ abstract class FilesModule extends FamilyModule {
                     filesPathView.setText("搜索：“" + q + "”");
                     filesBackBtn.setVisibility(View.VISIBLE);
                     filesRecentCard.setVisibility(View.GONE);
-                    filesListView.removeAllViews();
-                    if (arr == null || arr.length() == 0) {
-                        filesListView.addView(emptyRow("没找到名字里带“" + q + "”的文件。"));
-                    } else {
-                        for (int i = 0; i < arr.length(); i++) {
-                            JSONObject e = arr.optJSONObject(i);
-                            if (e != null) filesListView.addView(entryRow(e));
-                        }
-                    }
+                    filesEntriesCache = arr;
+                    filesTruncated = false;
+                    filesSearchQuery = q;
+                    renderFilteredFiles();
                 });
             } catch (Exception e) {
                 handler.post(() -> Toast.makeText(this,
                         "搜索失败，请确认小主机在线", Toast.LENGTH_SHORT).show());
             }
         });
+    }
+
+    /** chips 选中态：选中绿底白字，未选灰底。 */
+    protected void styleFilesChips() {
+        for (int i = 0; i < filesChips.length; i++) {
+            if (filesChips[i] == null) continue;
+            boolean sel = i == filesFilter;
+            filesChips[i].setBackground(roundBg(sel ? GREEN : cBg, 20));
+            filesChips[i].setTextColor(sel ? Color.WHITE : cSub);
+        }
+    }
+
+    /** 按扩展名判分类：1 照片 / 2 视频 / 3 文档 / 0 其他。 */
+    protected int fileCategory(String name) {
+        if (name == null) return 0;
+        int dot = name.lastIndexOf('.');
+        if (dot < 0 || dot == name.length() - 1) return 0;
+        String ext = name.substring(dot + 1).toLowerCase(Locale.ROOT);
+        for (String e : new String[]{"jpg", "jpeg", "png", "gif",
+                "webp", "heic", "heif", "bmp"})
+            if (e.equals(ext)) return 1;
+        for (String e : new String[]{"mp4", "mov", "mkv", "avi",
+                "webm", "m4v", "3gp"})
+            if (e.equals(ext)) return 2;
+        for (String e : new String[]{"pdf", "doc", "docx", "xls",
+                "xlsx", "ppt", "pptx", "txt", "md", "csv"})
+            if (e.equals(ext)) return 3;
+        return 0;
+    }
+
+    /** 按当前分类过滤缓存列表渲染（目录只在「全部」显示）。 */
+    protected void renderFilteredFiles() {
+        if (filesListView == null) return;
+        filesListView.removeAllViews();
+        org.json.JSONArray arr = filesEntriesCache;
+        if (arr == null || arr.length() == 0) {
+            if (filesSearchMode) {
+                filesListView.addView(emptyRow(
+                        "没找到名字里带“" + filesSearchQuery + "”的文件。"));
+            } else {
+                filesListView.addView(emptyState("这个文件夹是空的",
+                        "上传第一个文件进来，家人就能在这里看到。",
+                        "上传文件", () -> pickUploadFile()));
+            }
+            return;
+        }
+        int shown = 0;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject e = arr.optJSONObject(i);
+            if (e == null) continue;
+            if (filesFilter != 0 && (e.optBoolean("is_dir")
+                    || fileCategory(e.optString("name")) != filesFilter))
+                continue;
+            filesListView.addView(entryRow(e));
+            shown++;
+        }
+        if (shown == 0) {
+            String[] names = {"全部", "照片", "视频", "文档"};
+            filesListView.addView(emptyRow("这里暂无" + names[filesFilter]
+                    + "，切换到「全部」看看。"));
+        }
+        if (filesTruncated) {
+            filesListView.addView(emptyRow("文件太多，只显示了前 1000 个。"));
+        }
     }
 
     protected View emptyRow(String s) {
@@ -402,6 +483,7 @@ abstract class FilesModule extends FamilyModule {
 
     protected void showFilesEmpty(String s) {
         if (filesListView == null) return;
+        filesEntriesCache = null; // 防 chips 点击把旧列表渲染回来
         filesListView.removeAllViews();
         boolean noServer = serverBase().isEmpty();
         filesListView.addView(emptyState("暂无文件", s,
