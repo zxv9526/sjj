@@ -74,7 +74,7 @@ abstract class SettingsModule extends NetModule {
         root.setPadding(dp(24), dp(8), dp(24), dp(32));
         root.setBackgroundColor(cBg);
         root.addView(pageTitle("设置"));
-        root.addView(sectionTitle("家庭服务器"));
+        root.addView(sectionTitle("我的小主机"));
         TextView serverLabel = text("服务器地址（小主机聊天服务）：", 16,
                 cText, false);
         serverLabel.setPadding(0, dp(28), 0, dp(8));
@@ -97,7 +97,7 @@ abstract class SettingsModule extends NetModule {
         saveBtn.setOnClickListener(v -> saveServer());
         root.addView(saveBtn);
 
-        root.addView(sectionTitle("加入家庭聊天"));
+        root.addView(sectionTitle("家庭成员"));
         TextView joinLabel = text("你的名字 + 小主机配对令牌：", 16,
                 cText, false);
         joinLabel.setPadding(0, dp(28), 0, dp(8));
@@ -127,7 +127,48 @@ abstract class SettingsModule extends NetModule {
         root.addView(addrTip);
 
 
-        root.addView(sectionTitle("管理员选项（组网自配）"));
+        // 显示与易用：长辈模式开关（大字号+大按钮，持久化，默认关）
+        root.addView(sectionTitle("显示与易用"));
+        LinearLayout elderRow = new LinearLayout(this);
+        elderRow.setOrientation(LinearLayout.HORIZONTAL);
+        elderRow.setGravity(Gravity.CENTER_VERTICAL);
+        elderRow.setBackground(roundBg(cCard, RADIUS_CARD));
+        elderRow.setPadding(dp(18), dp(14), dp(18), dp(14));
+        elderRow.setLayoutParams(matchWrap(12));
+        LinearLayout elderCol = new LinearLayout(this);
+        elderCol.setOrientation(LinearLayout.VERTICAL);
+        elderCol.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        elderCol.addView(text("长辈模式", SP_HEAD, cText, true));
+        elderCol.addView(text("字更大、按钮更大，看得清点得准", SP_SUB, cSub, false));
+        elderRow.addView(elderCol);
+        android.widget.Switch elderSwitch = new android.widget.Switch(this);
+        elderSwitch.setChecked(elderMode);
+        elderSwitch.setMinHeight(dp(touchDp(TOUCH_MIN)));
+        elderSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            if (checked == elderMode) return;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_ELDER, checked).apply();
+            Toast.makeText(this, checked ? "已开启长辈模式" : "已关闭长辈模式",
+                    Toast.LENGTH_SHORT).show();
+            recreate(); // 重建界面让字号/按钮尺寸全局生效
+        });
+        elderRow.addView(elderSwitch);
+        root.addView(elderRow);
+
+        // 高级：组网自配等敏感项默认折叠，点标题展开
+        TextView advancedTitle = sectionTitle("高级（组网自配）›");
+        advancedTitle.setMinHeight(dp(touchDp(TOUCH_MIN)));
+        advancedTitle.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(advancedTitle);
+        LinearLayout advancedBox = new LinearLayout(this);
+        advancedBox.setOrientation(LinearLayout.VERTICAL);
+        advancedBox.setVisibility(View.GONE);
+        advancedTitle.setOnClickListener(v -> {
+            boolean show = advancedBox.getVisibility() != View.VISIBLE;
+            advancedBox.setVisibility(show ? View.VISIBLE : View.GONE);
+            advancedTitle.setText(show ? "高级（组网自配）⌄" : "高级（组网自配）›");
+        });
         TextView adminTip = text("组网由你自己注册配置，我们不提供 Tailscale 账号："
                 + "到 tailscale.com 注册，在后台 Settings → Keys 生成机密（auth key），填到下面；"
                 + "也可以粘贴 HC2: 开头的授权码（码里带机密，粘贴后下方会显示识别结果）。"
@@ -136,7 +177,7 @@ abstract class SettingsModule extends NetModule {
                 + "机密不会明文显示，也不会保存在手机里。控制面留空用官方，自建 Headscale 才填。",
                 14, cSub, false);
         adminTip.setPadding(0, dp(8), 0, dp(8));
-        root.addView(adminTip);
+        advancedBox.addView(adminTip);
         authKeyInput = new EditText(this);
         authKeyInput.setHint("粘贴 Tailscale 机密 tskey-auth-... 或 HC2: 授权码");
         // textPassword | textMultiLine：长授权码粘贴后可换行，不截断
@@ -145,10 +186,10 @@ abstract class SettingsModule extends NetModule {
         authKeyInput.setMinLines(2);
         authKeyInput.setBackground(roundBg(cInput, RADIUS_INPUT));
         authKeyInput.setPadding(dp(14), dp(12), dp(14), dp(12));
-        root.addView(authKeyInput);
+        advancedBox.addView(authKeyInput);
         authInfoView = text("", 14, cSub, false);
         authInfoView.setPadding(0, dp(8), 0, 0);
-        root.addView(authInfoView);
+        advancedBox.addView(authInfoView);
         authKeyInput.addTextChangedListener(new android.text.TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
@@ -162,7 +203,7 @@ abstract class SettingsModule extends NetModule {
         controlInput.setBackground(roundBg(cInput, RADIUS_INPUT));
         controlInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         controlInput.setText(pref("ts_control_url"));
-        root.addView(controlInput);
+        advancedBox.addView(controlInput);
         ownerTokenInput = new EditText(this);
         ownerTokenInput.setHint("机主令牌（已配置过改配置时用）");
         ownerTokenInput.setInputType(0x00000081); // textPassword
@@ -171,7 +212,7 @@ abstract class SettingsModule extends NetModule {
         ownerTokenInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         LinearLayout.LayoutParams ownerLp = matchWrap(12);
         ownerTokenInput.setLayoutParams(ownerLp);
-        root.addView(ownerTokenInput);
+        advancedBox.addView(ownerTokenInput);
         setupCodeInput = new EditText(this);
         setupCodeInput.setHint("首次配置码（小主机界面上的8位数字，首次下发必填）");
         setupCodeInput.setInputType(2); // number
@@ -179,33 +220,35 @@ abstract class SettingsModule extends NetModule {
         setupCodeInput.setBackground(roundBg(cInput, RADIUS_INPUT));
         setupCodeInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         setupCodeInput.setLayoutParams(matchWrap(12));
-        root.addView(setupCodeInput);
+        advancedBox.addView(setupCodeInput);
         TextView ownerTip = text("机主令牌只在小主机已配置过、要改配置时才需要；"
                 + "小主机首次配置需填小主机界面上的8位首次配置码（开机 2 小时内、同一局域网）。",
                 14, cSub, false);
         ownerTip.setPadding(0, dp(8), 0, 0);
-        root.addView(ownerTip);
+        advancedBox.addView(ownerTip);
         Button adminSaveBtn = button("保存组网配置到本机", cCard, GREEN);
         adminSaveBtn.setOnClickListener(v -> saveAdminConfig());
-        root.addView(adminSaveBtn);
+        advancedBox.addView(adminSaveBtn);
         pushAdminBtn = button("下发组网配置到小主机", GREEN, Color.WHITE);
         pushAdminBtn.setOnClickListener(v -> pushAdminConfigToHost());
-        root.addView(pushAdminBtn);
+        advancedBox.addView(pushAdminBtn);
         statusView = text("本机组网服务未启动", 16, cSub, true);
         statusView.setGravity(Gravity.CENTER);
         statusView.setPadding(dp(16), dp(14), dp(16), dp(14));
         statusView.setBackground(roundBg(cCard, RADIUS_BTN));
         statusView.setLayoutParams(matchWrap(12));
-        root.addView(statusView);
+        advancedBox.addView(statusView);
         startStopBtn = button("启动本机组网服务", GREEN, Color.WHITE);
         startStopBtn.setOnClickListener(v -> toggleAgent());
-        root.addView(startStopBtn);
+        advancedBox.addView(startStopBtn);
 
+
+        root.addView(advancedBox);
 
         root.addView(sectionTitle("使用说明"));
         TextView tip = text(
                 "\n使用说明：\n"
-                        + "1. 管理员在管理员选项粘贴自己 Tailscale 机密或 HC2: 授权码：手机组网点“保存到本机”，小主机组网点“下发到小主机”（HC2 一次性码二选一）\n"
+                        + "1. 管理员在“高级”里粘贴自己 Tailscale 机密或 HC2: 授权码：手机组网点“保存到本机”，小主机组网点“下发到小主机”（HC2 一次性码二选一）\n"
                         + "2. 自动查找或填好家庭服务器地址后，到“聊天”页和家人聊天\n"
                         + "3. 请保持本应用运行，不要划掉后台",
                 15, cSub, false);
@@ -464,7 +507,7 @@ abstract class SettingsModule extends NetModule {
                 statusFailCount = 0;
                 if (statusView == null) return;
                 if (needActivation) {
-                    statusView.setText("未配置组网：请在管理员选项粘贴自己 Tailscale 机密或 HC2: 授权码");
+                    statusView.setText("未配置组网：请在设置“高级”里粘贴自己 Tailscale 机密或 HC2: 授权码");
                 } else if (failed) {
                     // 显示 agent 的真实错误（如一次性码已被用/过期），不要只说检查网络
                     statusView.setText(status.isEmpty()
