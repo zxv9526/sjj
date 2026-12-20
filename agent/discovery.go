@@ -235,6 +235,7 @@ type discoveryInfo struct {
 	IdentityPubkey      string `json:"identity_pubkey,omitempty"`
 	IdentityFingerprint string `json:"identity_fingerprint,omitempty"`
 	IdentitySig         string `json:"identity_sig,omitempty"`
+	CurrentSystem       string `json:"current_system,omitempty"`
 }
 
 func setActualChatPort(p int) {
@@ -286,6 +287,7 @@ func buildDiscoveryInfo(nonce string) discoveryInfo {
 		IdentityPubkey:      identityPublicKeyB64(),
 		IdentityFingerprint: identityFingerprint(),
 		IdentitySig:         signIdentityNonce(nonce, discoveryHostname()),
+		CurrentSystem:       currentSystem(),
 	}
 }
 

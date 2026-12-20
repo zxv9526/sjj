@@ -107,6 +107,7 @@ func handleTailnetHealth(w http.ResponseWriter, r *http.Request, hostname string
 	if tokenOK(r) {
 		out["hostname"] = hostname
 		out["os"] = runtime.GOOS
+		out["current_system"] = currentSystem()
 		out["arch"] = runtime.GOARCH
 		out["version"] = displayVersion()
 		out["build"] = buildVersion
@@ -309,6 +310,8 @@ func main() {
 		mux.HandleFunc("/download/status", handleDownloadStatus)
 		mux.HandleFunc("/download/cancel", handleDownloadCancel)
 		mux.HandleFunc("/detect", handleDetect)
+		mux.HandleFunc("/system/status", handleSystemStatus)
+		mux.HandleFunc("/system/switch", handleSystemSwitch)
 		mux.HandleFunc("/install/debian/check", handleDebianCheck)
 		mux.HandleFunc("/install/debian/status", handleDebianStatus)
 		mux.HandleFunc("/install/debian", handleDebianInstall)
