@@ -949,6 +949,10 @@ func startChatLAN() {
 		mux.HandleFunc("/api/media/", handleChatMediaGet)
 		mux.HandleFunc("/api/files", handleFiles)
 		mux.HandleFunc("/api/files/", handleFiles)
+		mux.HandleFunc("/system/status", handleSystemStatus)
+		mux.HandleFunc("/system/switch", handleSystemSwitch)
+		mux.HandleFunc("/phone/instruct", handleInstruct)
+		mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
 		var ln net.Listener
 		port := chatLANPort
 		for {
