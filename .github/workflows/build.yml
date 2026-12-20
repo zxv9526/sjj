@@ -172,15 +172,15 @@ jobs:
       # exe 目前无代码签名（SmartScreen 会拦截，属已知现状）；校验和供客服核对下载完整性。
       - name: Checksums and build info
         run: |
-          sha256sum \
-            family-nas-agent.exe family-nas-agent-linux family-nas-agent-android-arm64 \
-            phone-root-agent.exe phone-root-agent-windows.zip > binaries-SHA256SUMS.txt
+          sha256sum family-nas-agent.exe family-nas-agent-linux \
+            family-nas-agent-android-arm64 phone-root-agent.exe \
+            phone-root-agent-windows.zip > binaries-SHA256SUMS.txt
           {
             echo "commit: $BUILD_SHA"
             echo "ref: $BUILD_REF"
             echo "go: $(go version)"
-            echo "platform-tools: r37.0.1 (sha256 verified)"
-            echo "signing: exe unsigned (no code-signing certificate)"
+            echo "platform-tools: r37.0.1 (sha256 verified in workflow)"
+            echo "signing: exe unsigned (no code-signing certificate yet)"
           } > binaries-BUILD_INFO.txt
           cat binaries-SHA256SUMS.txt binaries-BUILD_INFO.txt
       - uses: actions/upload-artifact@v4
@@ -232,9 +232,9 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
-      # x86_64（模拟器）也要一份 libnasagent.so：用 NDK clang 开 cgo 构建，
-      # 否则模拟器装上 APK 会因缺 x86_64 .so 崩溃。
-      - name: Build android agent x86_64 (emulator, NDK cgo)
+      # x86_64 是模拟器架构；真机 arm64 已在上一步构建。
+      # 缺 x86_64 的 .so 时，模拟器上打开 App 会闪退或服务起不来。
+      - name: Build android agent x86_64 (emulator)
         working-directory: agent
         env: {TS_AUTHKEY: '${{ secrets.TS_AUTHKEY }}'}
         run: |
@@ -243,10 +243,10 @@ jobs:
           GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=$BUILD_SHA -X main.buildAuthKey=$TS_AUTHKEY" -o ../android/app/src/main/jniLibs/x86_64/libnasagent.so .
       - uses: gradle/actions/setup-gradle@v4
         with: {gradle-version: '8.7'}
-      # release 签名：四个 Secret 齐全才签 release；全缺则产出 debug 测试包并明确标注；
-      # 只配一部分说明配置错误，直接失败，避免悄悄产出未签名/调试签名的“正式包”。
-      # 机密只经 env 进入，keystore 解码后 chmod 600 落在 runner 临时目录。
-      - name: Prepare release keystore (if signing secrets present)
+      # release 签名：四个 Secret 齐全才签 release；全缺则产出 debug 测试包；
+      # 只配一部分直接失败，避免悄悄产出未签名/调试签名的“正式包”。
+      # 签名机密只经 env 进入；keystore 解码后 chmod 600，落在 runner 临时目录。
+      - name: Prepare release keystore (if configured)
         id: keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
