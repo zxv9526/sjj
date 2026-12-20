@@ -169,24 +169,25 @@ jobs:
           test -f phone-root-bundle/tools/fastboot.exe
           (cd phone-root-bundle && zip -qr ../phone-root-agent-windows.zip .)
           rm -rf pt.zip pt_tmp phone-root-bundle
-          # exe 目前无代码签名（SmartScreen 会拦截，属已知现状）；校验和供客服核对下载完整性。
+      # exe 目前无代码签名（SmartScreen 会拦截，属已知现状）；校验和供客服核对下载完整性。
       - name: Checksums and build info
         run: |
-          sha256sum family-nas-agent.exe family-nas-agent-linux family-nas-agent-android-arm64 phone-root-agent.exe phone-root-agent-windows.zip > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          sha256sum \
+            family-nas-agent.exe family-nas-agent-linux family-nas-agent-android-arm64 \
+            phone-root-agent.exe phone-root-agent-windows.zip > binaries-SHA256SUMS.txt
           {
             echo "commit: $BUILD_SHA"
             echo "ref: $BUILD_REF"
             echo "go: $(go version)"
             echo "platform-tools: r37.0.1 (sha256 verified)"
             echo "signing: exe unsigned (no code-signing certificate)"
-          } > BUILD_INFO.txt
-          cat BUILD_INFO.txt
+          } > binaries-BUILD_INFO.txt
+          cat binaries-SHA256SUMS.txt binaries-BUILD_INFO.txt
       - uses: actions/upload-artifact@v4
         with:
           name: agent-binaries
           if-no-files-found: error
-          # 产物含注入令牌，保留期别太长；30 天够下载，过期自动清理
+          # 产物含注入机密的 exe，缩短保留期；过期重新跑工作流即可
           retention-days: 30
           path: |
             family-nas-agent.exe
@@ -194,8 +195,8 @@ jobs:
             family-nas-agent-android-arm64
             phone-root-agent.exe
             phone-root-agent-windows.zip
-            SHA256SUMS.txt
-            BUILD_INFO.txt
+            binaries-SHA256SUMS.txt
+            binaries-BUILD_INFO.txt
   apk:
     if: >-
       github.event_name == 'workflow_dispatch' ||
@@ -231,9 +232,9 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
-      # x86_64 模拟器也要能跑（调试/截图验证），单独用 NDK clang 编一份
-      # cgo 版 libnasagent.so 放进 jniLibs/x86_64；arm64 版仍是纯 Go 静态的。
-      - name: Build android agent x86_64 (emulator)
+      # x86_64（模拟器）也要一份 libnasagent.so：用 NDK clang 开 cgo 构建，
+      # 否则模拟器装上 APK 会因缺 x86_64 .so 崩溃。
+      - name: Build android agent x86_64 (emulator, NDK cgo)
         working-directory: agent
         env: {TS_AUTHKEY: '${{ secrets.TS_AUTHKEY }}'}
         run: |
@@ -242,10 +243,10 @@ jobs:
           GOOS=android GOARCH=amd64 CGO_ENABLED=1 go build -tags ts_omit_logtail -ldflags "-X main.buildVersion=$BUILD_SHA -X main.buildAuthKey=$TS_AUTHKEY" -o ../android/app/src/main/jniLibs/x86_64/libnasagent.so .
       - uses: gradle/actions/setup-gradle@v4
         with: {gradle-version: '8.7'}
-      # release 签名：四个 Secret 齐全才签 release；全缺则产出 debug 测试包
-      # （明确标注）；只配一部分说明配错，直接失败，避免悄悄产出未签名包。
-      # 签名机密只经 env 进入，keystore 落盘 chmod 600，runner 结束即销毁。
-      - name: Prepare release keystore (if configured)
+      # release 签名：四个 Secret 齐全才签 release；全缺则产出 debug 测试包并明确标注；
+      # 只配一部分说明配置错误，直接失败，避免悄悄产出未签名/调试签名的“正式包”。
+      # 机密只经 env 进入，keystore 解码后 chmod 600 落在 runner 临时目录。
+      - name: Prepare release keystore (if signing secrets present)
         id: keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -263,10 +264,10 @@ jobs:
             chmod 600 "$RUNNER_TEMP/release.keystore"
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
             echo "signed=true" >> "$GITHUB_OUTPUT"
-            echo "已解码 release keystore（签名包）"
+            echo "签名 Secret 齐全：将构建 release 签名 APK"
           elif [ "$count" -eq 0 ]; then
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::未配置 Android release 签名 Secret，本次产出 debug 测试包（非正式分发包）"
+            echo "::warning::未配置 Android release 签名 Secret（ANDROID_KEYSTORE_BASE64/ANDROID_KEYSTORE_PASSWORD/ANDROID_KEY_ALIAS/ANDROID_KEY_PASSWORD），本次产出 debug 测试包，非正式分发包"
           else
             echo "::error::Android 签名 Secret 只配了 $count/4（需 ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROID_KEY_ALIAS、ANDROID_KEY_PASSWORD 齐全），已中止。"
             exit 1
@@ -286,7 +287,7 @@ jobs:
             gradle assembleRelease
             apk_dir=app/build/outputs/apk/release
           else
-            echo "::warning::本次为 debug 测试包（未配置 release 签名）"
+            echo "::warning::本次构建的是 debug 签名测试包（无 release 签名 Secret），不可当正式分发包"
             gradle assembleDebug
             apk_dir=app/build/outputs/apk/debug
           fi
@@ -295,15 +296,14 @@ jobs:
           "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" \
             | grep -F "versionCode='$VERSION_CODE'"
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$apk"
-          echo "APK_PATH=android/$apk" >> "$GITHUB_ENV"
-          echo "APK_DIR=android/$apk_dir" >> "$GITHUB_ENV"
+          echo "APK_PATH=$apk" >> "$GITHUB_ENV"
+          echo "APK_DIR=$apk_dir" >> "$GITHUB_ENV"
       - name: Checksums and build info
         env:
           SIGNED: ${{ steps.keystore.outputs.signed }}
         run: |
           cd android
-          sha256sum app/build/outputs/apk/*/*.apk > apk-SHA256SUMS.txt
-          cat apk-SHA256SUMS.txt
+          sha256sum "$APK_PATH" > apk-SHA256SUMS.txt
           {
             echo "commit: $BUILD_SHA"
             echo "ref: $BUILD_REF"
@@ -314,7 +314,7 @@ jobs:
               echo "signing: DEBUG-signed test APK (no release signing secrets; not for formal distribution)"
             fi
           } > apk-BUILD_INFO.txt
-          cat apk-BUILD_INFO.txt
+          cat apk-SHA256SUMS.txt apk-BUILD_INFO.txt
       - uses: actions/upload-artifact@v4
         with:
           name: agent-apk
