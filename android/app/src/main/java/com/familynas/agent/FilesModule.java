@@ -92,6 +92,25 @@ abstract class FilesModule extends FamilyModule {
     protected boolean filesTruncated;
     protected String filesSearchQuery = "";
 
+    /** 聊天页「看照片」：直达文件页并切到照片分类。 */
+    @Override
+    protected void openPhotos() {
+        filesFilter = 1;
+        styleFilesChips();
+        showPage(2); // showPage 会 refreshFiles，按照片分类渲染
+    }
+
+    /** 聊天页「备份」：选一个文件存到小主机（复用文件页上传）。 */
+    @Override
+    protected void openBackup() {
+        if (serverBase().isEmpty()) {
+            showFailureHelp("备份", "还没连接小主机，先去设置连接后再备份。",
+                    null);
+            return;
+        }
+        pickUploadFile();
+    }
+
     protected LinearLayout buildFilesPage() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -181,7 +200,7 @@ abstract class FilesModule extends FamilyModule {
             final int idx = i;
             TextView chip = text(chipLabels[i], SP_SUB + 1, cSub, true);
             chip.setGravity(Gravity.CENTER);
-            chip.setMinHeight(dp(touchDp(40)));
+            chip.setMinHeight(dp(40));
             chip.setPadding(dp(18), dp(8), dp(18), dp(8));
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -236,12 +255,12 @@ abstract class FilesModule extends FamilyModule {
     protected Button smallButton(String s) {
         Button b = new Button(this);
         b.setText(s);
-        b.setTextSize(scaledSp(SP_SUB + 1));
-        b.setTag("elder_scaled");
+        b.setTextSize(SP_SUB + 1);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setTextColor(cText);
         b.setBackground(roundBg(cInput, 8));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(touchDp(TOUCH_MIN)));
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(TOUCH_MIN));
         lp.leftMargin = dp(8);
         b.setLayoutParams(lp);
         return b;
@@ -418,9 +437,8 @@ abstract class FilesModule extends FamilyModule {
                     renderFilteredFiles();
                 });
             } catch (Exception e) {
-                handler.post(() -> Toast.makeText(this,
-                        "搜索失败：" + connErrorLabel(e),
-                        Toast.LENGTH_LONG).show());
+                handler.post(() -> showFailureHelp("搜索文件",
+                        connErrorLabel(e), this::searchFiles));
             }
         });
     }
@@ -589,7 +607,8 @@ abstract class FilesModule extends FamilyModule {
 
     protected void pickUploadFile() {
         if (serverBase().isEmpty()) {
-            Toast.makeText(this, "先在设置页连接小主机", Toast.LENGTH_LONG).show();
+            showFailureHelp("上传文件", "还没连接小主机，先去设置连接后再上传。",
+                    null);
             return;
         }
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -598,7 +617,8 @@ abstract class FilesModule extends FamilyModule {
         try {
             startActivityForResult(i, REQ_UPLOAD_FILE);
         } catch (Exception e) {
-            Toast.makeText(this, "打不开文件选择器", Toast.LENGTH_SHORT).show();
+            showFailureHelp("选择文件", "打不开文件选择器。",
+                    this::pickUploadFile);
         }
     }
 
@@ -689,7 +709,8 @@ abstract class FilesModule extends FamilyModule {
                     filesPath = dir;
                     refreshFiles();
                 } else {
-                    Toast.makeText(this, fErr, Toast.LENGTH_LONG).show();
+                    showFailureHelp("备份到小主机", fErr,
+                            () -> uploadNasFile(uri, name, size));
                 }
             });
         });
@@ -796,8 +817,9 @@ abstract class FilesModule extends FamilyModule {
                     } catch (Exception ignored) {
                     }
                 }
-                handler.post(() -> Toast.makeText(this,
-                        "下载失败，请确认小主机在线", Toast.LENGTH_SHORT).show());
+                handler.post(() -> showFailureHelp("下载文件",
+                        "请确认小主机在线、手机连着同一 WiFi。",
+                        () -> downloadNasFile(name, path, size, mediaId)));
             } finally {
                 if (c != null) c.disconnect();
             }

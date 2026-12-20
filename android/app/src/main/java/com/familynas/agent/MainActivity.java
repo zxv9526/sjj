@@ -77,7 +77,7 @@ public class MainActivity extends AiModule {
         }
         setContentView(buildLayout());
         refreshButtons();
-        // recreate（切换大字简洁/深色模式）后恢复原页面，不跳回聊天页
+        // recreate（切换深色模式）后恢复原页面，不跳回聊天页
         int restorePage = b == null ? 0 : b.getInt("current_page", 0);
         showPage(restorePage >= 0 && restorePage <= 4 ? restorePage : 0);
         // 恢复上次的聊天记录与消息游标（重启不丢、只拉新消息）；
@@ -90,40 +90,12 @@ public class MainActivity extends AiModule {
         // 自启恢复：组网服务此前在运行但进程被杀/开机后没拉起来时，
         // 打开 App 即自动恢复（用户主动停止过则不恢复，见 AgentService）
         AgentService.restoreIfWasRunning(this);
-        maybeShowDisplayChoice();
     }
 
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putInt("current_page", currentPage);
-    }
-
-    /**
-     * 首启二选一：大字简洁（默认开）/ 标准。选后保存开关与已选标记，不再弹；
-     * 老用户已存过开关值（含已存 false）视为已选过，保持其选择、不弹窗。
-     * 选标准时界面是按默认大字简洁建的，需 recreate 才生效（恢复原页面）。
-     */
-    protected void maybeShowDisplayChoice() {
-        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        if (p.contains(KEY_ELDER) || p.getBoolean(KEY_DISPLAY_CHOSEN, false)) return;
-        new AlertDialog.Builder(this)
-                .setTitle("选择显示方式")
-                .setMessage("大字简洁：字更大、按钮更大，看得清点得准（推荐）。\n"
-                        + "标准：字号和按钮是常规大小。\n"
-                        + "之后可在「设置 → 显示与易用」里随时切换。")
-                .setCancelable(false)
-                .setPositiveButton("大字简洁", (d, w) -> {
-                    p.edit().putBoolean(KEY_ELDER, true)
-                            .putBoolean(KEY_DISPLAY_CHOSEN, true).apply();
-                    elderMode = true;
-                })
-                .setNegativeButton("标准", (d, w) -> {
-                    p.edit().putBoolean(KEY_ELDER, false)
-                            .putBoolean(KEY_DISPLAY_CHOSEN, true).apply();
-                    recreate();
-                })
-                .show();
     }
 
     // ---------- 基础控件 ----------
@@ -202,7 +174,7 @@ public class MainActivity extends AiModule {
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             FrameLayout cell = new FrameLayout(this);
-            cell.setLayoutParams(new LinearLayout.LayoutParams(0, dp(touchDp(56)), 1f));
+            cell.setLayoutParams(new LinearLayout.LayoutParams(0, dp(56), 1f));
             TextView item = text(labels[i], SP_HEAD, cSub, false);
             item.setGravity(Gravity.CENTER);
             FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(
@@ -248,7 +220,7 @@ public class MainActivity extends AiModule {
             boolean sel = i == idx;
             navItems[i].setTextColor(sel ? GREEN : cSub);
             navItems[i].setTypeface(sel
-                    ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                    ? Typeface.DEFAULT_BOLD : FONT_MEDIUM);
             // 选中胶囊底，未选中透明
             navItems[i].setBackground(sel ? roundBg(cNavSel, 22) : null);
         }
