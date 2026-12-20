@@ -785,7 +785,7 @@ func handleDiscover(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	writeJSON(w, buildDiscoveryInfo(""))
+	writeJSON(w, buildDiscoveryInfo(r.URL.Query().Get("nonce")))
 }
 
 // handleLANHealth 局域网 :8766/:8768 探活，指纹最小化：未鉴权只回
