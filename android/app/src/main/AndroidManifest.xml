@@ -3,9 +3,14 @@
   <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA"/>
+  <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-  <!-- RECORD_AUDIO 只用于聊天长按录语音消息；通话功能开发中，不索要 CAMERA -->
+  <!-- RECORD_AUDIO：语音消息与通话；CAMERA：视频通话（点视频时才申请） -->
   <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+  <uses-permission android:name="android.permission.CAMERA"/>
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
   <!-- 开机/升级后恢复本机组网服务（仅当用户此前已启动过，见 BootReceiver） -->
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
   <uses-feature android:name="android.hardware.microphone" android:required="false"/>
@@ -13,7 +18,7 @@
       android:label="家庭NAS助手"
       android:icon="@mipmap/ic_launcher"
       android:roundIcon="@mipmap/ic_launcher_round"
-      android:theme="@android:style/Theme.Material.Light"
+      android:theme="@android:style/Theme.Material.Light.NoActionBar"
       android:extractNativeLibs="true"
       android:usesCleartextTraffic="true"
       android:allowBackup="false"
@@ -31,7 +36,7 @@
     <service
         android:name=".AgentService"
         android:exported="false"
-        android:foregroundServiceType="dataSync"/>
+        android:foregroundServiceType="dataSync|microphone|camera"/>
     <!-- 开机/应用升级后，若组网服务此前在运行则尝试恢复（系统广播，必须 exported） -->
     <receiver
         android:name=".BootReceiver"

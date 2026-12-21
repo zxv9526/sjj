@@ -28,6 +28,12 @@ type tailscaleConfig struct {
 	AuthKey      string `json:"auth_key,omitempty"`
 	ControlURL   string `json:"control_url,omitempty"`
 	RemoteAssist *bool  `json:"remote_assist,omitempty"` // 客服远程协助开关，nil=开
+	// 通话 TURN（自建 coturn 等）：地址如 turn:host:3478 / turns:host:5349，
+	// 多个逗号分隔。账号/密码只经鉴权后的 /api/calls/ice 下发给家庭成员，
+	// 不回显到本地 UI。环境变量 SJJ_TURN_URLS/USERNAME/CREDENTIAL 优先。
+	TurnURLs       string `json:"turn_urls,omitempty"`
+	TurnUsername   string `json:"turn_username,omitempty"`
+	TurnCredential string `json:"turn_credential,omitempty"`
 }
 
 var (
