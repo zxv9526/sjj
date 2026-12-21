@@ -83,21 +83,21 @@ abstract class ChatModule extends CallModule {
         title.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         titleRow.addView(title);
-        TextView voiceCallBtn = text("📞\n开发中", 20, cText, true);
-        voiceCallBtn.setTextSize(12); // 图标下加小字标注开发中
+        TextView voiceCallBtn = text("📞", 20, cText, true);
+        voiceCallBtn.setTextSize(22);
         voiceCallBtn.setMinHeight(dp(TOUCH_MIN));
         voiceCallBtn.setGravity(Gravity.CENTER);
         voiceCallBtn.setPadding(dp(10), dp(12), dp(2), dp(12));
-        voiceCallBtn.setContentDescription("语音通话（开发中）");
-        voiceCallBtn.setOnClickListener(v -> showCallPlaceholder(false));
+        voiceCallBtn.setContentDescription("语音通话");
+        voiceCallBtn.setOnClickListener(v -> startCall(false));
         titleRow.addView(voiceCallBtn);
-        TextView videoCallBtn = text("📹\n开发中", 20, cText, true);
-        videoCallBtn.setTextSize(12);
+        TextView videoCallBtn = text("📹", 20, cText, true);
+        videoCallBtn.setTextSize(22);
         videoCallBtn.setMinHeight(dp(TOUCH_MIN));
         videoCallBtn.setGravity(Gravity.CENTER);
         videoCallBtn.setPadding(dp(8), dp(12), dp(2), dp(12));
-        videoCallBtn.setContentDescription("视频通话（开发中）");
-        videoCallBtn.setOnClickListener(v -> showCallPlaceholder(true));
+        videoCallBtn.setContentDescription("视频通话");
+        videoCallBtn.setOnClickListener(v -> startCall(true));
         titleRow.addView(videoCallBtn);
         TextView searchBtn = text("🔍 搜索", 15, cSub, true);
         searchBtn.setMinHeight(dp(TOUCH_MIN));
@@ -158,7 +158,7 @@ abstract class ChatModule extends CallModule {
                 "连接小主机", connLabel, this::checkChatConnection));
         connActionRow.addView(connHelpBtn);
         header.addView(connActionRow);
-        // 常用大按钮：一点直达，不埋在文件页/设置里；通话诚实标开发中
+        // 常用大按钮：一点直达，不埋在文件页/设置里
         LinearLayout quickRow = new LinearLayout(this);
         quickRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams qrlp = matchWrap(0);
@@ -167,8 +167,8 @@ abstract class ChatModule extends CallModule {
         quickRow.setLayoutParams(qrlp);
         quickRow.addView(quickBtn("🖼", "发照片", v -> pickMedia(true)));
         quickRow.addView(quickBtn("👀", "看照片", v -> openPhotos()));
-        quickRow.addView(quickBtn("📹", "视频通话\n开发中",
-                v -> showCallPlaceholder(true)));
+        quickRow.addView(quickBtn("📹", "视频通话",
+                v -> startCall(true)));
         quickRow.addView(quickBtn("💾", "备份", v -> openBackup()));
         header.addView(quickRow);
         setChatConn(false, "未连接家庭服务器"); // 初始离线橙态，连上后变绿
@@ -1099,6 +1099,6 @@ abstract class ChatModule extends CallModule {
                 ? "" : "找到 " + hits + " 条");
     }
 
-    // ---------- 文件页（占位，待小主机文件接口） ----------
+    // ---------- 文件页见 FilesModule ----------
 
 }

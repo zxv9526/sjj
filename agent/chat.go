@@ -1026,6 +1026,8 @@ func startChatLAN() {
 		mux.HandleFunc("/api/media/", handleChatMediaGet)
 		mux.HandleFunc("/api/files", handleFiles)
 		mux.HandleFunc("/api/files/", handleFiles)
+		mux.HandleFunc("/api/calls", handleCalls)
+		mux.HandleFunc("/api/calls/", handleCallSub)
 		mux.HandleFunc("/system/status", lanSensitiveOnly(handleSystemStatus))
 		mux.HandleFunc("/system/switch", lanSensitiveOnly(handleSystemSwitch))
 		mux.HandleFunc("/system/windows/optimize", lanSensitiveOnly(handleWindowsOptimize))

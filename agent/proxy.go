@@ -147,7 +147,7 @@ func validDNSName(host string) bool {
 }
 
 // proxyPathAllowed 代理只转发 APK 实际走组网的路径：健康探活、
-// 聊天/成员/媒体/文件，以及 APK 组网长按切换链路（查当前系统
+// 聊天/成员/媒体/文件/通话信令，以及 APK 组网长按切换链路（查当前系统
 // /system/status、推 danger 确认 /phone/instruct、查确认
 // /phone/instruct/status、执行切换 /system/switch；这些路径在
 // 对端 tailnet :8765 与局域网 :8766 均已注册）。/exec、/detect、
@@ -159,7 +159,7 @@ func validDNSName(host string) bool {
 func proxyPathAllowed(path string) bool {
 	switch path {
 	case "/health", "/api/discover", "/api/messages", "/api/members",
-		"/api/media", "/api/files",
+		"/api/media", "/api/files", "/api/calls",
 		"/system/status", "/system/switch",
 		"/system/windows/optimize", "/system/windows/optimize/rollback",
 		"/system/windows/optimize/status",
@@ -167,7 +167,8 @@ func proxyPathAllowed(path string) bool {
 		return true
 	}
 	return strings.HasPrefix(path, "/api/media/") ||
-		strings.HasPrefix(path, "/api/files/")
+		strings.HasPrefix(path, "/api/files/") ||
+		strings.HasPrefix(path, "/api/calls/")
 }
 
 // proxyRequestAllowed 判定一次代理请求是否转发。返回 0 表示放行，

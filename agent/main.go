@@ -332,6 +332,8 @@ func main() {
 		mux.HandleFunc("/api/media/", handleChatMediaGet)
 		mux.HandleFunc("/api/files", handleFiles)
 		mux.HandleFunc("/api/files/", handleFiles)
+		mux.HandleFunc("/api/calls", handleCalls)
+		mux.HandleFunc("/api/calls/", handleCallSub)
 		err = (&http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}).Serve(ln)
 		setActiveTsnet(nil)
 		srv.Close()

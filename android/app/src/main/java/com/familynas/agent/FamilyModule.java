@@ -244,7 +244,7 @@ abstract class FamilyModule extends ChatModule {
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.VERTICAL);
         top.setPadding(dp(20), 0, dp(20), 0);
-        Button multiVideoBtn = button("📹 多人视频聊天（开发中）", GREEN, Color.WHITE);
+        Button multiVideoBtn = button("📹 多人视频聊天", GREEN, Color.WHITE);
         ((LinearLayout.LayoutParams) multiVideoBtn.getLayoutParams()).topMargin = dp(4);
         multiVideoBtn.setOnClickListener(v -> showMultiVideoInvite());
         top.addView(multiVideoBtn);
@@ -750,7 +750,7 @@ abstract class FamilyModule extends ChatModule {
         boolean[] checked = new boolean[names.length];
         AlertDialog[] holder = new AlertDialog[1];
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("多人视频聊天（开发中，勾选要邀请的联系人）")
+                .setTitle("多人视频聊天（勾选要邀请的联系人）")
                 .setMultiChoiceItems(names, checked, (d, which, isChecked) -> {
                     checked[which] = isChecked;
                     if (holder[0] != null) updateInviteButtons(holder[0], checked);
@@ -760,7 +760,7 @@ abstract class FamilyModule extends ChatModule {
                     for (int i = 0; i < names.length; i++) {
                         if (checked[i]) selected.add(names[i]);
                     }
-                    if (!selected.isEmpty()) showCallPlaceholder(true, selected);
+                    if (!selected.isEmpty()) startCall(true, selected);
                 })
                 .setNeutralButton("全选", null)
                 .setNegativeButton("取消", null)
@@ -810,15 +810,15 @@ abstract class FamilyModule extends ChatModule {
         col.addView(text(name + (me ? "（我）" : ""), 17, cText, true));
         col.addView(text(desc, 14, cSub, false));
         row.addView(col);
-        // 语音/视频入口（自己不显示）：WebRTC 未接入，按钮直接标注开发中
+        // 语音/视频入口（自己不显示）：真实 WebRTC 通话
         if (!me) {
-            row.addView(callEntryBtn("📞 语音（开发中）", name, false));
-            row.addView(callEntryBtn("📹 视频（开发中）", name, true));
+            row.addView(callEntryBtn("📞 语音", name, false));
+            row.addView(callEntryBtn("📹 视频", name, true));
         }
         return row;
     }
 
-    /** 家人卡片通话入口按钮（标注开发中）；点击只提示开发中，不假装能拨通。 */
+    /** 家人卡片通话入口按钮：直接拨打该联系人。 */
     protected TextView callEntryBtn(String label, String name, boolean video) {
         TextView b = text(label, SP_SUB + 1, GREEN, true);
         b.setGravity(Gravity.CENTER);
@@ -830,13 +830,9 @@ abstract class FamilyModule extends ChatModule {
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = dp(8);
         b.setLayoutParams(lp);
-        b.setOnClickListener(v -> new AlertDialog.Builder(this)
-                .setTitle((video ? "视频" : "语音") + "通话开发中")
-                .setMessage("和" + name + "的" + (video ? "视频" : "语音")
-                        + "通话功能正在开发（WebRTC 接入后开通），"
-                        + "现在还不能拨打。先在聊天页发消息或语音条吧。")
-                .setPositiveButton("知道了", null)
-                .show());
+        java.util.List<String> t = new java.util.ArrayList<>();
+        t.add(name);
+        b.setOnClickListener(v -> startCall(video, t));
         return b;
     }
 
