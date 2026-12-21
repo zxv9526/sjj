@@ -84,9 +84,10 @@ abstract class FilesModule extends FamilyModule {
     protected LinearLayout filesBarFill;
     protected Button filesBackBtn;
     protected EditText filesSearchInput;
-    // 分类过滤：0 全部 / 1 照片 / 2 视频 / 3 文档（本地过滤已拉列表，不重复请求）
+    // 分类过滤：0 全部 / 1 照片 / 2 视频 / 3 文档 / 4 音乐 / 5 下载 / 6 备份
+    // （本地过滤已拉列表，不重复请求；范围见 filesChipNote 说明）
     protected int filesFilter;
-    protected final TextView[] filesChips = new TextView[4];
+    protected final TextView[] filesChips = new TextView[7];
     protected TextView filesChipNote; // 分类范围说明（本文件夹内/本次搜索结果）
     protected org.json.JSONArray filesEntriesCache;
     protected boolean filesTruncated;
@@ -191,33 +192,46 @@ abstract class FilesModule extends FamilyModule {
         headRow.addView(filesPathView);
         listCard.addView(headRow);
 
-        // 分类 chips：全部/照片/视频/文档，点选即过滤当前列表
-        LinearLayout chipRow = new LinearLayout(this);
-        chipRow.setOrientation(LinearLayout.HORIZONTAL);
-        chipRow.setPadding(0, dp(12), 0, 0);
-        String[] chipLabels = {"全部", "照片", "视频", "文档"};
-        for (int i = 0; i < chipLabels.length; i++) {
-            final int idx = i;
-            TextView chip = text(chipLabels[i], SP_SUB + 1, cSub, true);
-            chip.setGravity(Gravity.CENTER);
-            chip.setMinHeight(dp(40));
-            chip.setPadding(dp(18), dp(8), dp(18), dp(8));
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT);
-            if (i > 0) clp.leftMargin = dp(8);
-            chip.setLayoutParams(clp);
-            chip.setOnClickListener(v -> {
-                filesFilter = idx;
-                styleFilesChips();
-                renderFilteredFiles();
-            });
-            filesChips[i] = chip;
-            chipRow.addView(chip);
+        // 六分类网格大按钮：全部/照片/视频/文档/音乐/下载/备份，
+        // 4 列两行（第二行末格留空占位保持等宽），图标+文字、整格可点，
+        // 点选即过滤当前列表。未选白底（cBg）、选中蓝底白字，大圆角。
+        String[] chipIcons = {"🗂", "🖼", "🎬", "📄", "🎵", "⬇", "💾"};
+        String[] chipLabels = {"全部", "照片", "视频", "文档", "音乐", "下载", "备份"};
+        for (int row = 0; row < 2; row++) {
+            LinearLayout chipRow = new LinearLayout(this);
+            chipRow.setOrientation(LinearLayout.HORIZONTAL);
+            chipRow.setPadding(0, dp(row == 0 ? 12 : 8), 0, 0);
+            for (int col = 0; col < 4; col++) {
+                int i = row * 4 + col;
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                        0, dp(76), 1f);
+                if (col > 0) clp.leftMargin = dp(8);
+                if (i >= chipLabels.length) {
+                    View spacer = new View(this);
+                    spacer.setLayoutParams(clp);
+                    chipRow.addView(spacer);
+                    continue;
+                }
+                final int idx = i;
+                TextView chip = text(chipIcons[i] + "\n" + chipLabels[i],
+                        SP_HEAD, cText, true);
+                chip.setGravity(Gravity.CENTER);
+                chip.setPadding(dp(4), dp(10), dp(4), dp(10));
+                chip.setLayoutParams(clp);
+                chip.setContentDescription("只看" + chipLabels[i]);
+                chip.setOnClickListener(v -> {
+                    filesFilter = idx;
+                    styleFilesChips();
+                    renderFilteredFiles();
+                });
+                filesChips[i] = chip;
+                chipRow.addView(chip);
+            }
+            listCard.addView(chipRow);
         }
-        listCard.addView(chipRow);
         // 分类只是本地筛选已拉到的列表，如实说明范围，不冒充全盘分类
-        filesChipNote = text("分类只筛选本文件夹内已显示的文件，不搜索子文件夹",
+        filesChipNote = text("分类只筛选本文件夹内已显示的文件，不搜索子文件夹；"
+                + "下载/备份按所在分类文件夹或扩展名判断",
                 13, cSub, false);
         filesChipNote.setPadding(0, dp(8), 0, 0);
         listCard.addView(filesChipNote);
@@ -373,7 +387,8 @@ abstract class FilesModule extends FamilyModule {
         filesEntriesCache = o.optJSONArray("entries");
         filesTruncated = o.optBoolean("truncated");
         if (filesChipNote != null) filesChipNote.setText(
-                "分类只筛选本文件夹内已显示的文件，不搜索子文件夹");
+                "分类只筛选本文件夹内已显示的文件，不搜索子文件夹；"
+                        + "下载/备份按所在分类文件夹或扩展名判断");
         renderFilteredFiles();
 
         if (filesPath.isEmpty()) {
@@ -433,7 +448,8 @@ abstract class FilesModule extends FamilyModule {
                     filesTruncated = o.optBoolean("truncated");
                     filesSearchQuery = q;
                     if (filesChipNote != null) filesChipNote.setText(
-                            "分类只筛选本次搜索结果");
+                            "分类只筛选本次搜索结果；"
+                                    + "下载/备份按所在分类文件夹或扩展名判断");
                     renderFilteredFiles();
                 });
             } catch (Exception e) {
@@ -443,32 +459,93 @@ abstract class FilesModule extends FamilyModule {
         });
     }
 
-    /** chips 选中态：选中绿底白字，未选灰底。 */
+    /** 分类大按钮选中态：选中蓝底白字，未选白底深字（深色模式随主题变量）。 */
     protected void styleFilesChips() {
         for (int i = 0; i < filesChips.length; i++) {
             if (filesChips[i] == null) continue;
             boolean sel = i == filesFilter;
-            filesChips[i].setBackground(roundBg(sel ? GREEN : cBg, 24));
-            filesChips[i].setTextColor(sel ? Color.WHITE : cSub);
+            filesChips[i].setBackground(roundBg(sel ? GREEN : cBg, RADIUS_CARD));
+            filesChips[i].setTextColor(sel ? Color.WHITE : cText);
         }
     }
 
-    /** 按扩展名判分类：1 照片 / 2 视频 / 3 文档 / 0 其他。 */
-    protected int fileCategory(String name) {
-        if (name == null) return 0;
+    /** 服务端预置六分类目录名，下标与 filesFilter 1..6 对应。 */
+    protected static final String[] FILE_CATEGORY_DIRS =
+            {"照片", "视频", "文档", "音乐", "下载", "备份"};
+
+    protected String fileExt(String name) {
+        if (name == null) return "";
         int dot = name.lastIndexOf('.');
-        if (dot < 0 || dot == name.length() - 1) return 0;
-        String ext = name.substring(dot + 1).toLowerCase(Locale.ROOT);
-        for (String e : new String[]{"jpg", "jpeg", "png", "gif",
-                "webp", "heic", "heif", "bmp"})
-            if (e.equals(ext)) return 1;
-        for (String e : new String[]{"mp4", "mov", "mkv", "avi",
-                "webm", "m4v", "3gp"})
-            if (e.equals(ext)) return 2;
-        for (String e : new String[]{"pdf", "doc", "docx", "xls",
-                "xlsx", "ppt", "pptx", "txt", "md", "csv"})
-            if (e.equals(ext)) return 3;
+        if (dot < 0 || dot == name.length() - 1) return "";
+        return name.substring(dot + 1).toLowerCase(Locale.ROOT);
+    }
+
+    protected boolean extIn(String ext, String... exts) {
+        for (String e : exts) if (e.equals(ext)) return true;
+        return false;
+    }
+
+    /**
+     * 按扩展名判分类：1 照片 / 2 视频 / 3 文档 / 4 音乐 / 5 下载 / 6 备份 / 0 其他。
+     * 压缩包/镜像（zip、tar、iso 等）既可能是下载也可能是备份，单值判定归下载；
+     * 备份筛选另由 matchesFilesFilter 按备份扩展名集合放行，两边都能筛到。
+     */
+    protected int fileCategory(String name) {
+        String ext = fileExt(name);
+        if (ext.isEmpty()) return 0;
+        if (extIn(ext, "jpg", "jpeg", "png", "gif", "webp", "heic",
+                "heif", "bmp", "svg", "avif", "tif", "tiff")) return 1;
+        if (extIn(ext, "mp4", "mov", "mkv", "avi", "webm", "m4v",
+                "3gp", "flv", "wmv", "mpg", "mpeg", "m2ts")) return 2;
+        if (extIn(ext, "pdf", "doc", "docx", "xls", "xlsx", "ppt",
+                "pptx", "txt", "md", "csv", "rtf", "odt", "ods", "odp",
+                "epub")) return 3;
+        if (extIn(ext, "mp3", "wav", "flac", "aac", "ogg", "m4a",
+                "wma", "opus", "amr", "aif", "aiff", "mid", "midi"))
+            return 4;
+        if (extIn(ext, "bak", "backup")) return 6;
+        if (extIn(ext, "apk", "exe", "msi", "dmg", "pkg", "deb", "rpm",
+                "iso", "img", "zip", "rar", "7z", "tar", "gz", "tgz",
+                "bz2", "xz", "torrent", "crdownload", "part", "download"))
+            return 5;
         return 0;
+    }
+
+    /**
+     * 路径任一目录段是该分类目录名即算在该分类文件夹下。
+     * includeLast=false 时不看最后一段（条目路径最后一段是文件名，
+     * 文件恰好叫「备份」不算在备份文件夹里）；当前浏览目录本身传 true。
+     */
+    protected boolean inCategoryDir(String path, String dir,
+                                    boolean includeLast) {
+        if (path == null || path.isEmpty()) return false;
+        String[] segs = path.split("/");
+        int end = includeLast ? segs.length : segs.length - 1;
+        for (int i = 0; i < end; i++)
+            if (dir.equals(segs[i])) return true;
+        return false;
+    }
+
+    /**
+     * 条目是否命中当前分类（目录只在「全部」显示）。
+     * 判定顺序：所在分类文件夹路径优先（服务端预置 照片/视频/文档/音乐/下载/备份，
+     * 如「备份/手机.zip」「下载/安装包.apk」，搜索结果跨文件夹时靠路径识别），
+     * 其次扩展名；下载/备份无专属媒体扩展名，主要靠路径，扩展名只作兜底
+     * （安装包/压缩包归下载，.bak 及压缩包/镜像也算备份）。
+     * 范围仍只是已拉到的本文件夹列表或本次搜索结果，不做全盘分类。
+     */
+    protected boolean matchesFilesFilter(JSONObject e) {
+        if (filesFilter == 0) return true;
+        if (e.optBoolean("is_dir")) return false;
+        String dir = FILE_CATEGORY_DIRS[filesFilter - 1];
+        if (inCategoryDir(e.optString("path"), dir, false)
+                || (!filesSearchMode && inCategoryDir(filesPath, dir, true)))
+            return true;
+        String name = e.optString("name");
+        if (filesFilter == 6)
+            return extIn(fileExt(name), "bak", "backup", "zip", "rar",
+                    "7z", "tar", "gz", "tgz", "bz2", "xz", "iso", "img");
+        return fileCategory(name) == filesFilter;
     }
 
     /** 按当前分类过滤缓存列表渲染（目录只在「全部」显示）。 */
@@ -493,14 +570,12 @@ abstract class FilesModule extends FamilyModule {
         for (int i = 0; i < arr.length(); i++) {
             JSONObject e = arr.optJSONObject(i);
             if (e == null) continue;
-            if (filesFilter != 0 && (e.optBoolean("is_dir")
-                    || fileCategory(e.optString("name")) != filesFilter))
-                continue;
+            if (!matchesFilesFilter(e)) continue;
             filesListView.addView(entryRow(e));
             shown++;
         }
         if (shown == 0) {
-            String[] names = {"全部", "照片", "视频", "文档"};
+            String[] names = {"全部", "照片", "视频", "文档", "音乐", "下载", "备份"};
             filesListView.addView(emptyRow((filesSearchMode
                     ? "本次搜索结果里暂无" : "本文件夹内暂无")
                     + names[filesFilter] + "，切换到「全部」看看。"));
@@ -520,7 +595,7 @@ abstract class FilesModule extends FamilyModule {
 
     protected void showFilesEmpty(String s) {
         if (filesListView == null) return;
-        filesEntriesCache = null; // 防 chips 点击把旧列表渲染回来
+        filesEntriesCache = null; // 防分类按钮点击把旧列表渲染回来
         filesListView.removeAllViews();
         boolean noServer = serverBase().isEmpty();
         filesListView.addView(emptyState("暂无文件", s,
@@ -581,8 +656,7 @@ abstract class FilesModule extends FamilyModule {
     }
 
     protected boolean isCategoryPath(String path) {
-        String[] cats = {"照片", "视频", "文档", "音乐", "下载", "备份"};
-        for (String c : cats) if (c.equals(path)) return true;
+        for (String c : FILE_CATEGORY_DIRS) if (c.equals(path)) return true;
         return false;
     }
 

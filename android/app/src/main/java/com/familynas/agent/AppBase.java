@@ -70,7 +70,8 @@ import java.util.concurrent.Executors;
 abstract class AppBase extends Activity {
     protected abstract void pollMessages();
     protected abstract android.widget.TextView addBubble(String a,String b,boolean c,long d,Runnable e);
-    protected abstract void showCallPlaceholder(boolean v);
+    protected abstract void startCall(boolean v);
+    protected abstract void pollCallInbox();
     protected abstract String mySenderName();
     protected abstract void setChatConn(boolean ok,String msg);
     protected abstract void addSystemMsg(String msg);
@@ -346,7 +347,7 @@ abstract class AppBase extends Activity {
     protected static final int REQ_RECORD_AUDIO = 2;
     protected static final int REQ_PICK_IMAGE = 3;
     protected static final int REQ_PICK_FILE = 4;
-    // 通话开发中：不申请通话权限（无 REQ_CALL_PERMS），见 CallModule
+    // 通话权限请求码在 CallModule（REQ_CALL_PERMS）
     protected static final long MAX_MEDIA_BYTES = 100L * 1024 * 1024;
     protected AlertDialog callDialog;
     // 本次通话预览勾选的联系人（多人视频；为空表示普通语音/视频预览）
@@ -402,6 +403,7 @@ abstract class AppBase extends Activity {
     protected final Runnable msgPollRunnable = new Runnable() {
         @Override public void run() {
             pollMessages();
+            pollCallInbox();
             // 前台 3 秒；退到后台（进程还活着时）降为 30 秒轮询，
             // 新消息发系统通知。进程被系统杀掉后无法轮询，不假装能收。
             handler.postDelayed(this, polling ? 3000 : 30000);
@@ -936,6 +938,7 @@ abstract class AppBase extends Activity {
                 || path.startsWith("/api/admin/")
                 || ("/api/members".equals(path) && !"GET".equals(method));
         boolean familyOk = path.equals("/api/messages")
+                || path.equals("/api/calls") || path.startsWith("/api/calls/")
                 || path.equals("/api/members")
                 || path.equals("/api/media") || path.startsWith("/api/media/")
                 || path.equals("/api/files") || path.startsWith("/api/files/");

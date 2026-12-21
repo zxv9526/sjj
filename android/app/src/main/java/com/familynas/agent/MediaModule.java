@@ -198,17 +198,17 @@ abstract class MediaModule extends AppBase {
     }
 
 
-    // ---------- 媒体发送（图片/文件/语音）与通话占位 ----------
+    // ---------- 媒体发送（图片/文件/语音）与通话入口 ----------
 
     protected interface StreamSupplier { InputStream open() throws Exception; }
 
     protected void showAttachMenu() {
         new AlertDialog.Builder(this).setTitle("发送")
                 .setItems(new String[]{"🖼 发送图片", "📎 发送文件",
-                        "📞 语音通话（开发中）", "📹 视频通话（开发中）"}, (d, which) -> {
+                        "📞 语音通话", "📹 视频通话"}, (d, which) -> {
                     if (which == 0) pickMedia(true);
                     else if (which == 1) pickMedia(false);
-                    else showCallPlaceholder(which == 3);
+                    else startCall(which == 3);
                 }).show();
     }
 
@@ -561,5 +561,4 @@ abstract class MediaModule extends AppBase {
         }
     }
 
-    /** 语音/视频通话界面占位：WebRTC 信令与媒体通道后续接入。 */
 }

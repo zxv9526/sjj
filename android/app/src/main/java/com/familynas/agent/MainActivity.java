@@ -267,7 +267,7 @@ public class MainActivity extends AiModule {
         persistChatCache();
         destroyed = true; // 之后 handler 回调一律丢弃，不碰已销毁界面
         handler.removeCallbacksAndMessages(null);
-        if (callDialog != null) { callDialog.dismiss(); callDialog = null; }
+        endCall(true);
         if (recording) finishRecording(true);
         releaseRecorder();
         if (player != null) { player.release(); player = null; }
