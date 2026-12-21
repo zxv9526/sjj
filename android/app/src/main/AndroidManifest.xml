@@ -3,6 +3,9 @@
   <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA"/>
+  <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
   <!-- RECORD_AUDIO：语音消息与通话；CAMERA：视频通话（点视频时才申请） -->
   <uses-permission android:name="android.permission.RECORD_AUDIO"/>
@@ -33,7 +36,7 @@
     <service
         android:name=".AgentService"
         android:exported="false"
-        android:foregroundServiceType="dataSync"/>
+        android:foregroundServiceType="dataSync|microphone|camera"/>
     <!-- 开机/应用升级后，若组网服务此前在运行则尝试恢复（系统广播，必须 exported） -->
     <receiver
         android:name=".BootReceiver"

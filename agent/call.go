@@ -7,6 +7,7 @@ package main
 // 接口（tailnet :8765 与局域网/本机 :8766，均为令牌鉴权 requireChatCaller；
 // 暂停远程控制时配对令牌 403、成员令牌放行，与聊天一致）：
 //   POST /api/calls                 发起通话 {video, invitees:[成员名], name?}
+//   GET  /api/calls/ice            ICE 配置（STUN + 自建 TURN，未配如实标注）
 //   GET  /api/calls/inbox?name=     我被邀请且未接听/未拒绝的新通话（创建<90秒）
 //   POST /api/calls/{id}/join       加入 {name?}（仅 caller/invitee，幂等）
 //   POST /api/calls/{id}/decline    拒绝 {name?}（caller 拒绝=取消通话）
@@ -24,6 +25,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -246,6 +248,10 @@ func handleCallSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/calls/")
+	if rest == "ice" {
+		handleCallICE(w, r)
+		return
+	}
 	if rest == "inbox" {
 		handleCallInbox(w, r, caller)
 		return
@@ -440,4 +446,55 @@ func handleCallInbox(w http.ResponseWriter, r *http.Request, caller chatCaller) 
 		out = append(out, c.summary())
 	}
 	writeJSON(w, map[string]any{"ok": true, "calls": out})
+}
+
+// iceServers 组 ICE 配置：默认 Google STUN；配了自建 TURN（环境变量优先，
+// 其次 tailscale.json 的 turn_* 字段）才加 TURN。地址只接受
+// stun:/stuns:/turn:/turns: 前缀，乱填的丢弃，不把坏配置下发给 APK。
+// turn_configured=false 时 APK 必须如实提示异地可能连不上，不假装可用。
+func iceServers() ([]map[string]any, bool) {
+	urls := strings.TrimSpace(os.Getenv("SJJ_TURN_URLS"))
+	user := strings.TrimSpace(os.Getenv("SJJ_TURN_USERNAME"))
+	cred := os.Getenv("SJJ_TURN_CREDENTIAL")
+	if urls == "" {
+		c := currentConfig()
+		urls, user, cred = c.TurnURLs, c.TurnUsername, c.TurnCredential
+	}
+	servers := []map[string]any{{"urls": "stun:stun.l.google.com:19302"}}
+	turn := []string{}
+	for _, u := range strings.Split(urls, ",") {
+		u = strings.TrimSpace(u)
+		low := strings.ToLower(u)
+		if strings.HasPrefix(low, "turn:") || strings.HasPrefix(low, "turns:") {
+			turn = append(turn, u)
+		}
+	}
+	if len(turn) == 0 {
+		return servers, false
+	}
+	entry := map[string]any{"urls": turn}
+	if user != "" {
+		entry["username"] = user
+		entry["credential"] = cred
+	}
+	return append(servers, entry), true
+}
+
+// handleCallICE 下发 ICE 配置（调用方已过 requireChatCaller 鉴权）。
+func handleCallICE(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	servers, turnOK := iceServers()
+	hint := ""
+	if !turnOK {
+		hint = "未配置 TURN 中继：同一 WiFi 可通话，异地/严格网络可能连不上"
+	}
+	writeJSON(w, map[string]any{
+		"ok":              true,
+		"ice_servers":     servers,
+		"turn_configured": turnOK,
+		"hint":            hint,
+	})
 }

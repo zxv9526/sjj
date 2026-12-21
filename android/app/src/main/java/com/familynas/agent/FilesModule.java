@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.provider.OpenableColumns;
 import android.widget.ImageView;
@@ -567,12 +568,33 @@ abstract class FilesModule extends FamilyModule {
             return;
         }
         int shown = 0;
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject e = arr.optJSONObject(i);
-            if (e == null) continue;
-            if (!matchesFilesFilter(e)) continue;
-            filesListView.addView(entryRow(e));
-            shown++;
+        if (filesFilter == 1) {
+            // 照片分类：三列缩略图网格（点开仍走文件操作：下载/重命名/删除）
+            LinearLayout gridRow = null;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject e = arr.optJSONObject(i);
+                if (e == null || !matchesFilesFilter(e)) continue;
+                if (shown % 3 == 0) {
+                    gridRow = new LinearLayout(this);
+                    gridRow.setOrientation(LinearLayout.HORIZONTAL);
+                    filesListView.addView(gridRow);
+                }
+                gridRow.addView(photoCell(e));
+                shown++;
+            }
+            while (gridRow != null && gridRow.getChildCount() < 3) {
+                View spacer = new View(this);
+                spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
+                gridRow.addView(spacer);
+            }
+        } else {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject e = arr.optJSONObject(i);
+                if (e == null) continue;
+                if (!matchesFilesFilter(e)) continue;
+                filesListView.addView(entryRow(e));
+                shown++;
+            }
         }
         if (shown == 0) {
             String[] names = {"全部", "照片", "视频", "文档", "音乐", "下载", "备份"};
@@ -601,6 +623,89 @@ abstract class FilesModule extends FamilyModule {
         filesListView.addView(emptyState("暂无文件", s,
                 noServer ? "去设置连接小主机" : "刷新重试",
                 noServer ? () -> showPage(4) : () -> refreshFiles()));
+    }
+
+    private final java.util.Map<String, Bitmap> thumbCache =
+            new java.util.LinkedHashMap<String, Bitmap>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(
+                        java.util.Map.Entry<String, Bitmap> eldest) {
+                    return size() > 96;
+                }
+            };
+
+    /** 照片网格一格：缩略图（异步下采样加载+缓存）+文件名，点开文件操作。 */
+    protected View photoCell(JSONObject e) {
+        final String name = e.optString("name");
+        final String path = e.optString("path");
+        final String mediaId = e.optString("media_id");
+        final long size = e.optLong("size");
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setPadding(dp(4), dp(4), dp(4), dp(4));
+        cell.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        ImageView iv = new ImageView(this);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(110)));
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        iv.setBackground(roundBg(cBg, 12));
+        iv.setTag(path + "|" + mediaId);
+        cell.addView(iv);
+        TextView label = text(name, 13, cText, false);
+        label.setMaxLines(1);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        cell.addView(label);
+        cell.setOnClickListener(v -> showFileActions(name, path, size, mediaId));
+        loadThumb(iv, path, mediaId, size);
+        return cell;
+    }
+
+    private void loadThumb(final ImageView iv, final String path,
+                           final String mediaId, long size) {
+        final String key = path + "|" + mediaId;
+        synchronized (thumbCache) {
+            Bitmap hit = thumbCache.get(key);
+            if (hit != null) { iv.setImageBitmap(hit); return; }
+        }
+        // 太大的原图不拉缩略图（无服务端缩略图接口），留占位底色
+        if (size > 20L * 1024 * 1024 || serverBase().isEmpty()) return;
+        ioExecute(() -> {
+            try {
+                String url = mediaId != null && !mediaId.isEmpty()
+                        ? serverBase() + "/api/media/"
+                                + URLEncoder.encode(mediaId, "UTF-8")
+                        : serverBase() + "/api/files/download?path="
+                                + URLEncoder.encode(path, "UTF-8");
+                HttpURLConnection c = openConn(url);
+                try {
+                    c.setConnectTimeout(5000);
+                    c.setReadTimeout(30000);
+                    authHeaders(c);
+                    if (c.getResponseCode() != 200) return;
+                    byte[] bytes;
+                    try (InputStream in = c.getInputStream()) {
+                        bytes = readAllBytesCompat(in);
+                    }
+                    BitmapFactory.Options bounds = new BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+                    int sample = 1;
+                    while (bounds.outWidth / (sample * 2) >= 320
+                            && bounds.outHeight / (sample * 2) >= 320) sample *= 2;
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inSampleSize = sample;
+                    final Bitmap bmp = BitmapFactory.decodeByteArray(
+                            bytes, 0, bytes.length, opts);
+                    if (bmp == null) return;
+                    synchronized (thumbCache) { thumbCache.put(key, bmp); }
+                    handler.post(() -> {
+                        if (key.equals(iv.getTag())) iv.setImageBitmap(bmp);
+                    });
+                } finally {
+                    c.disconnect();
+                }
+            } catch (Exception ignored) { }
+        });
     }
 
     protected View entryRow(JSONObject e) {

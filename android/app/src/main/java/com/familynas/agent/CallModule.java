@@ -2,6 +2,11 @@ package com.familynas.agent;
 
 import android.Manifest;
 import android.app.AlertDialog;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.media.AudioManager;
@@ -55,6 +60,12 @@ abstract class CallModule extends MediaModule {
     private boolean camOff;
     private boolean speakerOn;
     private Runnable pendingCallAction;
+    // ICE 配置由小主机 /api/calls/ice 下发（STUN+自建 TURN）；拉不到用默认 STUN。
+    private String iceServersJson =
+            "[{\"urls\":\"stun:stun.l.google.com:19302\"}]";
+    private String turnHint = "";
+    private static final String CALL_CHANNEL_ID = "incoming_calls";
+    private static final int CALL_NOTIFICATION_ID = 3;
 
     // ---------- 入口 ----------
 
@@ -180,12 +191,69 @@ abstract class CallModule extends MediaModule {
                 JSONObject o = callPost("/api/calls", body);
                 final String id = o.optString("id");
                 if (id.isEmpty()) throw new Exception("no call id");
-                handler.post(() -> openCallUi(id, video, targets, true));
+                fetchIceThen(() -> openCallUi(id, video, targets, true));
             } catch (Exception e) {
                 handler.post(() -> showFailureHelp("通话", connErrorLabel(e),
                         () -> createCall(video, targets)));
             }
         });
+    }
+
+    /** 拉 ICE 配置后回主线程继续；失败用默认 STUN，不挡通话。 */
+    private void fetchIceThen(Runnable then) {
+        ioExecute(() -> {
+            try {
+                JSONObject o = new JSONObject(httpGet(serverBase() + "/api/calls/ice"));
+                JSONArray arr = o.optJSONArray("ice_servers");
+                if (arr != null && arr.length() > 0) iceServersJson = arr.toString();
+                turnHint = o.optBoolean("turn_configured") ? "" : o.optString("hint");
+            } catch (Exception ignored) {
+                turnHint = "未配置 TURN 中继：异地可能连不上";
+            }
+            handler.post(then);
+        });
+    }
+
+    /** 来电系统通知：高优先级+全屏意图，锁屏/后台也能看到，点开进 App 接听。
+     *  进程被杀时仍靠不到（无 FCM），不假装必达。 */
+    private void notifyIncoming(String caller, boolean video, String id) {
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm == null) return;
+            if (nm.getNotificationChannel(CALL_CHANNEL_ID) == null) {
+                NotificationChannel ch = new NotificationChannel(CALL_CHANNEL_ID,
+                        "家庭通话来电", NotificationManager.IMPORTANCE_HIGH);
+                ch.setDescription("家人语音/视频通话邀请");
+                nm.createNotificationChannel(ch);
+            }
+            Intent open = new Intent(this, MainActivity.class);
+            open.putExtra("incoming_call_id", id);
+            open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent pi = PendingIntent.getActivity(this, 3, open,
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                            | PendingIntent.FLAG_IMMUTABLE);
+            nm.notify(CALL_NOTIFICATION_ID,
+                    new Notification.Builder(this, CALL_CHANNEL_ID)
+                            .setContentTitle(caller + " 邀请你"
+                                    + (video ? "视频" : "语音") + "通话")
+                            .setContentText("点开接听")
+                            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+                            .setCategory(Notification.CATEGORY_CALL)
+                            .setContentIntent(pi)
+                            .setFullScreenIntent(pi, true)
+                            .setOngoing(true)
+                            .setAutoCancel(true)
+                            .setTimeoutAfter(90000)
+                            .build());
+        } catch (Exception ignored) { }
+    }
+
+    private void cancelIncomingNotification() {
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.cancel(CALL_NOTIFICATION_ID);
+        } catch (Exception ignored) { }
     }
 
     /** 来电轮询（msgPollRunnable 每轮顺带调用；前台 3 秒/后台 30 秒）。 */
@@ -232,20 +300,19 @@ abstract class CallModule extends MediaModule {
             }
         }
         incomingId = id;
-        if (!polling) {
-            notifyNewMessages(1, caller,
-                    (video ? "视频" : "语音") + "通话邀请，打开 App 接听");
-        }
+        notifyIncoming(caller, video, id);
         incomingDialog = new AlertDialog.Builder(this)
                 .setTitle(caller + " 邀请你" + (video ? "视频" : "语音") + "通话")
                 .setMessage(others.isEmpty() ? "点「接听」开始通话"
                         : "还有 " + String.join("、", others) + " 也被邀请")
                 .setPositiveButton("接听", (d, w) -> {
                     incomingDialog = null;
+                    cancelIncomingNotification();
                     ensureCallPerms(video, () -> joinCall(id, video, others));
                 })
                 .setNegativeButton("拒绝", (d, w) -> {
                     incomingDialog = null;
+                    cancelIncomingNotification();
                     ioExecute(() -> {
                         try { callPost("/api/calls/" + id + "/decline", null); }
                         catch (Exception ignored) { }
@@ -258,6 +325,7 @@ abstract class CallModule extends MediaModule {
             if (incomingDialog != null && id.equals(incomingId)) {
                 incomingDialog.dismiss();
                 incomingDialog = null;
+                cancelIncomingNotification();
             }
         }, 90000);
     }
@@ -267,7 +335,7 @@ abstract class CallModule extends MediaModule {
         ioExecute(() -> {
             try {
                 callPost("/api/calls/" + id + "/join", null);
-                handler.post(() -> openCallUi(id, video, others, false));
+                fetchIceThen(() -> openCallUi(id, video, others, false));
             } catch (Exception e) {
                 handler.post(() -> showFailureHelp("接听", connErrorLabel(e),
                         () -> joinCall(id, video, others)));
@@ -300,8 +368,10 @@ abstract class CallModule extends MediaModule {
         title.setGravity(Gravity.CENTER);
         title.setPadding(dp(16), dp(18), dp(16), dp(4));
         col.addView(title);
-        callStatusView = text(outgoing ? "正在呼叫，等对方接听…"
-                : "正在接通…", 15, Color.parseColor("#D1D5DB"), false);
+        callStatusView = text((outgoing ? "正在呼叫，等对方接听…"
+                : "正在接通…")
+                + (turnHint.isEmpty() ? "" : "\n" + turnHint),
+                15, Color.parseColor("#D1D5DB"), false);
         callStatusView.setGravity(Gravity.CENTER);
         callStatusView.setPadding(dp(16), 0, dp(16), dp(8));
         col.addView(callStatusView);
@@ -548,7 +618,8 @@ abstract class CallModule extends MediaModule {
             + ".audio{display:flex;align-items:center;justify-content:center;"
             + "height:160px;font-size:44px}</style></head><body>"
             + "<div id=grid></div><script>"
-            + "var ME=" + meJson + ",VIDEO=" + video + ";"
+            + "var ME=" + meJson + ",VIDEO=" + video
+            + ",ICE=" + iceServersJson + ";"
             + "var pcs={},pendingIce={},localStream=null,joined=[];"
             + "function tile(name,stream,isLocal){"
             + "var id='t-'+name.replace(/[^a-zA-Z0-9]/g,'_');"
@@ -566,8 +637,7 @@ abstract class CallModule extends MediaModule {
             + "var n=document.createElement('div');n.className='name';"
             + "n.textContent=name+(isLocal?'（我）':'');el.appendChild(n);}"
             + "function pcFor(peer){if(pcs[peer])return pcs[peer];"
-            + "var pc=new RTCPeerConnection({iceServers:["
-            + "{urls:'stun:stun.l.google.com:19302'}]});pcs[peer]=pc;"
+            + "var pc=new RTCPeerConnection({iceServers:ICE});pcs[peer]=pc;"
             + "if(localStream)localStream.getTracks().forEach(function(t){"
             + "pc.addTrack(t,localStream);});"
             + "pc.onicecandidate=function(e){if(e.candidate)"
