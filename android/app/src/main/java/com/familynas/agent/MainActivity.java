@@ -103,8 +103,8 @@ public class MainActivity extends AiModule {
     protected View buildLayout() {
         initTheme();
         // 状态栏颜色跟随主题；浅色模式用深色状态栏图标
-        getWindow().setStatusBarColor(cCard);
-        getWindow().setNavigationBarColor(cCard);
+        getWindow().setStatusBarColor(cBg);
+        getWindow().setNavigationBarColor(cBg);
         // 边到边：内容延伸到状态栏/导航栏下，安全区由下方 WindowInsets 还原
         if (Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
@@ -133,9 +133,9 @@ public class MainActivity extends AiModule {
         });
 
         // 断线横幅：未连接时顶部醒目提示，点击去设置；恢复自动消失
-        connBanner = text("", SP_SUB, Color.WHITE, true);
+        connBanner = text("", SP_SUB, cText, true);
         connBanner.setGravity(Gravity.CENTER);
-        connBanner.setBackgroundColor(0xFFE65100);
+        connBanner.setBackgroundColor(darkMode ? 0xFF3D2408 : 0xFFFFF1E6);
         connBanner.setPadding(dp(16), dp(10), dp(16), dp(10));
         connBanner.setMinHeight(dp(TOUCH_MIN));
         connBanner.setVisibility(View.GONE);
@@ -168,7 +168,7 @@ public class MainActivity extends AiModule {
         // 每项触控高度 56dp；聊天项右上角未读角标。
         LinearLayout nav = new LinearLayout(this);
         nav.setOrientation(LinearLayout.HORIZONTAL);
-        nav.setBackgroundColor(cCard);
+        nav.setBackgroundColor(cBg);
         nav.setPadding(dp(6), dp(6), dp(6), dp(6));
         String[] labels = {"聊天", "家庭", "文件", "AI", "设置"};
         for (int i = 0; i < labels.length; i++) {
@@ -218,11 +218,11 @@ public class MainActivity extends AiModule {
         if (idx == 0) { setUnread(0); cancelMessageNotification(); }
         for (int i = 0; i < navItems.length; i++) {
             boolean sel = i == idx;
-            navItems[i].setTextColor(sel ? GREEN : cSub);
+            navItems[i].setTextColor(sel ? cText : cSub);
             navItems[i].setTypeface(sel
                     ? Typeface.DEFAULT_BOLD : FONT_MEDIUM);
             // 选中胶囊底，未选中透明
-            navItems[i].setBackground(sel ? roundBg(cNavSel, 22) : null);
+            navItems[i].setBackground(sel ? roundBg(cNavSel, 24) : null);
         }
         if (idx == 0) checkChatConnection();
         if (idx == 1) { loadMembers(); loadSystemStatus(); } // 每次进家庭页刷新双系统状态

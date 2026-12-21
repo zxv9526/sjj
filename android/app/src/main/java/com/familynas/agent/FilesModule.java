@@ -134,7 +134,7 @@ abstract class FilesModule extends FamilyModule {
         storage.addView(filesStorageView);
         LinearLayout barBg = new LinearLayout(this);
         barBg.setOrientation(LinearLayout.HORIZONTAL);
-        barBg.setBackground(roundBg(cDivider, 4));
+        barBg.setBackground(roundBg(cBg, 4));
         LinearLayout.LayoutParams blp = matchWrap(12);
         blp.height = dp(8);
         barBg.setLayoutParams(blp);
@@ -162,8 +162,8 @@ abstract class FilesModule extends FamilyModule {
         filesSearchInput.setHint("搜索小主机里的文件");
         filesSearchInput.setTextSize(SP_BODY);
         filesSearchInput.setSingleLine(true);
-        filesSearchInput.setBackground(roundBg(cBg, 8));
-        filesSearchInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        filesSearchInput.setBackground(roundBg(cBg, RADIUS_INPUT));
+        filesSearchInput.setPadding(dp(18), dp(12), dp(18), dp(12));
         filesSearchInput.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         searchRow.addView(filesSearchInput);
@@ -258,7 +258,7 @@ abstract class FilesModule extends FamilyModule {
         b.setTextSize(SP_SUB + 1);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setTextColor(cText);
-        b.setBackground(roundBg(cInput, 8));
+        b.setBackground(roundBg(cBg, RADIUS_BTN));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, dp(TOUCH_MIN));
         lp.leftMargin = dp(8);
@@ -448,7 +448,7 @@ abstract class FilesModule extends FamilyModule {
         for (int i = 0; i < filesChips.length; i++) {
             if (filesChips[i] == null) continue;
             boolean sel = i == filesFilter;
-            filesChips[i].setBackground(roundBg(sel ? GREEN : cBg, 20));
+            filesChips[i].setBackground(roundBg(sel ? GREEN : cBg, 24));
             filesChips[i].setTextColor(sel ? Color.WHITE : cSub);
         }
     }
@@ -554,7 +554,7 @@ abstract class FilesModule extends FamilyModule {
         row.setPadding(0, dp(12), 0, dp(2));
         TextView ic = text(icon, 20, cText, false);
         ic.setGravity(Gravity.CENTER);
-        ic.setBackground(roundBg(cBg, 10));
+        ic.setBackground(roundBg(cBg, 16));
         ic.setLayoutParams(new LinearLayout.LayoutParams(dp(44), dp(44)));
         row.addView(ic);
         LinearLayout col = new LinearLayout(this);

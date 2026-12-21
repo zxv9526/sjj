@@ -101,22 +101,27 @@ abstract class AppBase extends Activity {
     protected static final String KEY_FAMILY_TOKEN = "family_token";
     protected static final String KEY_AGENT_TOKEN = "agent_token";
 
-    protected static final int GREEN = 0xFF07C160;
+    // 主色：Muse 风蓝色（常量名 GREEN 为历史命名，保留避免全仓改名；
+    // 实际色值已是蓝，按钮/链接/选中态统一走它）
+    protected static final int GREEN = 0xFF2F7CF6;
     protected static final int DARK = 0xFF111111;
-    protected static final int GRAY = 0xFF666666;
-    protected static final int BG = 0xFFF5F5F5;
+    protected static final int GRAY = 0xFF8A8A8E;
+    protected static final int BG = Color.WHITE;
 
     // ---- 主题变量（跟随系统深色模式，initTheme 在建界面前赋值）----
     protected boolean darkMode;
     protected int cBg = BG;              // 页面背景
-    protected int cCard = Color.WHITE;   // 卡片/顶栏/导航底
+    protected int cCard = 0xFFF2F2F4;   // 浅灰卡片（顶栏/导航用 cBg 白底）
     protected int cText = DARK;          // 主文字
     protected int cSub = GRAY;           // 次要文字
-    protected int cDivider = 0xFFE5E5E5; // 分割线/进度条底
-    protected int cInput = Color.WHITE;  // 输入框底
-    protected int cChatBg = 0xFFEDEDED;  // 聊天/AI 页背景
+    protected int cDivider = 0xFFEEEEEE; // 分割线/进度条底
+    protected int cInput = 0xFFF2F2F4;  // 输入框底（浅灰胶囊）
+    protected int cChatBg = Color.WHITE; // 聊天/AI 页背景（纯白）
     protected int cDanger = 0xFFB00020;  // 错误/断线
-    protected int cNavSel = 0xFFE6F7EE;  // 导航选中胶囊底（浅绿）
+    protected int cNavSel = 0xFFDCEBFF;  // 导航选中胶囊底（浅蓝）
+    protected int cBubbleMine = 0xFFD6E9FF;  // 自己气泡（浅蓝）
+    protected int cBubbleOther = 0xFFF0F0F2; // 对方气泡（浅灰）
+    protected int cPill = 0xFFF2F2F4;        // 胶囊输入框/快捷按钮底
 
     /** 按系统 uiMode 初始化主题色。系统切换深色会重建 Activity（manifest 未声明
         uiMode configChanges），重建时重新走这里，五页统一用变量不硬编码白底。 */
@@ -125,25 +130,31 @@ abstract class AppBase extends Activity {
                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
         darkMode = mode == android.content.res.Configuration.UI_MODE_NIGHT_YES;
         if (darkMode) {
-            cBg = 0xFF111111; cCard = 0xFF1E1E1E; cText = 0xFFF2F2F2;
-            cSub = 0xFFAAAAAA; cDivider = 0xFF333333; cInput = 0xFF2A2A2A;
-            cChatBg = 0xFF161616; cDanger = 0xFFFF6B6B; cNavSel = 0xFF123B26;
+            cBg = 0xFF000000; cCard = 0xFF1C1C1E; cText = 0xFFF2F2F2;
+            cSub = 0xFF98989E; cDivider = 0xFF2C2C2E; cInput = 0xFF1C1C1E;
+            cChatBg = 0xFF000000; cDanger = 0xFFFF6B6B; cNavSel = 0xFF12365E;
+            cBubbleMine = 0xFF1D4E89; cBubbleOther = 0xFF2C2C2E;
+            cPill = 0xFF1C1C1E;
         } else {
-            cBg = BG; cCard = Color.WHITE; cText = DARK; cSub = GRAY;
-            cDivider = 0xFFE5E5E5; cInput = Color.WHITE; cChatBg = 0xFFEDEDED;
-            cDanger = 0xFFB00020; cNavSel = 0xFFE6F7EE;
+            // Muse 风：纯白底 + 浅灰卡片/气泡 + 浅蓝自己气泡，少边框
+            cBg = BG; cCard = 0xFFF2F2F4; cText = DARK; cSub = GRAY;
+            cDivider = 0xFFEEEEEE; cInput = 0xFFF2F2F4; cChatBg = Color.WHITE;
+            cDanger = 0xFFB00020; cNavSel = 0xFFDCEBFF;
+            cBubbleMine = 0xFFD6E9FF; cBubbleOther = 0xFFF0F0F2;
+            cPill = 0xFFF2F2F4;
         }
     }
 
     // ---- 字号三档 / 间距 / 圆角 / 触控统一常量 ----
-    protected static final int SP_TITLE = 24;   // 页标题
-    protected static final int SP_HEAD = 17;    // 卡片标题/按钮/导航
-    protected static final int SP_BODY = 16;    // 正文/输入
+    protected static final int SP_TITLE = 26;   // 页标题
+    protected static final int SP_HEAD = 18;    // 卡片标题/按钮/导航
+    protected static final int SP_BODY = 17;    // 正文/输入（大字清晰）
     protected static final int SP_SUB = 14;     // 辅助说明
     protected static final int PAD_PAGE = 20;
-    protected static final int RADIUS_CARD = 12;
-    protected static final int RADIUS_BTN = 10;
-    protected static final int RADIUS_INPUT = 8;
+    protected static final int RADIUS_CARD = 24;  // 大圆角卡片
+    protected static final int RADIUS_BTN = 24;   // 胶囊按钮
+    protected static final int RADIUS_INPUT = 24; // 胶囊输入框
+    protected static final int RADIUS_BUBBLE = 24; // 聊天气泡
     protected static final int TOUCH_MIN = 48;  // 最小触控高度 dp
 
     // 字体：字号维持现状，整体改粗一点看得清——正文 medium、标题/按钮 bold。
@@ -452,7 +463,7 @@ abstract class AppBase extends Activity {
     // ---------- 聊天页 ----------
 
     protected int avatarColor(String name) {
-        int[] cs = {0xFF07C160, 0xFF3B82F6, 0xFFF59E0B, 0xFFEF4444,
+        int[] cs = {0xFF2F7CF6, 0xFF5B8DEF, 0xFFF59E0B, 0xFFEF4444,
                 0xFF8B5CF6, 0xFF06B6D4, 0xFFEC4899};
         return cs[Math.abs((name == null ? "" : name).hashCode()) % cs.length];
     }
@@ -1163,7 +1174,7 @@ abstract class AppBase extends Activity {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setBackground(roundBg(cCard, RADIUS_CARD));
-        c.setPadding(dp(18), dp(16), dp(18), dp(16));
+        c.setPadding(dp(20), dp(18), dp(20), dp(18));
         LinearLayout.LayoutParams lp = matchWrap(12);
         lp.leftMargin = dp(PAD_PAGE);
         lp.rightMargin = dp(PAD_PAGE);

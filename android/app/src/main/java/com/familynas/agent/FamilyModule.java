@@ -269,7 +269,8 @@ abstract class FamilyModule extends ChatModule {
      *  本机确认 + BootNext 一次性，失败即停、切错下次重启回默认。 */
     protected LinearLayout buildSystemCard() {
         LinearLayout card = card();
-        ((LinearLayout.LayoutParams) card.getLayoutParams()).topMargin = dp(12);
+        LinearLayout.LayoutParams clp = (LinearLayout.LayoutParams) card.getLayoutParams();
+        clp.topMargin = dp(12); clp.leftMargin = 0; clp.rightMargin = 0; // 外层已有边距
         card.addView(text("小主机系统", 18, cText, true));
         systemStatusText = text("正在读取当前系统…", 15, cSub, false);
         systemStatusText.setPadding(0, dp(6), 0, dp(10));

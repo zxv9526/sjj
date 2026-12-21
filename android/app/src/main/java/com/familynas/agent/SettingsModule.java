@@ -85,7 +85,7 @@ abstract class SettingsModule extends NetModule {
         serverInput.setTextSize(16);
         serverInput.setSingleLine(true);
         serverInput.setBackground(roundBg(cInput, RADIUS_INPUT));
-        serverInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        serverInput.setPadding(dp(20), dp(14), dp(20), dp(14));
         serverInput.setText(serverBase());
         root.addView(serverInput);
         dualAddrView = text("", 13, cSub, false);
@@ -93,7 +93,7 @@ abstract class SettingsModule extends NetModule {
         root.addView(dualAddrView);
         updateDualAddrView();
 
-        discoverBtn = button("自动查找小主机", cCard, GREEN);
+        discoverBtn = button("自动查找小主机", cPill, cText);
         discoverBtn.setOnClickListener(v -> discoverHosts());
         root.addView(discoverBtn);
 
@@ -110,7 +110,7 @@ abstract class SettingsModule extends NetModule {
         nameInput.setHint("你的名字，如：爸爸");
         nameInput.setTextSize(16); nameInput.setSingleLine(true);
         nameInput.setBackground(roundBg(cInput, RADIUS_INPUT));
-        nameInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        nameInput.setPadding(dp(20), dp(14), dp(20), dp(14));
         nameInput.setText(pref(KEY_NAME));
         root.addView(nameInput);
         tokenInput = new EditText(this);
@@ -118,7 +118,7 @@ abstract class SettingsModule extends NetModule {
         tokenInput.setInputType(0x00000081); // textPassword，不回显已保存令牌
         tokenInput.setTextSize(16); tokenInput.setSingleLine(true);
         tokenInput.setBackground(roundBg(cInput, RADIUS_INPUT));
-        tokenInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        tokenInput.setPadding(dp(20), dp(14), dp(20), dp(14));
         root.addView(tokenInput);
         Button joinBtn = button("加入家庭", GREEN, Color.WHITE);
         // 地址先校验/确认保存成功，再加入；校验不过或等确认时不拿旧地址去加入
@@ -161,7 +161,7 @@ abstract class SettingsModule extends NetModule {
         authKeyInput.setTextSize(16); authKeyInput.setSingleLine(false);
         authKeyInput.setMinLines(2);
         authKeyInput.setBackground(roundBg(cInput, RADIUS_INPUT));
-        authKeyInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        authKeyInput.setPadding(dp(20), dp(14), dp(20), dp(14));
         advancedBox.addView(authKeyInput);
         authInfoView = text("", 14, cSub, false);
         authInfoView.setPadding(0, dp(8), 0, 0);
@@ -177,7 +177,7 @@ abstract class SettingsModule extends NetModule {
         controlInput.setHint("控制面地址（可留空）https://...");
         controlInput.setTextSize(16); controlInput.setSingleLine(true);
         controlInput.setBackground(roundBg(cInput, RADIUS_INPUT));
-        controlInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        controlInput.setPadding(dp(20), dp(14), dp(20), dp(14));
         controlInput.setText(pref("ts_control_url"));
         advancedBox.addView(controlInput);
         ownerTokenInput = new EditText(this);
@@ -185,7 +185,7 @@ abstract class SettingsModule extends NetModule {
         ownerTokenInput.setInputType(0x00000081); // textPassword
         ownerTokenInput.setTextSize(16); ownerTokenInput.setSingleLine(true);
         ownerTokenInput.setBackground(roundBg(cInput, RADIUS_INPUT));
-        ownerTokenInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        ownerTokenInput.setPadding(dp(20), dp(14), dp(20), dp(14));
         LinearLayout.LayoutParams ownerLp = matchWrap(12);
         ownerTokenInput.setLayoutParams(ownerLp);
         advancedBox.addView(ownerTokenInput);
@@ -194,7 +194,7 @@ abstract class SettingsModule extends NetModule {
         setupCodeInput.setInputType(2); // number
         setupCodeInput.setTextSize(16); setupCodeInput.setSingleLine(true);
         setupCodeInput.setBackground(roundBg(cInput, RADIUS_INPUT));
-        setupCodeInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        setupCodeInput.setPadding(dp(20), dp(14), dp(20), dp(14));
         setupCodeInput.setLayoutParams(matchWrap(12));
         advancedBox.addView(setupCodeInput);
         TextView ownerTip = text("机主令牌只在小主机已配置过、要改配置时才需要；"
@@ -202,7 +202,7 @@ abstract class SettingsModule extends NetModule {
                 14, cSub, false);
         ownerTip.setPadding(0, dp(8), 0, 0);
         advancedBox.addView(ownerTip);
-        Button adminSaveBtn = button("保存组网配置到本机", cCard, GREEN);
+        Button adminSaveBtn = button("保存组网配置到本机", cPill, cText);
         adminSaveBtn.setOnClickListener(v -> saveAdminConfig());
         advancedBox.addView(adminSaveBtn);
         pushAdminBtn = button("下发组网配置到小主机", GREEN, Color.WHITE);
@@ -211,7 +211,7 @@ abstract class SettingsModule extends NetModule {
         statusView = text("本机组网服务未启动", 16, cSub, true);
         statusView.setGravity(Gravity.CENTER);
         statusView.setPadding(dp(16), dp(14), dp(16), dp(14));
-        statusView.setBackground(roundBg(cCard, RADIUS_BTN));
+        statusView.setBackground(roundBg(cPill, RADIUS_CARD));
         statusView.setLayoutParams(matchWrap(12));
         advancedBox.addView(statusView);
         startStopBtn = button("启动本机组网服务", GREEN, Color.WHITE);

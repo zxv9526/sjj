@@ -94,7 +94,7 @@ abstract class MediaModule extends AppBase {
             recording = true;
             recordCancelled = false;
             recordStartMs = System.currentTimeMillis();
-            msgInput.setBackground(roundBg(Color.parseColor("#FDE8E8"), 8));
+            msgInput.setBackground(roundBg(Color.parseColor("#FDE8E8"), RADIUS_INPUT));
             updateRecordingHint();
             handler.postDelayed(this::tickRecording, 500);
         } catch (Exception e) {
@@ -132,8 +132,8 @@ abstract class MediaModule extends AppBase {
         }
         releaseRecorder();
         if (msgInput != null) {
-            msgInput.setBackground(roundBg(cBg, 8));
-            msgInput.setHint("长按录制语音聊天，点击输入文本");
+            msgInput.setBackground(roundBg(cPill, RADIUS_INPUT));
+            msgInput.setHint("消息（长按说话 🎤）");
         }
         File f = recordFile;
         recordFile = null;

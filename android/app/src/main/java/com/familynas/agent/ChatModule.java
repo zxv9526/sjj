@@ -75,7 +75,7 @@ abstract class ChatModule extends CallModule {
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.VERTICAL);
-        header.setBackgroundColor(cCard);
+        header.setBackgroundColor(cBg);
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -83,7 +83,7 @@ abstract class ChatModule extends CallModule {
         title.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         titleRow.addView(title);
-        TextView voiceCallBtn = text("📞\n开发中", 20, GREEN, true);
+        TextView voiceCallBtn = text("📞\n开发中", 20, cText, true);
         voiceCallBtn.setTextSize(12); // 图标下加小字标注开发中
         voiceCallBtn.setMinHeight(dp(TOUCH_MIN));
         voiceCallBtn.setGravity(Gravity.CENTER);
@@ -91,7 +91,7 @@ abstract class ChatModule extends CallModule {
         voiceCallBtn.setContentDescription("语音通话（开发中）");
         voiceCallBtn.setOnClickListener(v -> showCallPlaceholder(false));
         titleRow.addView(voiceCallBtn);
-        TextView videoCallBtn = text("📹\n开发中", 20, GREEN, true);
+        TextView videoCallBtn = text("📹\n开发中", 20, cText, true);
         videoCallBtn.setTextSize(12);
         videoCallBtn.setMinHeight(dp(TOUCH_MIN));
         videoCallBtn.setGravity(Gravity.CENTER);
@@ -99,7 +99,7 @@ abstract class ChatModule extends CallModule {
         videoCallBtn.setContentDescription("视频通话（开发中）");
         videoCallBtn.setOnClickListener(v -> showCallPlaceholder(true));
         titleRow.addView(videoCallBtn);
-        TextView searchBtn = text("🔍 搜索", 15, GREEN, true);
+        TextView searchBtn = text("🔍 搜索", 15, cSub, true);
         searchBtn.setMinHeight(dp(TOUCH_MIN));
         searchBtn.setGravity(Gravity.CENTER);
         searchBtn.setPadding(dp(12), dp(12), dp(20), dp(12));
@@ -149,7 +149,7 @@ abstract class ChatModule extends CallModule {
                 0, dp(52), 1f));
         connRetryBtn.setOnClickListener(v -> checkChatConnection());
         connActionRow.addView(connRetryBtn);
-        Button connHelpBtn = button("找客服帮忙", cCard, GREEN);
+        Button connHelpBtn = button("找客服帮忙", cPill, cText);
         LinearLayout.LayoutParams chlp = new LinearLayout.LayoutParams(
                 0, dp(52), 1f);
         chlp.leftMargin = dp(12);
@@ -181,8 +181,8 @@ abstract class ChatModule extends CallModule {
         searchInput.setHint("搜索聊天记录（内容或名字）");
         searchInput.setTextSize(SP_BODY);
         searchInput.setSingleLine(true);
-        searchInput.setBackground(roundBg(cBg, 8));
-        searchInput.setPadding(dp(12), dp(9), dp(12), dp(9));
+        searchInput.setBackground(roundBg(cPill, RADIUS_INPUT));
+        searchInput.setPadding(dp(18), dp(12), dp(18), dp(12));
         searchInput.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         searchInput.addTextChangedListener(new android.text.TextWatcher() {
@@ -217,25 +217,25 @@ abstract class ChatModule extends CallModule {
         LinearLayout inputRow = new LinearLayout(this);
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
-        inputRow.setBackgroundColor(cCard);
-        inputRow.setPadding(dp(12), dp(8), dp(12), dp(8));
+        inputRow.setBackgroundColor(cBg);
+        inputRow.setPadding(dp(16), dp(10), dp(16), dp(12));
 
         Button plusBtn = new Button(this);
         plusBtn.setText("＋");
         plusBtn.setTextSize(22);
         plusBtn.setTextColor(cText);
-        plusBtn.setBackground(roundBg(cBg, 8));
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(52), dp(48));
+        plusBtn.setBackground(roundBg(cPill, 26));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(52), dp(52));
         plp.rightMargin = dp(8);
         plusBtn.setLayoutParams(plp);
         plusBtn.setOnClickListener(v -> showAttachMenu());
         inputRow.addView(plusBtn);
 
         msgInput = new EditText(this);
-        msgInput.setHint("长按录制语音聊天，点击输入文本");
+        msgInput.setHint("消息（长按说话 🎤）");
         msgInput.setTextSize(SP_BODY);
-        msgInput.setBackground(roundBg(cBg, 8));
-        msgInput.setPadding(dp(14), dp(10), dp(14), dp(10));
+        msgInput.setBackground(roundBg(cPill, RADIUS_INPUT));
+        msgInput.setPadding(dp(20), dp(14), dp(20), dp(14));
         msgInput.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         msgInput.setMaxLines(4);
@@ -284,9 +284,9 @@ abstract class ChatModule extends CallModule {
         sendBtn.setText("发送");
         sendBtn.setTextSize(SP_BODY);
         sendBtn.setTextColor(Color.WHITE);
-        sendBtn.setBackground(roundBg(GREEN, 8));
+        sendBtn.setBackground(roundBg(GREEN, RADIUS_BTN));
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                dp(76), dp(48));
+                dp(76), dp(52));
         slp.leftMargin = dp(10);
         sendBtn.setLayoutParams(slp);
         sendBtn.setOnClickListener(v -> sendMessage());
@@ -319,8 +319,8 @@ abstract class ChatModule extends CallModule {
                                 View.OnClickListener click) {
         TextView b = text(icon + "\n" + label, SP_HEAD, cText, true);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(roundBg(cBg, RADIUS_CARD));
-        b.setMinHeight(dp(72));
+        b.setBackground(roundBg(cPill, RADIUS_CARD));
+        b.setMinHeight(dp(64));
         b.setPadding(dp(4), dp(10), dp(4), dp(10));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -333,9 +333,8 @@ abstract class ChatModule extends CallModule {
 
     protected void addSystemMsg(String s) {
         if (msgList == null) return;
-        TextView t = text(s, 13, Color.WHITE, false);
+        TextView t = text(s, 13, cSub, false);
         t.setGravity(Gravity.CENTER);
-        t.setBackground(roundBg(Color.parseColor("#C9C9C9"), 6));
         t.setPadding(dp(12), dp(6), dp(12), dp(6));
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER);
@@ -351,9 +350,8 @@ abstract class ChatModule extends CallModule {
             lastDividerMs = ms;
             String label = new SimpleDateFormat("M月d日 HH:mm", Locale.CHINA)
                     .format(new Date(ms));
-            TextView t = text(label, 12, Color.WHITE, false);
+            TextView t = text(label, 12, cSub, false);
             t.setGravity(Gravity.CENTER);
-            t.setBackground(roundBg(Color.parseColor("#C9C9C9"), 6));
             t.setPadding(dp(10), dp(4), dp(10), dp(4));
             LinearLayout row = new LinearLayout(this);
             row.setGravity(Gravity.CENTER);
@@ -402,10 +400,10 @@ abstract class ChatModule extends CallModule {
         TextView meta = text(mine ? time : name + "  " + time, 12, cSub, false);
         meta.setPadding(dp(4), 0, dp(4), dp(3));
         col.addView(meta);
-        TextView bubble = text(body, SP_BODY, mine ? DARK : cText, false);
-        bubble.setBackground(roundBg(mine ? 0xFF95EC69 : cCard, RADIUS_INPUT));
-        bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
-        bubble.setMaxWidth(dp(260));
+        TextView bubble = text(body, SP_BODY, cText, false);
+        bubble.setBackground(roundBg(mine ? cBubbleMine : cBubbleOther, RADIUS_BUBBLE));
+        bubble.setPadding(dp(18), dp(13), dp(18), dp(13));
+        bubble.setMaxWidth(dp(290));
         bubble.setOnLongClickListener(v -> {
             new AlertDialog.Builder(this)
                     .setItems(new String[]{"引用回复", "复制"}, (d, which) -> {
@@ -676,8 +674,8 @@ abstract class ChatModule extends CallModule {
         }
         // 顶部大卡片：在绿/离线橙，标题先行、说明跟随 label
         if (connCard != null) {
-            int accent = ok ? GREEN : (darkMode ? 0xFFFFAB73 : 0xFFE65100);
-            int bg = ok ? cNavSel : (darkMode ? 0xFF3D2408 : 0xFFFFF1E6);
+            int accent = ok ? 0xFF34C759 : (darkMode ? 0xFFFFAB73 : 0xFFE65100);
+            int bg = ok ? cPill : (darkMode ? 0xFF3D2408 : 0xFFFFF1E6);
             connCard.setBackground(roundBg(bg, RADIUS_CARD));
             if (connDot != null) connDot.setTextColor(accent);
             if (connTitle != null) {
@@ -694,7 +692,7 @@ abstract class ChatModule extends CallModule {
                                 ? "还没连接小主机，点这里去设置"
                         : "连不上小主机，请检查电源和 WiFi";
                 connTitle.setText(title);
-                connTitle.setTextColor(accent);
+                connTitle.setTextColor(cText);
             }
         }
         if (connActionRow != null) {

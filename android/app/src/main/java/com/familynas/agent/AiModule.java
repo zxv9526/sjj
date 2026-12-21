@@ -54,7 +54,7 @@ abstract class AiModule extends SettingsModule {
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.VERTICAL);
-        header.setBackgroundColor(cCard);
+        header.setBackgroundColor(cBg);
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -62,7 +62,7 @@ abstract class AiModule extends SettingsModule {
         title.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         titleRow.addView(title);
-        TextView cfgBtn = text("⚙ AI 设置", 15, GREEN, true);
+        TextView cfgBtn = text("⚙ AI 设置", 15, cSub, true);
         cfgBtn.setMinHeight(dp(TOUCH_MIN));
         cfgBtn.setGravity(Gravity.CENTER);
         cfgBtn.setPadding(dp(12), dp(12), dp(20), dp(12));
@@ -81,8 +81,8 @@ abstract class AiModule extends SettingsModule {
         chips.setPadding(dp(12), dp(10), dp(12), dp(2));
         String[] quick = {"怎么连接小主机", "现在几点", "讲个笑话", "你能做什么"};
         for (String q : quick) {
-            TextView chip = text(q, 14, GREEN, false);
-            chip.setBackground(roundBg(cCard, 16));
+            TextView chip = text(q, 15, cText, false);
+            chip.setBackground(roundBg(cPill, 24));
             chip.setMinHeight(dp(TOUCH_MIN));
             chip.setGravity(Gravity.CENTER);
             chip.setPadding(dp(14), dp(10), dp(14), dp(10));
@@ -111,14 +111,14 @@ abstract class AiModule extends SettingsModule {
         LinearLayout inputRow = new LinearLayout(this);
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
-        inputRow.setBackgroundColor(cCard);
+        inputRow.setBackgroundColor(cBg);
         inputRow.setPadding(dp(12), dp(10), dp(12), dp(10));
         aiInput = new EditText(this);
         aiInput.setHint("问 AI，离线也能答");
         aiInput.setTextSize(SP_BODY);
         aiInput.setMaxLines(4);
-        aiInput.setBackground(roundBg(cBg, 8));
-        aiInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        aiInput.setBackground(roundBg(cPill, RADIUS_INPUT));
+        aiInput.setPadding(dp(20), dp(14), dp(20), dp(14));
         aiInput.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         inputRow.addView(aiInput);
@@ -126,8 +126,8 @@ abstract class AiModule extends SettingsModule {
         send.setText("发送");
         send.setTextSize(SP_BODY);
         send.setTextColor(Color.WHITE);
-        send.setBackground(roundBg(GREEN, 8));
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(76), dp(48));
+        send.setBackground(roundBg(GREEN, RADIUS_BTN));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(76), dp(52));
         slp.leftMargin = dp(10);
         send.setLayoutParams(slp);
         send.setOnClickListener(v -> {
@@ -206,9 +206,9 @@ abstract class AiModule extends SettingsModule {
             av.setLayoutParams(alp);
             row.addView(av);
         }
-        TextView bubble = text(body, SP_BODY, mine ? DARK : cText, false);
-        bubble.setBackground(roundBg(mine ? 0xFF95EC69 : cCard, RADIUS_BTN));
-        bubble.setPadding(dp(13), dp(10), dp(13), dp(10));
+        TextView bubble = text(body, SP_BODY, cText, false);
+        bubble.setBackground(roundBg(mine ? cBubbleMine : cBubbleOther, RADIUS_BUBBLE));
+        bubble.setPadding(dp(18), dp(13), dp(18), dp(13));
         bubble.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.72f));
         bubble.setOnLongClickListener(v -> {
             android.content.ClipboardManager cm = (android.content.ClipboardManager)
@@ -409,8 +409,8 @@ abstract class AiModule extends SettingsModule {
             in.setInputType(InputType.TYPE_CLASS_TEXT
                     | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         }
-        in.setBackground(roundBg(cBg, 8));
-        in.setPadding(dp(12), dp(10), dp(12), dp(10));
+        in.setBackground(roundBg(cPill, RADIUS_INPUT));
+        in.setPadding(dp(20), dp(14), dp(20), dp(14));
         LinearLayout.LayoutParams lp = matchWrap(12);
         in.setLayoutParams(lp);
         box.addView(in);
