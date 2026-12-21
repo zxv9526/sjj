@@ -238,10 +238,18 @@ public class MainActivity extends AiModule {
     }
 
     @Override
+    protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        pollCallInbox();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         polling = true;
         cancelMessageNotification();
+        pollCallInbox(); // 点来电通知进来时立即查来电，不等轮询
         handler.removeCallbacks(poll);
         handler.post(poll);
         handler.removeCallbacks(msgPollRunnable);
@@ -267,7 +275,7 @@ public class MainActivity extends AiModule {
         persistChatCache();
         destroyed = true; // 之后 handler 回调一律丢弃，不碰已销毁界面
         handler.removeCallbacksAndMessages(null);
-        if (callDialog != null) { callDialog.dismiss(); callDialog = null; }
+        endCall(true);
         if (recording) finishRecording(true);
         releaseRecorder();
         if (player != null) { player.release(); player = null; }
