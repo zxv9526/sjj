@@ -1,11 +1,13 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +30,16 @@ func TestPreseedLateCommandChunkedAndCapped(t *testing.T) {
 		diskIdentity{Model: "NVMe", SerialNumber: "S123456", SizeBytes: 256 << 30, LinuxDevice: "/dev/nvme0n1"},
 		opts,
 	)
-	if !strings.Contains(preseed, "PROTO_REDIR='=https'") {
+	// firstboot 脚本在 preseed 里是 base64 分块写入的，明文断言要先解码拼接。
+	var b64 strings.Builder
+	for _, m := range regexp.MustCompile(`printf %s ([A-Za-z0-9+/=]+) >> /var/lib/family-nas-agent/\.firstboot\.b64`).FindAllStringSubmatch(preseed, -1) {
+		b64.WriteString(m[1])
+	}
+	script, err := base64.StdEncoding.DecodeString(b64.String())
+	if err != nil {
+		t.Fatalf("decode firstboot script: %v", err)
+	}
+	if !strings.Contains(string(script), "PROTO_REDIR='=https'") {
 		t.Fatalf("expected https redirect downgrade guard in firstboot script")
 	}
 	if !strings.Contains(preseed, ".firstboot.b64") {
