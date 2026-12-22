@@ -1051,13 +1051,15 @@ func handleInstructStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, instructStatusFields())
 }
 
-// invalidateDangerAckOnPause 客户暂停即撤销已给出的 danger 确认：
-// 恢复后客服必须重新推送弹窗、客户重新确认，不能拿暂停前的确认继续。
+// invalidateDangerAckOnPause 客户暂停即撤销待确认或已给出的 danger 弹窗：
+// 恢复后客服必须重新推送弹窗、客户重新确认，不能拿暂停前的弹窗/确认继续。
 func invalidateDangerAckOnPause() {
 	instructMu.Lock()
 	defer instructMu.Unlock()
-	if instructDanger && instructAcked && !instructConsumed {
+	if instructDanger && instructID > 0 && !instructConsumed {
 		instructConsumed = true
+		instructRejectedID = instructID
+		instructRejectedAt = time.Now()
 	}
 }
 

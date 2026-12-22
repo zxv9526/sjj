@@ -111,14 +111,15 @@ if ! (cd "$staging" && sha256sum -c manifest-files.txt >/dev/null); then
   echo "逐文件 SHA256 校验失败（manifest-files.txt），包已损坏或被改，拒绝恢复" >&2
   exit 1
 fi
-listed="$(cd "$staging" && sed 's/^\\//' manifest-files.txt | cut -c67- | sort)"
+listed="$(cd "$staging" && sed -e '/^\\/{s/^\\//;s/\\\\/\\/g;}' manifest-files.txt | cut -c67- | sort)"
 actual="$(cd "$staging" && find . -type f ! -name manifest-files.txt | sort)"
+actual_count="$(cd "$staging" && find . -type f ! -name manifest-files.txt -print0 | tr -cd '\0' | wc -c)"
 if [ "$listed" != "$actual" ]; then
   echo "包内文件与 manifest-files.txt 清单不一致（多/少文件），拒绝恢复" >&2
   diff <(printf '%s\n' "$listed") <(printf '%s\n' "$actual") >&2 || true
   exit 1
 fi
-echo "逐文件 SHA256 校验通过（$(printf '%s\n' "$actual" | wc -l) 个文件）"
+echo "逐文件 SHA256 校验通过（$actual_count 个文件）"
 
 echo "=== 备份清单 manifest ==="
 cat "$staging/manifest.txt"
@@ -188,13 +189,13 @@ echo "恢复前快照将写入：$snapshot_dir"
 if [ "${CONFIRM_SERVICES_STOPPED:-}" != "1" ]; then
   if command -v docker >/dev/null 2>&1 && [ -f "$DEPLOY_DIR/docker-compose.yml" ]; then
     # ps 失败不等于没在跑：确认不了就中止，要求人工确认变量。
-    if ! running="$(docker compose -f "$DEPLOY_DIR/docker-compose.yml" ps -q 2>/dev/null)"; then
+    if ! running="$(docker compose -f "$DEPLOY_DIR/docker-compose.yml" --profile immich ps -q 2>/dev/null)"; then
       echo "无法确认 docker compose 服务状态（docker 不可用？），中止恢复；确认服务已停后加 CONFIRM_SERVICES_STOPPED=1 重跑" >&2
       exit 1
     fi
     if [ -n "$running" ]; then
       echo "恢复前停止 docker compose 服务..."
-      docker compose -f "$DEPLOY_DIR/docker-compose.yml" stop || {
+      docker compose -f "$DEPLOY_DIR/docker-compose.yml" --profile immich stop || {
         echo "docker compose 服务停止失败，中止恢复；人工停好后加 CONFIRM_SERVICES_STOPPED=1 重跑" >&2; exit 1; }
     fi
   fi

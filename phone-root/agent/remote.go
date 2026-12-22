@@ -243,6 +243,34 @@ func toggleRemote() bool {
 	return enabled
 }
 
+// toggleRemoteChecked 供本地 UI 调用：持久化失败时回滚内存状态并返回错误，
+// 避免 UI 误报“已暂停/已恢复”但重启后丢失。
+func toggleRemoteChecked() (bool, error) {
+	remoteCtxMu.Lock()
+	prev := remoteIsEnabled()
+	enabled := !prev
+	if err := persistRemoteState(enabled); err != nil {
+		remoteCtxMu.Unlock()
+		log.Printf("persist remote state failed: %v", err)
+		return prev, err
+	}
+	if enabled {
+		atomic.StoreInt32(&remoteEnabled, 1)
+	} else {
+		atomic.StoreInt32(&remoteEnabled, 0)
+		if remoteCtxCancel != nil {
+			remoteCtxCancel()
+		}
+		remoteCtx, remoteCtxCancel = context.WithCancel(context.Background())
+	}
+	remoteCtxMu.Unlock()
+	if !enabled {
+		cancelDownloadByPause()
+		invalidateDangerAckOnPause()
+	}
+	return enabled, nil
+}
+
 // 最近操作摘要（内存环形，最多 20 条），显示在客户界面上。
 var (
 	opsMu sync.Mutex

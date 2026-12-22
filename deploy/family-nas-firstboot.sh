@@ -169,7 +169,11 @@ if [ -n "$AGENT_URL" ] || [ -n "$AGENT_BIN_SRC" ]; then
         *) die "AGENT_URL 必须是 http/https" ;;
       esac
       log "下载 agent 二进制（URL 不记日志）"
-      curl -fL --proto '=http,https' --proto-redir '=http,https' \
+      case "$AGENT_URL" in
+        https://*) proto_redir='=https' ;;
+        *) proto_redir='=http,https' ;;
+      esac
+      curl -fL --proto '=http,https' --proto-redir "$proto_redir" \
         --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 600 \
         -o "$tmp_bin" "$AGENT_URL"
     else

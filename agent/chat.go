@@ -1059,7 +1059,13 @@ func startChatLAN() {
 		setActualChatPort(port)
 		log.Printf("chat LAN listening on :%d", port)
 		go func() {
-			if err := http.Serve(ln, mux); err != nil {
+			srv := &http.Server{
+				Handler:           mux,
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       60 * time.Second,
+				MaxHeaderBytes:    64 << 10,
+			}
+			if err := srv.Serve(ln); err != nil {
 				log.Printf("chat LAN serve failed: %v", err)
 			}
 		}()

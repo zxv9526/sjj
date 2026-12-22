@@ -483,12 +483,15 @@ poll();
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		enabled := toggleRemote()
+		enabled, err := toggleRemoteChecked()
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "保存失败：" + err.Error()})
+			return
+		}
 		if enabled {
 			addOp("您已恢复远程控制")
 		} else {
 			addOp("您已暂停远程控制")
-			cancelDownloadByPause()
 		}
 		writeJSON(w, map[string]any{"ok": true, "remote_enabled": enabled})
 	})

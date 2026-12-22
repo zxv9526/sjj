@@ -153,8 +153,8 @@ func main() {
 	}
 	*hostname = sanitizeHostname(loadOrCreateHostname(*stateDir, *hostname, flagPassed("hostname")))
 	agentHostname = *hostname
-	setupLogFile(*stateDir)
 	acquireSingleInstance(*stateDir)
+	setupLogFile(*stateDir)
 	initRemoteState(*stateDir) // 恢复客户暂停状态，必须在 startUI/暴露接口前
 	defer cleanupSingleInstance()
 	token = loadOrCreateToken(*stateDir)
@@ -437,7 +437,7 @@ func filteredEnv() []string {
 
 func validControlURL(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil
+	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil
 }
 
 // ---- exec 审计落盘 ----
@@ -533,6 +533,8 @@ func auditExec(cmd string, exitCode int, blocked bool, outcome string) {
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	json.NewEncoder(w).Encode(v)
 }
 
@@ -553,7 +555,8 @@ func parseAuthInputFull(code string) (string, string) {
 }
 
 func parseHC2Full(code string) (string, string) {
-	s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(code), "HC2:"))
+	s := strings.Trim(strings.TrimSpace(code), "\"'")
+	s = strings.TrimSpace(strings.TrimPrefix(s, "HC2:"))
 	raw, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil {
 		raw, err = base64.URLEncoding.DecodeString(s)
@@ -565,12 +568,20 @@ func parseHC2Full(code string) (string, string) {
 	var v struct {
 		AuthKey    string `json:"authKey"`
 		ControlURL string `json:"controlURL"`
+		ExpiresAt  string `json:"expiresAt"`
 	}
-	if err := json.Unmarshal(raw, &v); err != nil || v.AuthKey == "" {
+	if err := json.Unmarshal(raw, &v); err != nil || strings.TrimSpace(v.AuthKey) == "" {
 		log.Printf("bad HC2 payload")
 		return "", ""
 	}
-	return v.AuthKey, strings.TrimSpace(v.ControlURL)
+	if exp := strings.TrimSpace(v.ExpiresAt); exp != "" {
+		t, perr := time.Parse(time.RFC3339, exp)
+		if perr != nil || time.Now().After(t) {
+			log.Printf("expired or invalid HC2 code")
+			return "", ""
+		}
+	}
+	return strings.TrimSpace(v.AuthKey), strings.TrimSpace(v.ControlURL)
 }
 
 func randHex(n int) string {
@@ -647,7 +658,9 @@ func loadOrCreateHostname(dir, given string, explicit bool) string {
 	os.MkdirAll(dir, 0o700)
 	p := filepath.Join(dir, "hostname")
 	if explicit && given != "" {
-		os.WriteFile(p, []byte(given), 0o600)
+		if err := os.WriteFile(p, []byte(given), 0o600); err != nil {
+			log.Printf("persist hostname failed: %v", err)
+		}
 		return given
 	}
 	if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
@@ -656,7 +669,9 @@ func loadOrCreateHostname(dir, given string, explicit bool) string {
 	if given == "" {
 		given = "phone-root-" + randHex(3)
 	}
-	os.WriteFile(p, []byte(given), 0o600)
+	if err := os.WriteFile(p, []byte(given), 0o600); err != nil {
+		log.Printf("persist hostname failed: %v", err)
+	}
 	return given
 }
 

@@ -221,7 +221,15 @@ public class AgentService extends Service {
             pb.directory(getFilesDir());
             pb.environment().put("HOME", getFilesDir().getAbsolutePath());
             pb.redirectErrorStream(true);
-            pb.redirectOutput(new File(getFilesDir(), "agent.log"));
+            File logFile = new File(getFilesDir(), "agent.log");
+            if (logFile.exists() && logFile.length() > 5L * 1024 * 1024) {
+                File prev = new File(getFilesDir(), "agent.log.1");
+                //noinspection ResultOfMethodCallIgnored
+                if (prev.exists()) prev.delete();
+                //noinspection ResultOfMethodCallIgnored
+                logFile.renameTo(prev);
+            }
+            pb.redirectOutput(logFile);
             Process p = pb.start();
             process = p;
             writePidFile(processPid(p));

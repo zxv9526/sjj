@@ -251,7 +251,7 @@ fi
 # manifest 校验面：逐文件 SHA256 清单进包，恢复时逐文件复核。
 # 先把 manifest.txt 写定稿（含文件总数）再生成清单，否则清单里
 # manifest.txt 的哈希与定稿后的内容对不上，恢复逐文件校验必失败。
-file_count="$(find "$staging" -type f ! -name manifest-files.txt | wc -l)"
+file_count="$(find "$staging" -type f ! -name manifest-files.txt -print0 | tr -cd '\0' | wc -c)"
 echo "files_total: $file_count" >> "$staging/manifest.txt"
 echo "missing_sources: $missing_sources" >> "$staging/manifest.txt"
 (cd "$staging" && find . -type f ! -name manifest-files.txt -print0 | sort -z | xargs -0 sha256sum > manifest-files.txt)

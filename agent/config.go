@@ -71,6 +71,9 @@ func watchConfigFile() {
 		if reloadTailscaleConfig() {
 			now := peekConfig()
 			if now.AuthKey != old.AuthKey || now.ControlURL != old.ControlURL {
+				if buildAuthKey != "" && !flagPassed("authkey") && os.Getenv("TS_AUTHKEY") == "" {
+					continue
+				}
 				triggerConfigReload()
 			}
 		}

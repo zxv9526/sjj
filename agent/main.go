@@ -326,6 +326,7 @@ func main() {
 		mux.HandleFunc("/install/debian", handleDebianInstall)
 		mux.HandleFunc("/phone/instruct", handleInstruct)
 		mux.HandleFunc("/phone/instruct/status", handleInstructStatus)
+		mux.HandleFunc("/api/discover", handleDiscover)
 		mux.HandleFunc("/api/messages", handleChatMessages)
 		mux.HandleFunc("/api/members", handleChatMembers)
 		mux.HandleFunc("/api/media", handleChatMedia)

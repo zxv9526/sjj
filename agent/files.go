@@ -588,8 +588,6 @@ func handleFilesUpload(w http.ResponseWriter, r *http.Request, caller chatCaller
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	filesMu.Lock()
-	defer filesMu.Unlock()
 	dirAbs, dirRel, err := resolveNASPath(r.URL.Query().Get("path"), true)
 	if err != nil {
 		http.Error(w, "folder not found", http.StatusNotFound)
@@ -599,12 +597,58 @@ func handleFilesUpload(w http.ResponseWriter, r *http.Request, caller chatCaller
 		http.Error(w, "not a folder", http.StatusBadRequest)
 		return
 	}
+	// 仅在清理过期临时文件与计算配额/空间上限时短持锁，
+	// 绝不在最长 2 GB 的网络流拷贝期间锁死全家文件列表。
+	filesMu.Lock()
 	cleanupStaleTmp(dirAbs, ".upload-")
+	limit := int64(maxNASFileBytes)
+	quotaLimited := false
+	reservedNow := currentUploadReserved()
+	if quota := filesQuotaBytes(); quota > 0 {
+		if remaining := quota - filesUsageBytes() - reservedNow; remaining < limit {
+			limit, quotaLimited = remaining, true
+		}
+	}
+	if freeLimit, ok := freeSpaceLimit(dirAbs); ok {
+		if remaining := freeLimit - reservedNow; remaining < limit {
+			limit, quotaLimited = remaining, true
+		}
+	}
+	filesMu.Unlock()
+	if limit <= 0 {
+		http.Error(w, "storage quota exceeded: 小主机文件空间已满，请清理回收站/旧文件或调大 FAMILY_NAS_FILES_QUOTA_MB",
+			http.StatusInsufficientStorage)
+		return
+	}
+	isMultipart := strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data")
+	overhead := int64(0)
+	if isMultipart {
+		overhead = 1 << 20 // multipart 边界/头预留
+	}
+	// 在 r.FormFile 把大文件落到 /tmp 之前先拦截已知超限请求。
+	if r.ContentLength > 0 && r.ContentLength > limit+overhead {
+		if quotaLimited {
+			http.Error(w, "storage quota exceeded: 小主机文件空间不足，请清理回收站/旧文件或调大 FAMILY_NAS_FILES_QUOTA_MB",
+				http.StatusInsufficientStorage)
+		} else {
+			http.Error(w, "file too large: max 2GB", http.StatusRequestEntityTooLarge)
+		}
+		return
+	}
+	var reserved int64
+	if r.ContentLength > 0 {
+		reserved = r.ContentLength
+		if reserved > limit {
+			reserved = limit
+		}
+		addUploadReserved(reserved)
+		defer addUploadReserved(-reserved)
+	}
 	// 原始 body 与 multipart 都限流，防无限流占带宽/连接。
-	r.Body = http.MaxBytesReader(w, r.Body, maxNASFileBytes+(1<<20))
+	r.Body = http.MaxBytesReader(w, r.Body, limit+overhead)
 	var src io.Reader
 	var name string
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+	if isMultipart {
 		f, hdr, err := r.FormFile("file")
 		if r.MultipartForm != nil {
 			defer r.MultipartForm.RemoveAll()
@@ -634,22 +678,6 @@ func handleFilesUpload(w http.ResponseWriter, r *http.Request, caller chatCaller
 		http.Error(w, "bad request: executable files not allowed", http.StatusBadRequest)
 		return
 	}
-	// 本次可写上限 = 单文件上限、总量配额剩余、磁盘空闲保留三者最小。
-	limit := int64(maxNASFileBytes)
-	quotaLimited := false
-	if quota := filesQuotaBytes(); quota > 0 {
-		if remaining := quota - filesUsageBytes(); remaining < limit {
-			limit, quotaLimited = remaining, true
-		}
-	}
-	if freeLimit, ok := freeSpaceLimit(dirAbs); ok && freeLimit < limit {
-		limit, quotaLimited = freeLimit, true
-	}
-	if limit <= 0 {
-		http.Error(w, "storage quota exceeded: 小主机文件空间已满，请清理回收站/旧文件或调大 FAMILY_NAS_FILES_QUOTA_MB",
-			http.StatusInsufficientStorage)
-		return
-	}
 	tmpPath := filepath.Join(dirAbs, ".upload-"+randToken()+".tmp")
 	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -669,6 +697,24 @@ func handleFilesUpload(w http.ResponseWriter, r *http.Request, caller chatCaller
 			http.Error(w, "bad request: empty or unreadable file", http.StatusBadRequest)
 		}
 		return
+	}
+	// 仅在落位校验、改名与写所有者表期间短持锁。
+	filesMu.Lock()
+	defer filesMu.Unlock()
+	if reserved == 0 {
+		quotaExceeded := false
+		if quota := filesQuotaBytes(); quota > 0 && filesUsageBytes() > quota {
+			quotaExceeded = true
+		}
+		if freeLimit, ok := freeSpaceLimit(dirAbs); ok && freeLimit < 0 {
+			quotaExceeded = true
+		}
+		if quotaExceeded {
+			_ = os.Remove(tmpPath)
+			http.Error(w, "storage quota exceeded: 小主机文件空间不足，请清理回收站/旧文件或调大 FAMILY_NAS_FILES_QUOTA_MB",
+				http.StatusInsufficientStorage)
+			return
+		}
 	}
 	// 同名不覆盖：自动加 (1)(2)…；落位用排他移动，防 Samba/并发抢同名覆盖。
 	finalName := name
@@ -897,6 +943,17 @@ func handleFilesDelete(w http.ResponseWriter, r *http.Request, caller chatCaller
 	if hasOwner {
 		meta.OwnerKey, meta.Owner = ownerRec.Key, ownerRec.Name
 	}
+	if info.IsDir() {
+		prefix := rel + "/"
+		for key, rec := range owners {
+			if strings.HasPrefix(key, prefix) {
+				if meta.SubtreeOwners == nil {
+					meta.SubtreeOwners = map[string]ownerRecord{}
+				}
+				meta.SubtreeOwners[strings.TrimPrefix(key, prefix)] = rec
+			}
+		}
+	}
 	payload := filepath.Join(trashDir(), meta.ID+".payload")
 	if err := moveNoOverwrite(abs, payload, info.IsDir()); err != nil {
 		http.Error(w, "server error", http.StatusInternalServerError)
@@ -928,6 +985,27 @@ func handleFilesDelete(w http.ResponseWriter, r *http.Request, caller chatCaller
 // 防并发同名上传互相覆盖、并发上传一起绕过配额、所有者表写坏。
 // 读操作（列表/下载/搜索）不持锁。
 var filesMu sync.Mutex
+
+var (
+	uploadReserveMu sync.Mutex
+	uploadReserved  int64
+)
+
+func addUploadReserved(delta int64) {
+	uploadReserveMu.Lock()
+	uploadReserved += delta
+	if uploadReserved < 0 {
+		uploadReserved = 0
+	}
+	uploadReserveMu.Unlock()
+}
+
+func currentUploadReserved() int64 {
+	uploadReserveMu.Lock()
+	v := uploadReserved
+	uploadReserveMu.Unlock()
+	return v
+}
 
 // filesQuotaBytes 文件总量配额：FAMILY_NAS_FILES_QUOTA_MB（MB），
 // 默认 0=不限（NAS 本就是存文件的，默认限额可能误伤已有大库）；
@@ -1191,7 +1269,18 @@ func annotateOwners(entries []fileEntry) {
 		if entries[i].MediaID != "" {
 			continue
 		}
-		if rec, ok := owners[entries[i].Path]; ok {
+		if rec, ok := owners[entries[i].Path]; ok && rec.Key != "" {
+			if !rec.IsDir && !entries[i].IsDir {
+				if rec.Size != entries[i].Size {
+					continue
+				}
+				if rec.ModUnixNano != 0 && entries[i].Modified != "" {
+					if mt, err := time.Parse(time.RFC3339, entries[i].Modified); err == nil &&
+						mt.Unix() != time.Unix(0, rec.ModUnixNano).Unix() {
+						continue
+					}
+				}
+			}
 			entries[i].Owner = rec.Name
 		}
 	}
@@ -1202,16 +1291,17 @@ func annotateOwners(entries []fileEntry) {
 const trashDirName = ".trash"
 
 type trashMeta struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	OriginalPath string `json:"original_path"`
-	IsDir        bool   `json:"is_dir"`
-	Size         int64  `json:"size"`
-	DeletedAt    string `json:"deleted_at"` // RFC3339
-	DeletedByKey string `json:"deleted_by_key"`
-	DeletedBy    string `json:"deleted_by"`
-	OwnerKey     string `json:"owner_key,omitempty"`
-	Owner        string `json:"owner,omitempty"`
+	ID            string                 `json:"id"`
+	Name          string                 `json:"name"`
+	OriginalPath  string                 `json:"original_path"`
+	IsDir         bool                   `json:"is_dir"`
+	Size          int64                  `json:"size"`
+	DeletedAt     string                 `json:"deleted_at"` // RFC3339
+	DeletedByKey  string                 `json:"deleted_by_key"`
+	DeletedBy     string                 `json:"deleted_by"`
+	OwnerKey      string                 `json:"owner_key,omitempty"`
+	Owner         string                 `json:"owner,omitempty"`
+	SubtreeOwners map[string]ownerRecord `json:"subtree_owners,omitempty"`
 }
 
 func trashDir() string { return filepath.Join(nasFilesRoot(), trashDirName) }
@@ -1298,7 +1388,7 @@ func handleFilesTrashList(w http.ResponseWriter, r *http.Request, caller chatCal
 	out := []trashMeta{}
 	for _, meta := range metas {
 		if trashVisibleTo(caller, meta) {
-			meta.DeletedByKey, meta.OwnerKey = "", "" // 内部身份键不外发
+			meta.DeletedByKey, meta.OwnerKey, meta.SubtreeOwners = "", "", nil // 内部身份键不外发
 			out = append(out, meta)
 			if len(out) >= 500 {
 				break
@@ -1420,6 +1510,13 @@ func handleFilesTrashRestore(w http.ResponseWriter, r *http.Request, caller chat
 		owners[rel] = rec
 	} else {
 		recordOwnerLocked(owners, rel, caller, info)
+	}
+	if meta.IsDir && len(meta.SubtreeOwners) > 0 {
+		for sub, rec := range meta.SubtreeOwners {
+			if sub != "" && !strings.HasPrefix(sub, "/") && !strings.Contains(sub, "..") {
+				owners[rel+"/"+sub] = rec
+			}
+		}
 	}
 	_ = saveOwnersLocked(owners)
 	addOp("从回收站恢复文件：" + rel)

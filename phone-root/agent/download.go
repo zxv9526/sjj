@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -166,6 +168,74 @@ func isCGNAT(ip net.IP) bool {
 	return n.Contains(ip)
 }
 
+func isPublicIP(ip net.IP) bool {
+	return ip != nil && !ip.IsPrivate() && !isCGNAT(ip) && !ip.IsLoopback() &&
+		!ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() &&
+		!ip.IsMulticast() && !ip.IsUnspecified()
+}
+
+// safeDialContext 解析域名后逐个校验 IP 必须为公网再直连，
+// 防 DNS 重绑定 SSRF；TLS 仍按 URL 主机名校验证书。
+func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: 15 * time.Second}
+	if ip := net.ParseIP(host); ip != nil {
+		if !isPublicIP(ip) {
+			return nil, fmt.Errorf("refusing to dial non-public address %s", host)
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	tried := 0
+	for _, ipa := range ips {
+		if !isPublicIP(ipa.IP) {
+			continue
+		}
+		tried++
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ipa.IP.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if tried == 0 {
+		return nil, fmt.Errorf("refusing to dial %s: resolves only to non-public addresses", host)
+	}
+	return nil, lastErr
+}
+
+func safeHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                  nil,
+			DialContext:            safeDialContext,
+			TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
+			TLSHandshakeTimeout:    15 * time.Second,
+			ResponseHeaderTimeout:  30 * time.Second,
+			ExpectContinueTimeout:  time.Second,
+			MaxIdleConns:           4,
+			IdleConnTimeout:        30 * time.Second,
+			MaxResponseHeaderBytes: 64 << 10,
+			ForceAttemptHTTP2:      true,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			return validateDownloadURL(req.URL.String())
+		},
+	}
+}
+
+const downloadStallTimeout = 5 * time.Minute
+
 func validateDownloadURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
@@ -175,11 +245,10 @@ func validateDownloadURL(raw string) error {
 		return errors.New("download url must not contain credentials")
 	}
 	host := strings.ToLower(u.Hostname())
-	if ip := net.ParseIP(host); ip != nil && (ip.IsPrivate() || isCGNAT(ip) || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast()) {
+	if ip := net.ParseIP(host); ip != nil && !isPublicIP(ip) {
 		return errors.New("private/loopback download host not allowed")
 	}
-	// 内网/组网域名直接拒绝（DNS 解析到私网的公网域名靠证书校验兜底，
-	// 令牌持有者本有 exec，这里防的是下载接口被当内网探针）。
+	// 内网/组网域名直接拒绝；域名解析到私网的情况由 safeDialContext 在拨号前拦截。
 	for _, suffix := range []string{"localhost", ".localhost", ".local", ".ts.net", ".internal", ".lan", ".home"} {
 		if host == strings.TrimPrefix(suffix, ".") || strings.HasSuffix(host, suffix) {
 			return errors.New("internal download host not allowed")
@@ -472,6 +541,7 @@ type countingWriter struct {
 	dir               string
 	lastSpaceCheck    time.Time
 	bytesAtSpaceCheck int64
+	lastProgressNano  int64
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
@@ -481,6 +551,9 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	}
 	n, err := c.w.Write(p)
 	c.done += int64(n)
+	if n > 0 {
+		atomic.StoreInt64(&c.lastProgressNano, time.Now().UnixNano())
+	}
 	if err == nil && c.dir != "" &&
 		(c.done-c.bytesAtSpaceCheck >= 256<<20 || time.Since(c.lastSpaceCheck) >= 30*time.Second) {
 		c.bytesAtSpaceCheck = c.done
@@ -556,16 +629,7 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url,
 		fail(err, 0, 0)
 		return
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = (&net.Dialer{Timeout: 15 * time.Second}).DialContext
-	transport.TLSHandshakeTimeout = 15 * time.Second
-	transport.ResponseHeaderTimeout = 60 * time.Second
-	client := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
-			return errors.New("too many redirects")
-		}
-		return validateDownloadURL(req.URL.String())
-	}}
+	client := safeHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		fail(err, 0, 0)
@@ -593,13 +657,39 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url,
 	}
 	h := sha256.New()
 	cw := &countingWriter{w: io.MultiWriter(f, h), total: resp.ContentLength, cancel: cancel, gen: gen,
-		dir: filepath.Dir(dest), lastSpaceCheck: time.Now()}
+		dir: filepath.Dir(dest), lastSpaceCheck: time.Now(), lastProgressNano: time.Now().UnixNano()}
 	downloadMu.Lock()
 	if downloadGen == gen {
 		downloadSt.Total = resp.ContentLength
 	}
 	downloadMu.Unlock()
+	// 5 分钟无新字节即中止，防止假活连接占槽 2 小时。
+	stallDone := make(chan struct{})
+	var stalled int32
+	go func() {
+		tick := time.NewTicker(30 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stallDone:
+				return
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				last := atomic.LoadInt64(&cw.lastProgressNano)
+				if time.Since(time.Unix(0, last)) >= downloadStallTimeout {
+					atomic.StoreInt32(&stalled, 1)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 	_, copyErr := io.Copy(cw, io.LimitReader(resp.Body, maxDownloadBytes+1))
+	close(stallDone)
+	if atomic.LoadInt32(&stalled) == 1 {
+		copyErr = errors.New("download stalled: no progress for 5 minutes")
+	}
 	if copyErr == nil && cw.done > maxDownloadBytes {
 		copyErr = errors.New("download too large")
 	}
@@ -624,6 +714,13 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url,
 		os.Remove(part)
 		fail(errors.New("remote control paused by customer"), cw.done, resp.ContentLength)
 		return
+	}
+	if exePath, err := os.Executable(); err == nil {
+		if err := validateDownloadDestResolved(dest, filepath.Dir(exePath), exePath); err != nil {
+			os.Remove(part)
+			fail(err, cw.done, resp.ContentLength)
+			return
+		}
 	}
 	if err := renameDownloadPart(part, dest); err != nil {
 		os.Remove(part)
