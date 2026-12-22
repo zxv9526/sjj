@@ -259,7 +259,7 @@ abstract class CallModule extends MediaModule {
     /** 来电轮询（msgPollRunnable 每轮顺带调用；前台 3 秒/后台 30 秒）。 */
     protected void pollCallInbox() {
         String base = serverBase();
-        if (base.isEmpty() || pollingInbox || destroyed) return;
+        if (base.isEmpty() || !isKnownServerBase(base) || pollingInbox || destroyed) return;
         if (callDialog != null && callDialog.isShowing()) return;
         pollingInbox = true;
         ioExecute(() -> {
@@ -387,8 +387,18 @@ abstract class CallModule extends MediaModule {
         callWeb.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(final PermissionRequest req) {
-                // App 层权限已申请通过才打开界面，这里只放行麦克风/摄像头
-                handler.post(() -> req.grant(req.getResources()));
+                // App 层权限已申请通过才打开界面，这里只放行麦克风/（视频通话时的）摄像头
+                handler.post(() -> {
+                    List<String> allow = new ArrayList<>();
+                    for (String res : req.getResources()) {
+                        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
+                                || (video && PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res))) {
+                            allow.add(res);
+                        }
+                    }
+                    if (allow.isEmpty()) req.deny();
+                    else req.grant(allow.toArray(new String[0]));
+                });
             }
         });
         col.addView(callWeb);
@@ -620,20 +630,22 @@ abstract class CallModule extends MediaModule {
             + "<div id=grid></div><script>"
             + "var ME=" + meJson + ",VIDEO=" + video
             + ",ICE=" + iceServersJson + ";"
-            + "var pcs={},pendingIce={},localStream=null,joined=[];"
+            + "var pcs={},pendingIce={},localStream=null,localReady=null,joined=[];"
+            + "function tileId(name){var h='';for(var i=0;i<name.length;i++){"
+            + "h+=name.charCodeAt(i).toString(16)+'_';}return 't-'+h;}"
             + "function tile(name,stream,isLocal){"
-            + "var id='t-'+name.replace(/[^a-zA-Z0-9]/g,'_');"
+            + "var id=tileId(name);"
             + "var el=document.getElementById(id);"
             + "if(!el){el=document.createElement('div');el.className='tile';el.id=id;"
             + "document.getElementById('grid').appendChild(el);}"
             + "el.innerHTML='';"
-            + "if(VIDEO||isLocal){var v=document.createElement('video');"
+            + "if(VIDEO){var v=document.createElement('video');"
             + "v.autoplay=true;v.playsInline=true;v.srcObject=stream;"
             + "if(isLocal)v.muted=true;el.appendChild(v);}"
             + "else{var a=document.createElement('div');a.className='audio';"
             + "a.textContent='👤';el.appendChild(a);"
-            + "var au=document.createElement('audio');au.autoplay=true;"
-            + "au.srcObject=stream;el.appendChild(au);}"
+            + "if(!isLocal){var au=document.createElement('audio');au.autoplay=true;"
+            + "au.srcObject=stream;el.appendChild(au);}}"
             + "var n=document.createElement('div');n.className='name';"
             + "n.textContent=name+(isLocal?'（我）':'');el.appendChild(n);}"
             + "function pcFor(peer){if(pcs[peer])return pcs[peer];"
@@ -642,7 +654,8 @@ abstract class CallModule extends MediaModule {
             + "pc.addTrack(t,localStream);});"
             + "pc.onicecandidate=function(e){if(e.candidate)"
             + "Android.sendSignal(peer,'ice',JSON.stringify(e.candidate));};"
-            + "pc.ontrack=function(e){tile(peer,e.streams[0],false);"
+            + "pc.ontrack=function(e){var s=(e.streams&&e.streams[0])||new MediaStream([e.track]);"
+            + "tile(peer,s,false);"
             + "Android.onEvent('connected',peer);};"
             + "pc.onconnectionstatechange=function(){"
             + "if(pc.connectionState==='connected')"
@@ -660,15 +673,17 @@ abstract class CallModule extends MediaModule {
             + "joined=joined.filter(function(name){"
             + "if(list.indexOf(name)>=0)return true;"
             + "if(pcs[name]){pcs[name].close();delete pcs[name];}"
-            + "var el=document.getElementById('t-'+name.replace(/[^a-zA-Z0-9]/g,'_'));"
+            + "var el=document.getElementById(tileId(name));"
             + "if(el)el.remove();Android.onEvent('peer-left',name);return false;});};"
             + "window.__signal=async function(from,type,data){try{"
-            + "if(type==='offer'){var pc=pcFor(from);"
+            + "if(type==='offer'){if(localReady)await localReady;"
+            + "if(joined.indexOf(from)<0)return;"
+            + "var pc=pcFor(from);"
             + "await pc.setRemoteDescription(JSON.parse(data));"
             + "flushIce(from);var a=await pc.createAnswer();"
             + "await pc.setLocalDescription(a);"
             + "Android.sendSignal(from,'answer',JSON.stringify(a));}"
-            + "else if(type==='answer'){var pc2=pcFor(from);"
+            + "else if(type==='answer'){var pc2=pcs[from];if(!pc2)return;"
             + "await pc2.setRemoteDescription(JSON.parse(data));flushIce(from);}"
             + "else if(type==='ice'){var c=JSON.parse(data);"
             + "var pc3=pcs[from];"
@@ -685,7 +700,7 @@ abstract class CallModule extends MediaModule {
             + "window.__hangup=function(){Object.keys(pcs).forEach(function(k){"
             + "pcs[k].close();});if(localStream)localStream.getTracks()"
             + ".forEach(function(t){t.stop();});};"
-            + "(async function(){try{"
+            + "localReady=(async function(){try{"
             + "localStream=await navigator.mediaDevices.getUserMedia({"
             + "audio:{echoCancellation:true,noiseSuppression:true},"
             + "video:VIDEO?{facingMode:'user'}:false});"

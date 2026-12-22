@@ -848,7 +848,7 @@ abstract class FilesModule extends FamilyModule {
                 authHeaders(c);
                 if (size > 0) c.setFixedLengthStreamingMode(size);
                 else c.setChunkedStreamingMode(8192);
-                long sent = 0; int lastPct = -1;
+                long sent = 0; int lastPct = -1; long lastToastAt = 0;
                 InputStream rawIn = getContentResolver().openInputStream(uri);
                 if (rawIn == null) throw new java.io.IOException("no input");
                 try (InputStream in = rawIn;
@@ -859,8 +859,11 @@ abstract class FilesModule extends FamilyModule {
                         sent += n;
                         if (size > 0) {
                             int pct = (int) (sent * 100 / size);
-                            if (pct != lastPct && pct % 10 == 0) {
+                            long now = System.currentTimeMillis();
+                            if (pct != lastPct && pct > 0 && pct < 100 && pct % 25 == 0
+                                    && now - lastToastAt >= 2500) {
                                 lastPct = pct;
+                                lastToastAt = now;
                                 handler.post(() -> Toast.makeText(this,
                                         "上传 " + name + "：" + pct + "%",
                                         Toast.LENGTH_SHORT).show());
@@ -946,7 +949,7 @@ abstract class FilesModule extends FamilyModule {
                     }
                     fileOut = new FileOutputStream(saveFile);
                 }
-                long got = 0; int lastPct = -1;
+                long got = 0; int lastPct = -1; long lastToastAt = 0;
                 try (InputStream in = c.getInputStream(); OutputStream out = fileOut) {
                     byte[] buf = new byte[16384]; int n;
                     while ((n = in.read(buf)) > 0) {
@@ -954,8 +957,11 @@ abstract class FilesModule extends FamilyModule {
                         got += n;
                         if (size > 0) {
                             int pct = (int) (got * 100 / size);
-                            if (pct != lastPct && pct % 10 == 0) {
+                            long now = System.currentTimeMillis();
+                            if (pct != lastPct && pct > 0 && pct < 100 && pct % 25 == 0
+                                    && now - lastToastAt >= 2500) {
                                 lastPct = pct;
+                                lastToastAt = now;
                                 handler.post(() -> Toast.makeText(this,
                                         "下载 " + name + "：" + pct + "%",
                                         Toast.LENGTH_SHORT).show());

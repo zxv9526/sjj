@@ -28,6 +28,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -406,7 +407,27 @@ func saveWinOptRecord(rec *winOptRecord) error {
 		return err
 	}
 	tmp := filepath.Join(dir, ".tmp-"+rec.ID+".json")
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, filepath.Join(dir, rec.ID+".json"))
@@ -1023,18 +1044,24 @@ func handleWindowsOptimize(w http.ResponseWriter, r *http.Request) {
 	if err := winOptRestorePoint(rctx, rec.ID); err != nil {
 		rec.Status = "failed"
 		rec.RestorePoint = "failed: " + err.Error()
-		_ = saveWinOptRecord(rec)
+		if err := saveWinOptRecord(rec); err != nil {
+			log.Printf("saveWinOptRecord failed (%s): %v", rec.ID, err)
+		}
 		auditDanger("windows_optimize", req.PlanID, "restore_point_failed")
 		writeJSON(w, map[string]any{"ok": false, "record_id": rec.ID,
 			"error": err.Error()})
 		return
 	}
 	rec.RestorePoint = "created"
-	_ = saveWinOptRecord(rec)
+	if err := saveWinOptRecord(rec); err != nil {
+		log.Printf("saveWinOptRecord failed (%s): %v", rec.ID, err)
+	}
 	results, err := winOptApply(rctx, options, snap)
 	if err != nil {
 		rec.Status = "partial"
-		_ = saveWinOptRecord(rec)
+		if serr := saveWinOptRecord(rec); serr != nil {
+			log.Printf("saveWinOptRecord failed (%s): %v", rec.ID, serr)
+		}
 		auditDanger("windows_optimize", req.PlanID, "apply_error")
 		writeJSON(w, map[string]any{"ok": false, "record_id": rec.ID,
 			"error":  "优化执行异常（可能已部分生效，可按记录回滚）：" + err.Error(),
@@ -1055,7 +1082,9 @@ func handleWindowsOptimize(w http.ResponseWriter, r *http.Request) {
 	} else {
 		rec.Status = "partial"
 	}
-	_ = saveWinOptRecord(rec)
+	if err := saveWinOptRecord(rec); err != nil {
+		log.Printf("saveWinOptRecord failed (%s): %v", rec.ID, err)
+	}
 	auditDanger("windows_optimize", req.PlanID, "applied:"+rec.Status)
 	writeJSON(w, map[string]any{"ok": failed == 0, "record_id": rec.ID,
 		"status": rec.Status, "results": results, "preview": preview,
@@ -1175,7 +1204,9 @@ func handleWindowsOptimizeRollback(w http.ResponseWriter, r *http.Request) {
 	} else {
 		rec.Status = "rollback_partial"
 	}
-	_ = saveWinOptRecord(rec)
+	if err := saveWinOptRecord(rec); err != nil {
+		log.Printf("saveWinOptRecord failed (%s): %v", rec.ID, err)
+	}
 	auditDanger("windows_optimize_rollback", req.PlanID, rec.Status)
 	writeJSON(w, map[string]any{"ok": failed == 0, "record_id": rec.ID,
 		"status": rec.Status, "results": results,

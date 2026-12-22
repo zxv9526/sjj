@@ -548,14 +548,14 @@ poll();
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		enabled := toggleRemote()
+		enabled := !remoteIsEnabled()
 		cfg := currentConfig()
 		cfg.RemoteAssist = &enabled
-		if err := saveTailscaleConfig(cfg); err != nil {
-			setRemoteEnabled(!enabled) // 落盘失败就回滚，不能假装已暂停/恢复
+		if err := saveTailscaleConfigLocal(cfg); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": "保存失败：" + err.Error()})
 			return
 		}
+		setRemoteEnabled(enabled)
 		if enabled {
 			addOp("您已恢复远程控制")
 		} else {
@@ -684,7 +684,13 @@ poll();
 		ln, err = net.Listen("tcp", "127.0.0.1:"+port)
 		if err == nil {
 			uiLn = ln
-			go http.Serve(ln, uiGuard(mux))
+			uiSrv := &http.Server{
+				Handler:           uiGuard(mux),
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       60 * time.Second,
+				MaxHeaderBytes:    64 << 10,
+			}
+			go uiSrv.Serve(ln)
 			if runtime.GOOS == "windows" {
 				openBrowser("http://127.0.0.1:" + port + "/?t=" + uiAuthToken)
 			}

@@ -460,7 +460,21 @@ func iceServers() ([]map[string]any, bool) {
 		c := currentConfig()
 		urls, user, cred = c.TurnURLs, c.TurnUsername, c.TurnCredential
 	}
-	servers := []map[string]any{{"urls": "stun:stun.l.google.com:19302"}}
+	stunURLs := []string{}
+	for _, u := range strings.Split(strings.TrimSpace(os.Getenv("SJJ_STUN_URLS")), ",") {
+		u = strings.TrimSpace(u)
+		low := strings.ToLower(u)
+		if strings.HasPrefix(low, "stun:") || strings.HasPrefix(low, "stuns:") {
+			stunURLs = append(stunURLs, u)
+		}
+	}
+	var stunEntry map[string]any
+	if len(stunURLs) > 0 {
+		stunEntry = map[string]any{"urls": stunURLs}
+	} else {
+		stunEntry = map[string]any{"urls": "stun:stun.l.google.com:19302"}
+	}
+	servers := []map[string]any{stunEntry}
 	turn := []string{}
 	for _, u := range strings.Split(urls, ",") {
 		u = strings.TrimSpace(u)

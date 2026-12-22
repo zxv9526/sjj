@@ -484,6 +484,8 @@ abstract class MediaModule extends AppBase {
                     byte[] buf = new byte[8192]; int n;
                     while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                 }
+                trimCacheDir(dir, 100L * 1024 * 1024, f);
+                trimCacheDir(new File(getCacheDir(), "voice"), 30L * 1024 * 1024, null);
                 handler.post(() -> {
                     if ("voice".equals(kind)) playVoice(f);
                     else if ("image".equals(kind)) {
@@ -558,6 +560,26 @@ abstract class MediaModule extends AppBase {
         } catch (Exception e) {
             Toast.makeText(this, "没有能分享这个文件的应用",
                     Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** 缓存目录按修改时间从旧到新淘汰，控制总大小上限（保护 keep 文件不误删）。 */
+    private void trimCacheDir(File dir, long maxBytes, File keep) {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] files = dir.listFiles();
+        if (files == null || files.length == 0) return;
+        long total = 0;
+        for (File f : files) {
+            if (f.isFile()) total += f.length();
+        }
+        if (total <= maxBytes) return;
+        java.util.Arrays.sort(files, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+        String keepPath = keep == null ? "" : keep.getAbsolutePath();
+        for (File f : files) {
+            if (total <= maxBytes) break;
+            if (!f.isFile() || f.getAbsolutePath().equals(keepPath)) continue;
+            long len = f.length();
+            if (f.delete()) total -= len;
         }
     }
 

@@ -51,7 +51,7 @@
 1. **ESP/BCD 引导写入**：真机或虚拟机验证后启用，含失败恢复。
 2. **Debian 侧 agent 回连真机验证与自动更新**：回连代码已实现（见已完成），
    待真机刷机验证首次开机下载/回连；agent 自动更新未做。
-3. **服务一键部署**：Samba/Immich compose 清单已备但仍需客服手动部署（装 Docker/填 .env/拉镜像），一键部署、国内镜像与真机验证未做；APK“文件”页与音视频通话（WebRTC 信令）接入真实服务端。
+3. **服务一键部署**：Samba/Immich compose 清单已备但仍需客服手动部署（装 Docker/填 .env/拉镜像），一键部署、国内镜像与真机验证未做；APK“文件”页与音视频通话（WebRTC 信令/ICE）代码已接入，待国内 STUN/TURN 配置与真机联调验收。
 4. **exe/APK 签名**：exe 无代码签名（SmartScreen/杀毒误报）；APK 的 release 签名
    CI 管道已条件化（见已完成），但签名 Secret 尚未配置、真机覆盖升级未验，
    配齐前仍是 debug 测试包，不能正式分发。Action 仍钉大版本 tag，钉完整 SHA

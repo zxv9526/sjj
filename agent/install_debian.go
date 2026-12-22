@@ -1239,10 +1239,11 @@ type debianAgentOptions struct {
 	SetupCode   string
 }
 
-// maxCarryChatBytes chat.json 进 preseed 的上限：preseed 是单个
-// 文件且 late_command 整行传输，聊天记录过大时只带最近消息
-// （成员全带），绝不把 preseed 撑到安装器读不了。
-const maxCarryChatBytes = 2 << 20
+// maxCarryChatBytes chat.json 进 preseed 的上限：preseed 的
+// late_command 经 debconf 整行执行且对 script 做双重 base64，
+// 聊天记录过大时会超过 Linux MAX_ARG_STRLEN（128 KB）报 E2BIG；
+// 40 KB JSON 双重 base64 后约 71 KB，为整个 late_command 留足余量。
+const maxCarryChatBytes = 40 << 10
 
 // sanitizeChatForCarry 把 chat.json 清洗成可携带版本：成员明文
 // 令牌转 SHA-256 哈希并清除明文（只带哈希，不带明文令牌外泄），
@@ -1405,7 +1406,11 @@ else
 tmp=$(mktemp /usr/local/bin/.family-nas-agent.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
 log "downloading agent binary"
-curl -fL --proto '=http,https' --proto-redir '=http,https' --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 600 -o "$tmp" "$AGENT_URL"
+case "$AGENT_URL" in
+	https://*) PROTO_REDIR='=https' ;;
+	*) PROTO_REDIR='=http,https' ;;
+esac
+curl -fL --proto '=http,https' --proto-redir "$PROTO_REDIR" --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 600 -o "$tmp" "$AGENT_URL"
 echo "$AGENT_SHA256  $tmp" | sha256sum -c - > /dev/null
 chmod 0755 "$tmp"
 mv -f "$tmp" "$AGENT_BIN"
@@ -1519,8 +1524,8 @@ func preseedSerialGate(targetDisk, serial string) string {
 		return "echo 'family-nas: target disk serial unknown, halting before partitioning (fail-closed)'; while true; do sleep 3600; done"
 	}
 	alt := strings.ReplaceAll(serial, " ", "_")
-	return fmt.Sprintf("ok=0; for l in /dev/disk/by-id/*; do case \"$l\" in *%s*|*%s*) [ \"$(readlink -f \"$l\")\" = %s ] && ok=1;; esac; done; if [ \"$ok\" != 1 ]; then echo 'family-nas: by-id serial %s does not resolve to %s, halting before partitioning (fail-closed)'; while true; do sleep 3600; done; fi",
-		serial, alt, targetDisk, serial, targetDisk)
+	return fmt.Sprintf("ok=0; for l in /dev/disk/by-id/*; do b=${l##*/}; case \"$b\" in *-part[0-9]*) continue;; esac; case \"$b\" in *_%s|*-%s|*_%s-*|*-%s-*|*_%s|*-%s|*_%s-*|*-%s-*) [ \"$(readlink -f \"$l\")\" = %s ] && ok=1;; esac; done; if [ \"$ok\" != 1 ]; then echo 'family-nas: by-id serial %s does not resolve to %s, halting before partitioning (fail-closed)'; while true; do sleep 3600; done; fi",
+		serial, serial, serial, serial, alt, alt, alt, alt, targetDisk, serial, targetDisk)
 }
 
 func buildDebianPreseed(mirrorHost, username, password, targetDisk string, agentOpts debianAgentOptions) string {
@@ -1530,20 +1535,34 @@ func buildDebianPreseed(mirrorHost, username, password, targetDisk string, agent
 func buildDebianPreseedWithIdentity(mirrorHost, username, password, targetDisk string, id diskIdentity, agentOpts debianAgentOptions) string {
 	// firstboot 脚本与 systemd 单元以 base64 嵌入 late_command，在目标
 	// 系统内解码落盘（目标系统 coreutils 必有 base64），避免 preseed
-	// 里的 shell 转义；整行长度为数 KB，d-i sh 可承受。脚本含机密
-	// （carry-over 时），落盘 umask 077 + chmod 0700，仅 root 可读。
+	// 里的 shell 转义；脚本按 16 KB 分块追加进 0700 目录下的临时文件，
+	// 避免单个 in-target sh -c 参数超过 Linux MAX_ARG_STRLEN（128 KB）。
 	scriptB64 := b64(buildFirstbootScript(agentOpts))
 	unitB64 := b64(firstbootUnit)
-	lateCommand := "in-target systemctl enable ssh" +
-		"; in-target mkdir -p /srv/nas /srv/immich/library /srv/immich/postgres /srv/chat /usr/local/sbin /etc/systemd/system /var/lib/family-nas-agent" +
-		"; in-target chmod 0700 /var/lib/family-nas-agent" +
-		"; in-target chown -R 1000:1000 /srv/nas /srv/chat" +
-		"; in-target sh -c 'echo family-nas > /etc/family-nas-marker'" +
-		"; in-target sh -c 'umask 077; printf %s " + scriptB64 + " | base64 -d > /usr/local/sbin/family-nas-firstboot.sh'" +
-		"; in-target chmod 0700 /usr/local/sbin/family-nas-firstboot.sh" +
-		"; in-target sh -c 'printf %s " + unitB64 + " | base64 -d > /etc/systemd/system/family-nas-firstboot.service'" +
-		"; in-target chmod 0644 /etc/systemd/system/family-nas-firstboot.service" +
-		"; in-target systemctl enable family-nas-firstboot.service"
+	const maxLateCmdChunk = 16384
+	lateParts := []string{
+		"in-target systemctl enable ssh",
+		"in-target mkdir -p /srv/nas /srv/immich/library /srv/immich/postgres /srv/chat /usr/local/sbin /etc/systemd/system /var/lib/family-nas-agent",
+		"in-target chmod 0700 /var/lib/family-nas-agent",
+		"in-target chown -R 1000:1000 /srv/nas /srv/chat",
+		"in-target sh -c 'echo family-nas > /etc/family-nas-marker'",
+		"in-target sh -c 'umask 077; : > /var/lib/family-nas-agent/.firstboot.b64'",
+	}
+	for i := 0; i < len(scriptB64); i += maxLateCmdChunk {
+		end := i + maxLateCmdChunk
+		if end > len(scriptB64) {
+			end = len(scriptB64)
+		}
+		lateParts = append(lateParts, "in-target sh -c 'umask 077; printf %s "+scriptB64[i:end]+" >> /var/lib/family-nas-agent/.firstboot.b64'")
+	}
+	lateParts = append(lateParts,
+		"in-target sh -c 'umask 077; rc=0; base64 -d /var/lib/family-nas-agent/.firstboot.b64 > /usr/local/sbin/family-nas-firstboot.sh || rc=$?; rm -f /var/lib/family-nas-agent/.firstboot.b64; exit $rc'",
+		"in-target chmod 0700 /usr/local/sbin/family-nas-firstboot.sh",
+		"in-target sh -c 'printf %s "+unitB64+" | base64 -d > /etc/systemd/system/family-nas-firstboot.service'",
+		"in-target chmod 0644 /etc/systemd/system/family-nas-firstboot.service",
+		"in-target systemctl enable family-nas-firstboot.service",
+	)
+	lateCommand := strings.Join(lateParts, "; ")
 	return fmt.Sprintf(`#_preseed_V1
 # WARNING: this preseed contains secrets (user password and, when
 # carry-over is enabled, pairing token / Tailscale auth key in the
