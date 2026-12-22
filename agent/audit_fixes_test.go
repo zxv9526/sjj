@@ -104,7 +104,7 @@ func TestAnnotateOwnersSkipsStaleEntries(t *testing.T) {
 	}
 	entries := []fileEntry{
 		{Path: "文档/a.txt", Size: 10, Modified: now.Format(time.RFC3339)},
-		{Path: "文档/b.txt", Size: 99, Modified: now.Format(time.RFC3339)},                    // size changed
+		{Path: "文档/b.txt", Size: 99, Modified: now.Format(time.RFC3339)},                      // size changed
 		{Path: "文档/c.txt", Size: 30, Modified: now.Add(5 * time.Second).Format(time.RFC3339)}, // mtime changed
 	}
 	annotateOwners(entries)

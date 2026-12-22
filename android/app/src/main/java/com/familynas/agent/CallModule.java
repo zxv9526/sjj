@@ -16,6 +16,7 @@ import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
 import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -50,6 +51,8 @@ abstract class CallModule extends MediaModule {
     private long callStartedAt;
     private long signalSince;
     private WebView callWeb;
+    private boolean callWebReady;
+    private final java.util.List<String> pendingJs = new java.util.ArrayList<>();
     private TextView callStatusView;
     private AlertDialog incomingDialog;
     private String incomingId = "";
@@ -383,7 +386,19 @@ abstract class CallModule extends MediaModule {
         callWeb.getSettings().setJavaScriptEnabled(true);
         callWeb.getSettings().setMediaPlaybackRequiresUserGesture(false);
         callWeb.getSettings().setDomStorageEnabled(true);
+        callConnected = false;
+        callWebReady = false;
+        pendingJs.clear();
         callWeb.addJavascriptInterface(new CallBridge(), "Android");
+        callWeb.setWebViewClient(new WebViewClient() {
+            @Override public void onPageFinished(WebView view, String url) {
+                callWebReady = true;
+                for (String code : new java.util.ArrayList<>(pendingJs)) {
+                    view.evaluateJavascript(code, null);
+                }
+                pendingJs.clear();
+            }
+        });
         callWeb.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(final PermissionRequest req) {
@@ -490,7 +505,9 @@ abstract class CallModule extends MediaModule {
     }
 
     private void js(String code) {
-        if (callWeb != null) callWeb.evaluateJavascript(code, null);
+        if (callWeb == null) return;
+        if (!callWebReady) { pendingJs.add(code); return; }
+        callWeb.evaluateJavascript(code, null);
     }
 
     /** JS 桥：页面发信令/报状态。信令经 Java 带令牌 POST，页面不接触令牌。 */
@@ -594,6 +611,8 @@ abstract class CallModule extends MediaModule {
         if (callWeb != null) {
             callWeb.destroy();
             callWeb = null;
+            callWebReady = false;
+            pendingJs.clear();
         }
         if (callDialog != null) { callDialog.dismiss(); callDialog = null; }
         callStatusView = null;

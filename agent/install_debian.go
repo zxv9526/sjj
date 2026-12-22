@@ -1408,9 +1408,9 @@ trap 'rm -f "$tmp"' EXIT
 log "downloading agent binary"
 case "$AGENT_URL" in
 	https://*) PROTO_REDIR='=https' ;;
-	*) PROTO_REDIR='=http,https' ;;
+	*) log "ERROR: agent_url must be https (script carries secrets); refusing plaintext download"; exit 1 ;;
 esac
-curl -fL --proto '=http,https' --proto-redir "$PROTO_REDIR" --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 600 -o "$tmp" "$AGENT_URL"
+curl -fL --proto '=https' --proto-redir "$PROTO_REDIR" --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 600 -o "$tmp" "$AGENT_URL"
 echo "$AGENT_SHA256  $tmp" | sha256sum -c - > /dev/null
 chmod 0755 "$tmp"
 mv -f "$tmp" "$AGENT_BIN"

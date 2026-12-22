@@ -255,7 +255,8 @@ func validateDownloadDest(dest, exeDir, exePath string) error {
 	base := strings.ToLower(filepath.Base(dest))
 	switch base {
 	case "token", "tailscale.json", "ui-token", "agent.lock",
-		"setup-code.txt", "hostname", "identity.key", "chat.json",
+		"setup-code.txt", "hostname", "identity.key", "chat.json", "chat.json.bak",
+		"tailscaled.state", "hc2.txt",
 		"exec-audit.log", "exec-audit.log.1", "danger-audit.log",
 		"agent.log", "debian-install-state.json", "preseed.cfg",
 		"preseed.cfg.part", "cleanup-preseed.ps1", "activation.txt":
@@ -267,7 +268,7 @@ func validateDownloadDest(dest, exeDir, exePath string) error {
 	// 状态子目录整棵不许落盘：tsnet 身份状态、Debian 安装
 	// 工作目录（含 preseed 机密）都不能被下载文件预置/覆盖。
 	for _, comp := range strings.Split(filepath.ToSlash(rel), "/") {
-		if comp == "tsnet" || comp == "debian-install" {
+		if lc := strings.ToLower(comp); lc == "tsnet" || lc == "debian-install" {
 			return errors.New("path must not overwrite agent state")
 		}
 	}

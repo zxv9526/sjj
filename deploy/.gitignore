@@ -1,2 +1,5 @@
 # .env 含 Samba / Immich 明文密码，严禁提交
 .env
+.env.pre-restore
+deploy.env
+pre-restore-*/

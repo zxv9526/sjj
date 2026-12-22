@@ -222,7 +222,7 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 .tip{color:#666;font-size:14px;line-height:1.6}
 .warn{color:#b00020;background:#fdecea;padding:14px;border-radius:12px;font-size:16px;line-height:1.6}
 .badge{font-size:22px;font-weight:bold;padding:12px 16px;border-radius:12px;margin:14px 0;background:#f5f5f5;color:#555}</style></head><body>
-<h1>手机 Root 助手</h1><div id="connState" class="badge">未连接</div><p id="status">%s</p>`, html.EscapeString(snap.Status))
+<h1>手机 Root 助手</h1><p class="warn">真刷未开放：当前只做检测和 dry-run 计划，不执行刷机。客服弹窗确认也只是计划确认，不会刷入。</p><div id="connState" class="badge">未连接</div><p id="status">%s</p>`, html.EscapeString(snap.Status))
 		if snap.ToolsWarning != "" {
 			fmt.Fprintf(w, `<p class="warn">%s</p>`, html.EscapeString(snap.ToolsWarning))
 		}
