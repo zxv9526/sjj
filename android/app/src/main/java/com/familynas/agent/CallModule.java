@@ -45,7 +45,7 @@ import java.util.Set;
 abstract class CallModule extends MediaModule {
     protected static final int REQ_CALL_PERMS = 9;
 
-    private String callId = "";
+    private volatile String callId = "";
     private boolean callVideo;
     private boolean callOutgoing;
     private long callStartedAt;
@@ -278,6 +278,7 @@ abstract class CallModule extends MediaModule {
                         if (c == null) continue;
                         String id = c.optString("id");
                         if (id.isEmpty() || seenIncoming.contains(id)) continue;
+                        if (seenIncoming.size() > 200) seenIncoming.clear();
                         seenIncoming.add(id);
                         showIncoming(c);
                         break;
@@ -301,6 +302,10 @@ abstract class CallModule extends MediaModule {
                 String n = inv.optString(i);
                 if (!n.isEmpty() && !n.equals(mySenderName())) others.add(n);
             }
+        }
+        if (incomingDialog != null) {
+            try { incomingDialog.dismiss(); } catch (Exception ignored) { }
+            incomingDialog = null;
         }
         incomingId = id;
         notifyIncoming(caller, video, id);
@@ -350,6 +355,7 @@ abstract class CallModule extends MediaModule {
 
     private void openCallUi(String id, boolean video, List<String> peers,
                             boolean outgoing) {
+        if (destroyed) return;
         callId = id;
         callVideo = video;
         callOutgoing = outgoing;
@@ -613,6 +619,12 @@ abstract class CallModule extends MediaModule {
             callWeb = null;
             callWebReady = false;
             pendingJs.clear();
+        }
+        if (incomingDialog != null) {
+            try { incomingDialog.dismiss(); } catch (Exception ignored) { }
+            incomingDialog = null;
+            incomingId = "";
+            cancelIncomingNotification();
         }
         if (callDialog != null) { callDialog.dismiss(); callDialog = null; }
         callStatusView = null;

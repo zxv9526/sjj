@@ -3,3 +3,4 @@
 .env.pre-restore
 deploy.env
 pre-restore-*/
+immich-db-restore.sql

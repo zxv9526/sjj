@@ -241,6 +241,7 @@ textarea{width:100%%;height:110px;font-size:15px;padding:10px;border-radius:10px
 		}
 		fmt.Fprint(w, `<hr style="margin:28px 0;border:0;border-top:1px solid #ddd">
 <p><button id="remoteBtn" onclick="toggleRemote()">暂停远程控制</button></p>
+<p id="remoteErr" class="tip" style="color:#b00020;display:none"></p>
 <p><button id="reconnectBtn" onclick="reconnect()" style="display:none;background:#07c160;color:#fff;border:0">重新连接</button>
 <button id="exitBtn" onclick="exitProgram()">退出程序</button></p>
 <p class="tip">暂停后客服无法远程操作这台电脑，恢复后才能继续。</p>
@@ -274,12 +275,21 @@ function applyRemote(enabled){
 }
 async function toggleRemote(){
  const rb=document.getElementById('remoteBtn');
+ const re=document.getElementById('remoteErr');
  if(rb) rb.disabled=true;
  try{
   const s=await (await fetch('/remote/toggle',{method:'POST'})).json();
+  if(!s.ok){
+   if(re){ re.innerText=s.error||'切换失败，请重试'; re.style.display='block'; }
+   return;
+  }
+  if(re){ re.innerText=''; re.style.display='none'; }
   applyRemote(s.remote_enabled);
- }catch(e){}
- if(rb) rb.disabled=false;
+ }catch(e){
+  if(re){ re.innerText='请求失败，请重试'; re.style.display='block'; }
+ }finally{
+  if(rb) rb.disabled=false;
+ }
 }
 async function reconnect(){
  const b=document.getElementById('reconnectBtn'); b.disabled=true; b.innerText='正在重新连接…';
@@ -510,8 +520,8 @@ poll();
 			ID int `json:"id"`
 		}
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&ackReq)
-		// 已拒绝的弹窗不能再确认（ackInstruct 在 phone.go 不查拒绝
-		// 状态，本地 UI 是唯一确认入口，在这里 fail closed）。
+		// 已拒绝的弹窗不能再确认：此处先拦截并返回明确的 rejected 提示
+		// （phone.go 的 ackInstruct 内部也会校验 instructRejectedLocked 作为兜底）。
 		if instructIsRejected(ackReq.ID) {
 			writeJSON(w, map[string]any{"ok": false, "error": "您已拒绝该操作，如需继续请联系客服重新发送确认弹窗", "rejected": true})
 			return

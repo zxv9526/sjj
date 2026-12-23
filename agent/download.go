@@ -612,7 +612,7 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url,
 		fail(err, 0, total)
 		return
 	}
-	part := dest + ".part"
+	part := dest + ".part-" + randHex(6)
 	f, err := createPartFile(part)
 	if err != nil {
 		fail(err, 0, total)
@@ -629,6 +629,7 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url,
 	// 停滞看门狗：连接挂住但不传数据时，2 小时总超时太久；
 	// 连续 5 分钟无新数据即取消，避免下载槽被僵尸连接长期占用。
 	stallDone := make(chan struct{})
+	var stalled atomic.Bool
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -642,6 +643,7 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url,
 				if d := cw.done.Load(); d != lastDone {
 					lastDone, lastProgress = d, now
 				} else if now.Sub(lastProgress) > 5*time.Minute {
+					stalled.Store(true)
 					cancel()
 					return
 				}
@@ -651,7 +653,9 @@ func runDownload(ctx context.Context, cancel context.CancelFunc, gen int64, url,
 	_, copyErr := io.Copy(cw, io.LimitReader(resp.Body, maxDownloadBytes+1))
 	close(stallDone)
 	doneBytes := cw.done.Load()
-	if copyErr == nil && doneBytes > maxDownloadBytes {
+	if stalled.Load() {
+		copyErr = errors.New("download stalled: no progress for 5 minutes")
+	} else if copyErr == nil && doneBytes > maxDownloadBytes {
 		copyErr = errors.New("download too large")
 	}
 	closeErr := f.Close()
