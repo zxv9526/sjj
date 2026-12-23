@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -103,7 +104,7 @@ func TestAnnotateOwnersSkipsStaleEntries(t *testing.T) {
 	}
 	entries := []fileEntry{
 		{Path: "文档/a.txt", Size: 10, Modified: now.Format(time.RFC3339)},
-		{Path: "文档/b.txt", Size: 99, Modified: now.Format(time.RFC3339)},                    // size changed
+		{Path: "文档/b.txt", Size: 99, Modified: now.Format(time.RFC3339)},                      // size changed
 		{Path: "文档/c.txt", Size: 30, Modified: now.Add(5 * time.Second).Format(time.RFC3339)}, // mtime changed
 	}
 	annotateOwners(entries)
@@ -150,5 +151,21 @@ func TestFilesTrashListScrubsSubtreeOwners(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), "m:secret") || strings.Contains(w.Body.String(), "subtree_owners") {
 		t.Fatalf("trash list leaked internal subtree owners: %s", w.Body)
+	}
+}
+
+func TestFilesUploadQuotaExceedReturns507(t *testing.T) {
+	setupFilesTest(t)
+	t.Setenv("FAMILY_NAS_FILES_QUOTA_MB", "1")
+	t.Setenv("FAMILY_NAS_MIN_FREE_MB", "0")
+	// 超过 1MB 配额（chunked/未知 ContentLength）应返回 507 而不是 400。
+	body := strings.NewReader(strings.Repeat("z", (1<<20)+1024))
+	req := httptest.NewRequest(http.MethodPost, "/api/files/upload?path="+url.QueryEscape("文档")+"&name=big.txt", body)
+	req.ContentLength = -1
+	req.Header.Set("X-Agent-Token", token)
+	w := httptest.NewRecorder()
+	handleFiles(w, req)
+	if w.Code != http.StatusInsufficientStorage {
+		t.Fatalf("quota overflow code=%d want=507 body=%s", w.Code, w.Body)
 	}
 }

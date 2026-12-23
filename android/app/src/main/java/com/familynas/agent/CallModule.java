@@ -16,6 +16,7 @@ import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
 import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -44,12 +45,14 @@ import java.util.Set;
 abstract class CallModule extends MediaModule {
     protected static final int REQ_CALL_PERMS = 9;
 
-    private String callId = "";
+    private volatile String callId = "";
     private boolean callVideo;
     private boolean callOutgoing;
     private long callStartedAt;
     private long signalSince;
     private WebView callWeb;
+    private boolean callWebReady;
+    private final java.util.List<String> pendingJs = new java.util.ArrayList<>();
     private TextView callStatusView;
     private AlertDialog incomingDialog;
     private String incomingId = "";
@@ -275,6 +278,7 @@ abstract class CallModule extends MediaModule {
                         if (c == null) continue;
                         String id = c.optString("id");
                         if (id.isEmpty() || seenIncoming.contains(id)) continue;
+                        if (seenIncoming.size() > 200) seenIncoming.clear();
                         seenIncoming.add(id);
                         showIncoming(c);
                         break;
@@ -298,6 +302,10 @@ abstract class CallModule extends MediaModule {
                 String n = inv.optString(i);
                 if (!n.isEmpty() && !n.equals(mySenderName())) others.add(n);
             }
+        }
+        if (incomingDialog != null) {
+            try { incomingDialog.dismiss(); } catch (Exception ignored) { }
+            incomingDialog = null;
         }
         incomingId = id;
         notifyIncoming(caller, video, id);
@@ -347,6 +355,7 @@ abstract class CallModule extends MediaModule {
 
     private void openCallUi(String id, boolean video, List<String> peers,
                             boolean outgoing) {
+        if (destroyed) return;
         callId = id;
         callVideo = video;
         callOutgoing = outgoing;
@@ -383,7 +392,19 @@ abstract class CallModule extends MediaModule {
         callWeb.getSettings().setJavaScriptEnabled(true);
         callWeb.getSettings().setMediaPlaybackRequiresUserGesture(false);
         callWeb.getSettings().setDomStorageEnabled(true);
+        callConnected = false;
+        callWebReady = false;
+        pendingJs.clear();
         callWeb.addJavascriptInterface(new CallBridge(), "Android");
+        callWeb.setWebViewClient(new WebViewClient() {
+            @Override public void onPageFinished(WebView view, String url) {
+                callWebReady = true;
+                for (String code : new java.util.ArrayList<>(pendingJs)) {
+                    view.evaluateJavascript(code, null);
+                }
+                pendingJs.clear();
+            }
+        });
         callWeb.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(final PermissionRequest req) {
@@ -490,7 +511,9 @@ abstract class CallModule extends MediaModule {
     }
 
     private void js(String code) {
-        if (callWeb != null) callWeb.evaluateJavascript(code, null);
+        if (callWeb == null) return;
+        if (!callWebReady) { pendingJs.add(code); return; }
+        callWeb.evaluateJavascript(code, null);
     }
 
     /** JS 桥：页面发信令/报状态。信令经 Java 带令牌 POST，页面不接触令牌。 */
@@ -594,6 +617,14 @@ abstract class CallModule extends MediaModule {
         if (callWeb != null) {
             callWeb.destroy();
             callWeb = null;
+            callWebReady = false;
+            pendingJs.clear();
+        }
+        if (incomingDialog != null) {
+            try { incomingDialog.dismiss(); } catch (Exception ignored) { }
+            incomingDialog = null;
+            incomingId = "";
+            cancelIncomingNotification();
         }
         if (callDialog != null) { callDialog.dismiss(); callDialog = null; }
         callStatusView = null;
@@ -630,7 +661,7 @@ abstract class CallModule extends MediaModule {
             + "<div id=grid></div><script>"
             + "var ME=" + meJson + ",VIDEO=" + video
             + ",ICE=" + iceServersJson + ";"
-            + "var pcs={},pendingIce={},localStream=null,localReady=null,joined=[];"
+            + "var pcs={},pendingIce={},localStream=null,localReady=null,joined=[],leftPeers={};"
             + "function tileId(name){var h='';for(var i=0;i<name.length;i++){"
             + "h+=name.charCodeAt(i).toString(16)+'_';}return 't-'+h;}"
             + "function tile(name,stream,isLocal){"
@@ -667,17 +698,19 @@ abstract class CallModule extends MediaModule {
             + "var o=await pc.createOffer();await pc.setLocalDescription(o);"
             + "Android.sendSignal(peer,'offer',JSON.stringify(o));}"
             + "window.__participants=function(json){var list=JSON.parse(json);"
-            + "list.forEach(function(name){if(name===ME||joined.indexOf(name)>=0)"
+            + "list.forEach(function(name){delete leftPeers[name];"
+            + "if(name===ME||joined.indexOf(name)>=0)"
             + "return;joined.push(name);"
             + "if(localStream&&ME<name)offerTo(name);});"
             + "joined=joined.filter(function(name){"
             + "if(list.indexOf(name)>=0)return true;"
+            + "leftPeers[name]=true;"
             + "if(pcs[name]){pcs[name].close();delete pcs[name];}"
             + "var el=document.getElementById(tileId(name));"
             + "if(el)el.remove();Android.onEvent('peer-left',name);return false;});};"
             + "window.__signal=async function(from,type,data){try{"
             + "if(type==='offer'){if(localReady)await localReady;"
-            + "if(joined.indexOf(from)<0)return;"
+            + "if(leftPeers[from])return;"
             + "var pc=pcFor(from);"
             + "await pc.setRemoteDescription(JSON.parse(data));"
             + "flushIce(from);var a=await pc.createAnswer();"

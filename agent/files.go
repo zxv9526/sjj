@@ -24,6 +24,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -644,8 +645,8 @@ func handleFilesUpload(w http.ResponseWriter, r *http.Request, caller chatCaller
 		addUploadReserved(reserved)
 		defer addUploadReserved(-reserved)
 	}
-	// 原始 body 与 multipart 都限流，防无限流占带宽/连接。
-	r.Body = http.MaxBytesReader(w, r.Body, limit+overhead)
+	// 原始 body 与 multipart 都限流，防无限流占带宽/连接；+1 以便返回 413/507 而非 MaxBytesError 落入 400。
+	r.Body = http.MaxBytesReader(w, r.Body, limit+overhead+1)
 	var src io.Reader
 	var name string
 	if isMultipart {
@@ -688,10 +689,12 @@ func handleFilesUpload(w http.ResponseWriter, r *http.Request, caller chatCaller
 	closeErr := out.Close()
 	if copyErr != nil || closeErr != nil || size == 0 || size > limit {
 		_ = os.Remove(tmpPath)
-		if size > limit && quotaLimited {
+		var mbe *http.MaxBytesError
+		tooBig := size > limit || errors.As(copyErr, &mbe)
+		if tooBig && quotaLimited {
 			http.Error(w, "storage quota exceeded: 小主机文件空间不足，请清理回收站/旧文件或调大 FAMILY_NAS_FILES_QUOTA_MB",
 				http.StatusInsufficientStorage)
-		} else if size > limit {
+		} else if tooBig {
 			http.Error(w, "file too large: max 2GB", http.StatusRequestEntityTooLarge)
 		} else {
 			http.Error(w, "bad request: empty or unreadable file", http.StatusBadRequest)
